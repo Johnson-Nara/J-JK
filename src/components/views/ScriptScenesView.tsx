@@ -44,6 +44,7 @@ import { AudioSamplePlayer, type RenderedAudioSample } from '@/components/AudioS
 import { CharacterLightbox } from '@/components/CharacterLightbox';
 import { NumberedBeatList, ScriptReader } from '@/components/ScriptReader';
 import { apiSynthesizeVoicePreview, unlockAudioContext } from '@/lib/api';
+import { planSceneDeduplication } from '@/lib/sceneDedup';
 import {
   estimateSpeechSeconds,
   extractSpokenDialogue,
@@ -75,7 +76,9 @@ interface ScriptScenesViewProps {
   providerStatus: ProviderStatusMap;
   generatingScript: boolean;
   polishingScript: boolean;
+  approvingScript?: boolean;
   generatingScenes: boolean;
+  deduplicatingScenes?: boolean;
   uploadingSceneId: string | null;
   uploadProgress: number;
   onGenerateScript: (provider: AIProvider) => Promise<void>;
@@ -87,6 +90,7 @@ interface ScriptScenesViewProps {
   onSaveScript: (draft: Omit<ScriptDoc, 'id' | 'ownerId' | 'storyId' | 'createdAt' | 'updatedAt'>, silent?: boolean) => Promise<void>;
   onApproveScript: (draft: Omit<ScriptDoc, 'id' | 'ownerId' | 'storyId' | 'createdAt' | 'updatedAt'>) => Promise<void>;
   onGenerateScenes: () => Promise<void>;
+  onDeduplicateScenes: () => Promise<void>;
   onAddScene: () => Promise<void>;
   onUpdateScene: (sceneId: string, updates: Partial<SceneDoc>) => Promise<void>;
   onDeleteScene: (sceneId: string) => Promise<void>;
@@ -105,7 +109,9 @@ export function ScriptScenesView({
   providerStatus,
   generatingScript,
   polishingScript,
+  approvingScript = false,
   generatingScenes,
+  deduplicatingScenes = false,
   uploadingSceneId,
   uploadProgress,
   onGenerateScript,
@@ -113,6 +119,7 @@ export function ScriptScenesView({
   onSaveScript,
   onApproveScript,
   onGenerateScenes,
+  onDeduplicateScenes,
   onAddScene,
   onUpdateScene,
   onDeleteScene,
@@ -292,18 +299,20 @@ export function ScriptScenesView({
       return next;
     });
     try {
-      const blob = await apiSynthesizeVoicePreview({
+      const result = await apiSynthesizeVoicePreview({
         text: scene.dialogue,
         voiceName,
         style: `${story.comedyStyle} tone for ${scene.speaker || 'character'}`,
       });
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(result.blob);
       const rendered: RenderedAudioSample = {
         id: `${scene.id}-${voiceName}-${Date.now()}`,
         label: `Scene ${scene.sceneNumber} · ${scene.speaker || (speakerIsJK ? 'JK' : 'J')} (${chosenPreset})`,
         text: scene.dialogue,
-        blob,
+        blob: result.blob,
         url,
+        dataUrl: result.dataUrl,
+        sourceNote: result.fallbackReason || (result.cached ? 'Cached' : undefined),
       };
       setSceneVoiceSamples((prev) => {
         if (prev[scene.id]?.url) URL.revokeObjectURL(prev[scene.id].url);
@@ -485,10 +494,14 @@ export function ScriptScenesView({
                       approvedAt: new Date().toISOString(),
                     }).then(() => setEditingScript(false))
                   }
-                  disabled={generatingScript || polishingScript}
+                  disabled={generatingScript || polishingScript || approvingScript || generatingScenes}
                 >
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  {isScriptApproved ? 'Script Approved' : 'Approve Script'}
+                  {approvingScript
+                    ? 'Approving...'
+                    : isScriptApproved
+                      ? 'Script Approved'
+                      : 'Approve Script'}
                 </Button>
               </>
             )}
@@ -861,7 +874,7 @@ export function ScriptScenesView({
             <input
               ref={batchInputRef}
               type="file"
-              accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mp4,.mov,.webm,.mkv"
+              accept="video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-m4v,video/3gpp,.mp4,.mov,.webm,.mkv,.m4v,.3gp"
               multiple
               className="hidden"
               onChange={(e) => {
@@ -871,23 +884,40 @@ export function ScriptScenesView({
                 }
               }}
             />
-            {scenes.length > 0 && (
-              <>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => batchInputRef.current?.click()}
-                  disabled={uploadingSceneId !== null}
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                  Upload Multiple
-                </Button>
-                <Button variant="outline" size="sm" onClick={() => void onAddScene()}>
-                  <Plus className="h-3.5 w-3.5" />
-                  Add Scene
-                </Button>
-              </>
-            )}
+            {scenes.length > 0 && (() => {
+              const dupCount = planSceneDeduplication(scenes, sceneVideos, mediaUrls).duplicateCount;
+              return (
+                <>
+                  {dupCount > 0 && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                      onClick={() => void onDeduplicateScenes()}
+                      disabled={deduplicatingScenes || uploadingSceneId !== null}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      {deduplicatingScenes
+                        ? 'Removing...'
+                        : `Remove ${dupCount} Duplicate${dupCount === 1 ? '' : 's'}`}
+                    </Button>
+                  )}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => batchInputRef.current?.click()}
+                    disabled={uploadingSceneId !== null}
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Upload Multiple
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={() => void onAddScene()}>
+                    <Plus className="h-3.5 w-3.5" />
+                    Add Scene
+                  </Button>
+                </>
+              );
+            })()}
             <Button
               size="sm"
               onClick={() => void onGenerateScenes()}
@@ -1190,6 +1220,9 @@ export function ScriptScenesView({
                               loadingLabel={`Rendering Scene ${scene.sceneNumber} voice sample...`}
                               sample={sceneVoiceSamples[scene.id] || null}
                               error={sceneVoiceErrors[scene.id] || null}
+                              fallbackText={scene.dialogue}
+                              fallbackLang={story.language}
+                              onRetry={() => void handlePlaySceneDialogue(scene)}
                               onDismiss={() => dismissSceneVoiceSample(scene.id)}
                             />
                           </div>
@@ -1288,7 +1321,7 @@ export function ScriptScenesView({
                                 Replace Video
                                 <input
                                   type="file"
-                                  accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mp4,.mov,.webm,.mkv"
+                                  accept="video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-m4v,video/3gpp,.mp4,.mov,.webm,.mkv,.m4v,.3gp"
                                   className="hidden"
                                   onChange={(e) => {
                                     const file = e.target.files?.[0];
@@ -1344,7 +1377,7 @@ export function ScriptScenesView({
                           )}
                           <input
                             type="file"
-                            accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mp4,.mov,.webm,.mkv"
+                            accept="video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-m4v,video/3gpp,.mp4,.mov,.webm,.mkv,.m4v,.3gp"
                             className="hidden"
                             disabled={isUploading}
                             onChange={(e) => {

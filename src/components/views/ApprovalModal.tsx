@@ -159,6 +159,7 @@ interface ApprovalModalProps {
     privacyStatus: 'private' | 'unlisted' | 'public';
     scheduledAtUtc?: string;
     retry?: boolean;
+    metadataOverride?: { title: string; description: string; tags: string[] };
   }) => Promise<void>;
   onRefreshVideoStatus: (uploadId: string, youtubeVideoId: string) => Promise<void>;
   onConnectYouTube: () => Promise<void>;
@@ -220,6 +221,8 @@ export function ApprovalModal({
   const [scheduleConfirmed, setScheduleConfirmed] = useState<boolean>(schedule?.confirmed || false);
   const [skipThumbConfirmed, setSkipThumbConfirmed] = useState<boolean>(false);
   const [confirmUploadOpen, setConfirmUploadOpen] = useState<boolean>(false);
+  const [launchingUpload, setLaunchingUpload] = useState<boolean>(false);
+  const [approvingInline, setApprovingInline] = useState<boolean>(false);
   const [autosaveLabel, setAutosaveLabel] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [copiedThumbPrompt, setCopiedThumbPrompt] = useState(false);
 
@@ -343,13 +346,115 @@ export function ApprovalModal({
   const isYtConnected = ytStatus?.status === 'connected' && Boolean(ytStatus.channel);
   const latestUpload = uploads[0] || null;
 
+  const buildMetadataOverride = () => {
+    const payload = toMetadataPayload();
+    return {
+      title: payload.seoTitle,
+      description: payload.description,
+      tags: payload.tags,
+    };
+  };
+
+  const uploadBlockers: Array<{
+    key: string;
+    label: string;
+    actionLabel?: string;
+    onAction?: () => void;
+    disabled?: boolean;
+  }> = [];
+
+  if (!finalVideo) {
+    uploadBlockers.push({
+      key: 'no-video',
+      label: 'Render the final episode video in the Video Editor first.',
+    });
+  } else if (finalMedia && !finalMedia.exists) {
+    uploadBlockers.push({
+      key: 'missing-video-file',
+      label: 'Rendered video file is missing on the server. Re-render in the Video Editor.',
+    });
+  } else if (!finalMedia) {
+    uploadBlockers.push({
+      key: 'checking-video',
+      label: 'Checking rendered video file availability on the server...',
+    });
+  }
+
+  if (!metaDraft.seoTitle.trim()) {
+    uploadBlockers.push({
+      key: 'missing-title',
+      label: 'SEO video title is empty.',
+      actionLabel: 'Edit Metadata',
+      onAction: () => setTab('metadata'),
+    });
+  } else if (!finalVideo?.approved || !metadata?.approved) {
+    const missingPart =
+      !finalVideo?.approved && !metadata?.approved
+        ? 'Final video & SEO metadata are not approved yet.'
+        : !finalVideo?.approved
+          ? 'Final rendered video is not approved yet.'
+          : 'SEO metadata is not approved yet.';
+    uploadBlockers.push({
+      key: 'approval-gate',
+      label: missingPart,
+      actionLabel: approvingInline ? 'Approving...' : 'Approve Now',
+      disabled: approvingInline,
+      onAction: () => {
+        if (approvingInline) return;
+        setApprovingInline(true);
+        void onApproveForPublishing(toMetadataPayload(true))
+          .catch((err) => {
+            toast.error(err instanceof Error ? err.message : 'Failed to approve video & metadata.');
+          })
+          .finally(() => setApprovingInline(false));
+      },
+    });
+  }
+
+  if (thumbnail && !thumbnail.approved) {
+    uploadBlockers.push({
+      key: 'thumb-approve',
+      label: 'Uploaded thumbnail needs approval before publishing.',
+      actionLabel: 'Review Thumbnail',
+      onAction: () => setTab('thumbnail'),
+    });
+  } else if (!thumbnail && !skipThumbConfirmed) {
+    uploadBlockers.push({
+      key: 'thumb-missing',
+      label: 'No custom thumbnail uploaded yet.',
+      actionLabel: 'Continue Without Thumbnail',
+      onAction: () => setSkipThumbConfirmed(true),
+    });
+  }
+
+  if (!isYtConnected) {
+    uploadBlockers.push({
+      key: 'yt-disconnected',
+      label: 'YouTube channel is not connected.',
+      actionLabel: 'Connect YouTube',
+      onAction: () => {
+        void onConnectYouTube();
+      },
+    });
+  }
+
+  if (mode === 'schedule' && !isScheduleInFuture) {
+    uploadBlockers.push({
+      key: 'sched-past',
+      label: 'Scheduled publish time must be at least 1 minute in the future.',
+    });
+  } else if (mode === 'schedule' && isScheduleInFuture && !scheduleConfirmed) {
+    uploadBlockers.push({
+      key: 'sched-unconfirmed',
+      label: 'Confirm the scheduled publish date & time above.',
+      actionLabel: 'Confirm Time',
+      onAction: () => setScheduleConfirmed(true),
+    });
+  }
+
   const canLaunchUpload =
-    Boolean(finalVideo?.approved && finalMedia?.exists) &&
-    Boolean(metadata?.approved) &&
-    Boolean(metaDraft.seoTitle.trim()) &&
-    isThumbReady &&
-    isYtConnected &&
-    (mode === 'now' || (isScheduleInFuture && scheduleConfirmed)) &&
+    uploadBlockers.length === 0 &&
+    !launchingUpload &&
     activeUploadJob?.status !== 'uploading';
 
   const thumbChecks = thumbnail
@@ -1101,12 +1206,14 @@ export function ApprovalModal({
                           <Button
                             size="sm"
                             variant="outline"
+                            disabled={launchingUpload}
                             onClick={() =>
                               void onUploadToYouTube({
                                 mode,
                                 privacyStatus: mode === 'schedule' ? 'private' : privacyStatus,
                                 scheduledAtUtc: mode === 'schedule' ? scheduledUtcIso || undefined : undefined,
                                 retry: true,
+                                metadataOverride: buildMetadataOverride(),
                               })
                             }
                           >
@@ -1117,6 +1224,37 @@ export function ApprovalModal({
                       )}
                     </div>
                   )}
+
+                  {/* Last Failed Upload Error (when no active in-memory job is shown) */}
+                  {!activeUploadJob &&
+                    latestUpload?.uploadStatus === 'failed' &&
+                    latestUpload.errorMessage && (
+                      <div className="rounded-lg border border-red-200 bg-red-50/70 p-4 space-y-2 text-xs text-red-800">
+                        <div className="flex items-center gap-1.5 font-semibold">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                          <span>Previous upload attempt failed</span>
+                        </div>
+                        <p>{latestUpload.errorMessage}</p>
+                        {canLaunchUpload && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              void onUploadToYouTube({
+                                mode,
+                                privacyStatus: mode === 'schedule' ? 'private' : privacyStatus,
+                                scheduledAtUtc: mode === 'schedule' ? scheduledUtcIso || undefined : undefined,
+                                retry: true,
+                                metadataOverride: buildMetadataOverride(),
+                              })
+                            }
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            Retry Upload
+                          </Button>
+                        )}
+                      </div>
+                    )}
 
                   {/* Confirmed YouTube Upload Result */}
                   {latestUpload && latestUpload.youtubeVideoId && (
@@ -1146,6 +1284,12 @@ export function ApprovalModal({
                           </span>
                         )}
                       </div>
+                      {activeUploadJob?.youtubeVideoId === latestUpload.youtubeVideoId &&
+                        activeUploadJob.thumbnailWarning && (
+                          <p className="rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-amber-900 font-sans">
+                            {activeUploadJob.thumbnailWarning}
+                          </p>
+                        )}
                       {latestUpload.youtubeUrl && (
                         <a
                           href={latestUpload.youtubeUrl}
@@ -1157,6 +1301,38 @@ export function ApprovalModal({
                           <ExternalLink className="h-3.5 w-3.5" />
                         </a>
                       )}
+                    </div>
+                  )}
+
+                  {/* Inline Upload Readiness Checklist */}
+                  {uploadBlockers.length > 0 && activeUploadJob?.status !== 'uploading' && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3.5 space-y-2 text-xs">
+                      <div className="flex items-center gap-1.5 font-semibold text-amber-950">
+                        <AlertTriangle className="h-3.5 w-3.5 text-amber-700 shrink-0" />
+                        <span>Complete before uploading ({uploadBlockers.length})</span>
+                      </div>
+                      <ul className="space-y-1.5">
+                        {uploadBlockers.map((blocker) => (
+                          <li
+                            key={blocker.key}
+                            className="flex flex-wrap items-center justify-between gap-2 text-amber-900"
+                          >
+                            <span>{blocker.label}</span>
+                            {blocker.actionLabel && blocker.onAction && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={blocker.disabled}
+                                className="h-7 px-2.5 text-[11px] bg-white border-amber-300 text-amber-950 hover:bg-amber-100"
+                                onClick={blocker.onAction}
+                              >
+                                {blocker.actionLabel}
+                              </Button>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
                     </div>
                   )}
 
@@ -1173,7 +1349,9 @@ export function ApprovalModal({
                       <Upload className="h-4 w-4" />
                       {activeUploadJob?.status === 'uploading'
                         ? `Uploading (${activeUploadJob.progress}%)...`
-                        : 'UPLOAD TO YOUTUBE'}
+                        : launchingUpload
+                          ? 'Starting upload...'
+                          : 'UPLOAD TO YOUTUBE'}
                     </Button>
                   </div>
                 </TabsContent>
@@ -1219,24 +1397,34 @@ export function ApprovalModal({
               Cancel
             </Button>
             <Button
+              disabled={launchingUpload}
               onClick={async () => {
+                if (launchingUpload) return;
+                setLaunchingUpload(true);
                 setConfirmUploadOpen(false);
-                await onSaveSchedule({
-                  mode,
-                  scheduledAtUtc: mode === 'schedule' ? scheduledUtcIso || '' : '',
-                  timezone,
-                  privacyStatus: mode === 'schedule' ? 'private' : privacyStatus,
-                  confirmed: true,
-                  status: 'confirmed',
-                });
-                await onUploadToYouTube({
-                  mode,
-                  privacyStatus: mode === 'schedule' ? 'private' : privacyStatus,
-                  scheduledAtUtc: mode === 'schedule' ? scheduledUtcIso || undefined : undefined,
-                });
+                try {
+                  await onSaveSchedule({
+                    mode,
+                    scheduledAtUtc: mode === 'schedule' ? scheduledUtcIso || '' : '',
+                    timezone,
+                    privacyStatus: mode === 'schedule' ? 'private' : privacyStatus,
+                    confirmed: true,
+                    status: 'confirmed',
+                  }).catch(() => {});
+                  await onUploadToYouTube({
+                    mode,
+                    privacyStatus: mode === 'schedule' ? 'private' : privacyStatus,
+                    scheduledAtUtc: mode === 'schedule' ? scheduledUtcIso || undefined : undefined,
+                    metadataOverride: buildMetadataOverride(),
+                  });
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : 'Failed to launch YouTube upload.');
+                } finally {
+                  setLaunchingUpload(false);
+                }
               }}
             >
-              Confirm &amp; Upload
+              {launchingUpload ? 'Starting...' : 'Confirm & Upload'}
             </Button>
           </div>
         </DialogContent>

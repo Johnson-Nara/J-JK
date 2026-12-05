@@ -168,3 +168,91 @@ export async function callAnthropicJson<T>(params: {
 
   return parseLooseJson<T>(combined, 'Claude', params.label);
 }
+
+const GEMINI_TO_OPENAI_VOICE: Record<string, string> = {
+  fenrir: 'onyx',
+  puck: 'echo',
+  charon: 'ash',
+  orus: 'fable',
+  autonoe: 'nova',
+  kore: 'shimmer',
+  zephyr: 'sage',
+  aoede: 'coral',
+};
+
+export async function callOpenAiTts(params: {
+  text: string;
+  voiceName: string;
+  style?: string;
+}): Promise<{ buffer: Buffer; mimeType: string; model: string }> {
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('OPENAI_API_KEY is not configured.');
+  }
+
+  const mappedVoice = GEMINI_TO_OPENAI_VOICE[params.voiceName.trim().toLowerCase()] || 'alloy';
+  const attempts: Array<{ model: string; body: Record<string, unknown> }> = [
+    {
+      model: 'gpt-4o-mini-tts',
+      body: {
+        model: 'gpt-4o-mini-tts',
+        voice: mappedVoice,
+        input: params.text,
+        instructions: params.style || undefined,
+        response_format: 'mp3',
+      },
+    },
+    {
+      model: 'tts-1',
+      body: {
+        model: 'tts-1',
+        voice: ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'].includes(mappedVoice)
+          ? mappedVoice
+          : 'alloy',
+        input: params.text,
+        response_format: 'mp3',
+      },
+    },
+  ];
+
+  let lastErr: Error | null = null;
+  for (const attempt of attempts) {
+    const res = await fetchWithTimeout(
+      'https://api.openai.com/v1/audio/speech',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(attempt.body),
+      },
+      45_000,
+    );
+
+    if (res.ok) {
+      const ab = await res.arrayBuffer();
+      const buffer = Buffer.from(ab);
+      if (buffer.length < 32) {
+        lastErr = new Error(`OpenAI TTS (${attempt.model}) returned empty audio.`);
+        continue;
+      }
+      return { buffer, mimeType: 'audio/mpeg', model: attempt.model };
+    }
+
+    const errText = await res.text().catch(() => '');
+    let detail = `OpenAI TTS (${attempt.model}) failed (HTTP ${res.status}).`;
+    try {
+      const parsed = JSON.parse(errText) as { error?: { message?: string } };
+      if (parsed.error?.message) detail = parsed.error.message;
+    } catch {
+      if (errText) detail = errText.slice(0, 220);
+    }
+    lastErr = new Error(detail);
+    // Stop immediately on quota/auth errors rather than hitting a second model
+    if (res.status === 401 || res.status === 429) break;
+  }
+
+  throw lastErr || new Error('OpenAI TTS failed.');
+}
+

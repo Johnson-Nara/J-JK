@@ -43,8 +43,31 @@ export function isSafeFilename(value: string): boolean {
 }
 
 // Encryption key for backend-only OAuth tokens (AES-256-GCM)
-// Uses process.env.TOKEN_ENCRYPTION_KEY when set (64 hex chars), otherwise an ephemeral CSPRNG key.
-const ephemeralKey = crypto.randomBytes(32);
+// Uses process.env.TOKEN_ENCRYPTION_KEY when set (64 hex chars), otherwise persists a local 0600 key in storage/tokens/.local_key
+// so dev server restarts do not invalidate connected YouTube OAuth tokens.
+let cachedLocalKey: Buffer | null = null;
+
+function getOrCreateLocalFallbackKey(): Buffer {
+  if (cachedLocalKey) return cachedLocalKey;
+  const keyPath = safeResolve(TOKENS_DIR, '.local_key');
+  try {
+    if (fs.existsSync(keyPath)) {
+      const hex = fs.readFileSync(keyPath, 'utf8').trim();
+      if (/^[0-9a-fA-F]{64}$/.test(hex)) {
+        cachedLocalKey = Buffer.from(hex, 'hex');
+        return cachedLocalKey;
+      }
+    }
+    fs.mkdirSync(TOKENS_DIR, { recursive: true });
+    const generated = crypto.randomBytes(32);
+    fs.writeFileSync(keyPath, generated.toString('hex'), { mode: 0o600 });
+    cachedLocalKey = generated;
+    return generated;
+  } catch {
+    cachedLocalKey = crypto.randomBytes(32);
+    return cachedLocalKey;
+  }
+}
 
 function getEncryptionKey(): Buffer {
   const raw = process.env.TOKEN_ENCRYPTION_KEY?.trim();
@@ -54,7 +77,7 @@ function getEncryptionKey(): Buffer {
   if (raw && raw.length >= 16) {
     return crypto.createHash('sha256').update(raw).digest();
   }
-  return ephemeralKey;
+  return getOrCreateLocalFallbackKey();
 }
 
 export interface EncryptedBlob {
@@ -76,19 +99,26 @@ export function encryptText(plaintext: string): EncryptedBlob {
 }
 
 export function decryptText(blob: EncryptedBlob): string {
-  const iv = Buffer.from(blob.iv, 'base64');
-  const authTag = Buffer.from(blob.authTag, 'base64');
-  const ciphertext = Buffer.from(blob.ciphertext, 'base64');
-  const decipher = crypto.createDecipheriv('aes-256-gcm', getEncryptionKey(), iv);
-  decipher.setAuthTag(authTag);
-  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  return decrypted.toString('utf8');
+  try {
+    const iv = Buffer.from(blob.iv, 'base64');
+    const authTag = Buffer.from(blob.authTag, 'base64');
+    const ciphertext = Buffer.from(blob.ciphertext, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getEncryptionKey(), iv);
+    decipher.setAuthTag(authTag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return decrypted.toString('utf8');
+  } catch {
+    throw new Error(
+      'YouTube authorization expired after a server key change. Please click Connect YouTube Channel to reconnect.',
+    );
+  }
 }
 
 // HMAC signing secret for short-lived media playback tokens & OAuth CSRF state
-const signingSecret = process.env.TOKEN_ENCRYPTION_KEY
-  ? crypto.createHash('sha256').update(`hmac:${process.env.TOKEN_ENCRYPTION_KEY}`).digest()
-  : crypto.randomBytes(32);
+function getSigningSecret(): Buffer {
+  return crypto.createHash('sha256').update(Buffer.concat([Buffer.from('hmac:'), getEncryptionKey()])).digest();
+}
+const signingSecret = getSigningSecret();
 
 export function signPayload(payload: Record<string, unknown>, ttlSeconds: number): string {
   const exp = Math.floor(Date.now() / 1000) + ttlSeconds;

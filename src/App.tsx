@@ -38,6 +38,7 @@ import {
   createStory,
   createYouTubeUploadRecord,
   deleteSceneDoc,
+  deleteScenesBatch,
   deleteSceneVideoDoc,
   deleteStoryDraft,
   ensureUserProfile,
@@ -86,6 +87,7 @@ import {
   signMediaUrls,
   type YouTubeUploadJobDTO,
 } from '@/lib/api';
+import { planSceneDeduplication } from '@/lib/sceneDedup';
 import {
   DEFAULT_TARGET_HANDLE,
   MANDATORY_PROMPT_HEADER,
@@ -97,6 +99,7 @@ import {
   type ProviderStatusMap,
   type PublishingScheduleDoc,
   type SceneDoc,
+  type SceneVideoDoc,
   type ScriptDoc,
   type StoryCategory,
   type StoryDoc,
@@ -164,11 +167,16 @@ export function App() {
   // Action states
   const [generatingScript, setGeneratingScript] = useState(false);
   const [polishingScript, setPolishingScript] = useState(false);
+  const [approvingScript, setApprovingScript] = useState(false);
   const [generatingScenes, setGeneratingScenes] = useState(false);
+  const [deduplicatingScenes, setDeduplicatingScenes] = useState(false);
   const [generatingMetadata, setGeneratingMetadata] = useState(false);
   const [uploadingSceneId, setUploadingSceneId] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadingThumbnail, setUploadingThumbnail] = useState(false);
+  const approvingScriptRef = useRef(false);
+  const generatingScenesRef = useRef(false);
+  const dedupingStoryIdsRef = useRef<Set<string>>(new Set());
 
   // FFmpeg render polling state
   const [rendering, setRendering] = useState(false);
@@ -182,6 +190,7 @@ export function App() {
   const [activeUploadJob, setActiveUploadJob] = useState<YouTubeUploadJobDTO | null>(null);
   const uploadPollRef = useRef<number | null>(null);
   const idempotencyKeysRef = useRef<Record<string, string>>({});
+  const launchingUploadRef = useRef(false);
 
   const targetHandle = profile?.targetChannelHandle || DEFAULT_TARGET_HANDLE;
 
@@ -270,6 +279,94 @@ export function App() {
     [hydrateMediaUrls],
   );
 
+  const executeSceneDeduplication = useCallback(
+    async (
+      bundle: StoryWorkspaceBundle,
+      signedMap: Record<string, { url: string; exists: boolean }>,
+      exactOnly: boolean,
+    ): Promise<{ removed: number; bundle: StoryWorkspaceBundle }> => {
+      const storyId = bundle.story.id;
+      if (bundle.story.status === 'published') return { removed: 0, bundle };
+      if (dedupingStoryIdsRef.current.has(storyId)) return { removed: 0, bundle };
+
+      const plan = planSceneDeduplication(bundle.scenes, bundle.sceneVideos, signedMap, {
+        exactOnly,
+      });
+      if (plan.duplicateCount === 0) return { removed: 0, bundle };
+
+      dedupingStoryIdsRef.current.add(storyId);
+      try {
+        const keptFilenames = new Set<string>();
+        for (const sc of plan.kept) {
+          const sv = bundle.sceneVideos[sc.id];
+          if (sv?.filename) keptFilenames.add(sv.filename);
+        }
+
+        // Remove redundant duplicate scene_videos docs (and unreferenced duplicate disk clips)
+        await Promise.allSettled(
+          plan.duplicates.map(async (dup) => {
+            const sv = bundle.sceneVideos[dup.id];
+            if (sv) {
+              await deleteSceneVideoDoc(dup.id).catch(() => {});
+              if (sv.filename && !keptFilenames.has(sv.filename)) {
+                await deleteMediaFile('scenes', sv.filename).catch(() => {});
+              }
+            }
+          }),
+        );
+
+        await deleteScenesBatch(plan.duplicates.map((d) => d.id));
+        await persistSceneOrder(plan.kept);
+
+        let cursor = 0;
+        const reindexed = plan.kept.map((sc, idx) => {
+          const startSec = cursor;
+          const endSec = cursor + sc.durationSec;
+          cursor = endSec;
+          return { ...sc, orderIndex: idx, sceneNumber: idx + 1, startSec, endSec };
+        });
+
+        const nextVideos: Record<string, SceneVideoDoc> = {};
+        for (const sc of reindexed) {
+          if (bundle.sceneVideos[sc.id]) {
+            nextVideos[sc.id] = bundle.sceneVideos[sc.id];
+          }
+        }
+        const uploadedCount = reindexed.filter((sc) => Boolean(nextVideos[sc.id])).length;
+
+        await updateStoryProgress(storyId, {
+          sceneCount: reindexed.length,
+          uploadedSceneCount: uploadedCount,
+        }).catch(() => {});
+
+        const updatedStory: StoryDoc = {
+          ...bundle.story,
+          sceneCount: reindexed.length,
+          uploadedSceneCount: uploadedCount,
+        };
+        const nextBundle: StoryWorkspaceBundle = {
+          ...bundle,
+          story: updatedStory,
+          scenes: reindexed,
+          sceneVideos: nextVideos,
+        };
+
+        setStories((prev) =>
+          prev.map((s) =>
+            s.id === storyId
+              ? { ...s, sceneCount: reindexed.length, uploadedSceneCount: uploadedCount }
+              : s,
+          ),
+        );
+        setWorkspace((prev) => (prev?.story.id === storyId ? nextBundle : prev));
+        return { removed: plan.duplicateCount, bundle: nextBundle };
+      } finally {
+        dedupingStoryIdsRef.current.delete(storyId);
+      }
+    },
+    [],
+  );
+
   const openWorkspaceForStory = useCallback(
     async (uid: string, story: StoryDoc): Promise<StoryWorkspaceBundle> => {
       setActiveStoryId(story.id);
@@ -286,12 +383,33 @@ export function App() {
       if (bundle.thumbnail?.filename) {
         toSign.push({ folder: 'thumbnails', filename: bundle.thumbnail.filename });
       }
+      let signedMap: Record<string, { url: string; exists: boolean }> = {};
       if (toSign.length > 0) {
-        await hydrateMediaUrls(toSign);
+        try {
+          signedMap = await signMediaUrls(toSign);
+          setMediaUrls((prev) => ({ ...prev, ...signedMap }));
+        } catch {
+          // Non-fatal; views show local file expiration notice if unsigned
+        }
       }
+
+      // Automatically remove exact duplicate scene copies while preserving uploaded videos
+      if (bundle.story.status !== 'published' && bundle.scenes.length > 1) {
+        const res = await executeSceneDeduplication(bundle, signedMap, true).catch(() => ({
+          removed: 0,
+          bundle,
+        }));
+        if (res.removed > 0) {
+          toast.info(
+            `Removed ${res.removed} duplicate scene ${res.removed === 1 ? 'copy' : 'copies'} and kept your uploaded videos.`,
+          );
+          return res.bundle;
+        }
+      }
+
       return bundle;
     },
-    [hydrateMediaUrls],
+    [executeSceneDeduplication],
   );
 
   // Firebase Auth listener
@@ -644,30 +762,38 @@ export function App() {
     draft: Omit<ScriptDoc, 'id' | 'ownerId' | 'storyId' | 'createdAt' | 'updatedAt'>,
   ) {
     if (!user || !workspace) return;
-    const approved = await saveScript(user.uid, workspace.story.id, {
-      ...draft,
-      status: 'approved',
-      approvedAt: new Date().toISOString(),
-    });
-    const endingSummary = (draft.endingCliffhanger || draft.endingPunchline || '')
-      .trim()
-      .slice(0, 2000);
-    const nextDest = (draft.nextDestination || '').trim();
-    const storyPatch: Partial<StoryDoc> = {
-      ...(workspace.story.status !== 'published' ? { status: 'script_approved' as const } : {}),
-      ...(endingSummary ? { endingSummary } : {}),
-      ...(nextDest ? { nextDestination: nextDest } : {}),
-    };
-    if (Object.keys(storyPatch).length > 0) {
-      await updateStoryProgress(workspace.story.id, storyPatch);
-      patchStoryInState(workspace.story.id, storyPatch);
-    }
-    setWorkspace((prev) => (prev ? { ...prev, script: approved } : prev));
-    toast.success('Script approved! Scene prompt generation is now unlocked.');
+    if (approvingScriptRef.current || generatingScenesRef.current) return;
+    approvingScriptRef.current = true;
+    setApprovingScript(true);
+    try {
+      const approved = await saveScript(user.uid, workspace.story.id, {
+        ...draft,
+        status: 'approved',
+        approvedAt: new Date().toISOString(),
+      });
+      const endingSummary = (draft.endingCliffhanger || draft.endingPunchline || '')
+        .trim()
+        .slice(0, 2000);
+      const nextDest = (draft.nextDestination || '').trim();
+      const storyPatch: Partial<StoryDoc> = {
+        ...(workspace.story.status !== 'published' ? { status: 'script_approved' as const } : {}),
+        ...(endingSummary ? { endingSummary } : {}),
+        ...(nextDest ? { nextDestination: nextDest } : {}),
+      };
+      if (Object.keys(storyPatch).length > 0) {
+        await updateStoryProgress(workspace.story.id, storyPatch);
+        patchStoryInState(workspace.story.id, storyPatch);
+      }
+      setWorkspace((prev) => (prev ? { ...prev, script: approved } : prev));
+      toast.success('Script approved! Scene prompt generation is now unlocked.');
 
-    // Auto-divide into scenes right after approval when no scenes exist yet
-    if (workspace.scenes.length === 0) {
-      await handleGenerateScenes(approved);
+      // Auto-divide into scenes right after approval when no scenes exist yet
+      if (workspace.scenes.length === 0) {
+        await handleGenerateScenes(approved);
+      }
+    } finally {
+      approvingScriptRef.current = false;
+      setApprovingScript(false);
     }
   }
 
@@ -675,11 +801,13 @@ export function App() {
 
   async function handleGenerateScenes(overrideScript?: ScriptDoc) {
     if (!user || !workspace) return;
+    if (generatingScenesRef.current) return;
     const script = overrideScript || workspace.script;
     if (!script || script.status !== 'approved') {
       toast.error('Approve the script first before generating scene prompts.');
       return;
     }
+    generatingScenesRef.current = true;
     setGeneratingScenes(true);
     try {
       const generated = await apiGenerateScenes({
@@ -750,7 +878,27 @@ export function App() {
     } catch (err) {
       toast.error(extractErrorMessage(err, 'Scene prompt generation failed.'));
     } finally {
+      generatingScenesRef.current = false;
       setGeneratingScenes(false);
+    }
+  }
+
+  async function handleDeduplicateScenes() {
+    if (!workspace) return;
+    setDeduplicatingScenes(true);
+    try {
+      const res = await executeSceneDeduplication(workspace, mediaUrls, false);
+      if (res.removed > 0) {
+        toast.success(
+          `Removed ${res.removed} duplicate ${res.removed === 1 ? 'scene' : 'scenes'} and kept your uploaded videos.`,
+        );
+      } else {
+        toast.info('No duplicate scenes found.');
+      }
+    } catch (err) {
+      toast.error(extractErrorMessage(err, 'Unable to remove duplicate scenes.'));
+    } finally {
+      setDeduplicatingScenes(false);
     }
   }
 
@@ -892,32 +1040,38 @@ export function App() {
         [`scenes/${uploaded.filename}`]: { url: uploaded.url, exists: true },
       }));
 
-      const nextVideos = { ...workspace.sceneVideos, [sceneId]: saved };
-      const nextScenes = workspace.scenes.map((s) =>
-        s.id === sceneId ? { ...s, status: 'uploaded' as const } : s,
-      );
-      const uploadedCount = nextScenes.filter((s) => Boolean(nextVideos[s.id])).length;
-      const nextStatus =
-        workspace.story.status !== 'published' &&
-        uploadedCount === nextScenes.length &&
-        nextScenes.length > 0 &&
-        (workspace.story.status === 'script_approved' ||
-          workspace.story.status === 'script_generated' ||
-          workspace.story.status === 'draft')
-          ? 'scenes_ready'
-          : undefined;
+      let computedUploadedCount = 0;
+      let computedNextStatus: StoryDoc['status'] | undefined;
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        const nextVideos = { ...prev.sceneVideos, [sceneId]: saved };
+        const nextScenes = prev.scenes.map((s) =>
+          s.id === sceneId ? { ...s, status: 'uploaded' as const } : s,
+        );
+        computedUploadedCount = nextScenes.filter((s) => Boolean(nextVideos[s.id])).length;
+        computedNextStatus =
+          prev.story.status !== 'published' &&
+          computedUploadedCount === nextScenes.length &&
+          nextScenes.length > 0 &&
+          (prev.story.status === 'script_approved' ||
+            prev.story.status === 'script_generated' ||
+            prev.story.status === 'draft')
+            ? 'scenes_ready'
+            : undefined;
+        return { ...prev, scenes: nextScenes, sceneVideos: nextVideos };
+      });
 
+      const uploadedCount =
+        computedUploadedCount ||
+        workspace.scenes.filter((s) => s.id === sceneId || Boolean(workspace.sceneVideos[s.id])).length;
       await updateStoryProgress(workspace.story.id, {
         uploadedSceneCount: uploadedCount,
-        ...(nextStatus ? { status: nextStatus } : {}),
+        ...(computedNextStatus ? { status: computedNextStatus } : {}),
       });
       patchStoryInState(workspace.story.id, {
         uploadedSceneCount: uploadedCount,
-        ...(nextStatus ? { status: nextStatus } : {}),
+        ...(computedNextStatus ? { status: computedNextStatus } : {}),
       });
-      setWorkspace((prev) =>
-        prev ? { ...prev, scenes: nextScenes, sceneVideos: nextVideos } : prev,
-      );
       toast.success(
         `Uploaded ${uploaded.originalName} (${uploaded.width}×${uploaded.height}, ${uploaded.durationSec.toFixed(1)}s).`,
       );
@@ -1295,40 +1449,74 @@ export function App() {
     privacyStatus: 'private' | 'unlisted' | 'public';
     scheduledAtUtc?: string;
     retry?: boolean;
+    metadataOverride?: { title: string; description: string; tags: string[] };
   }) {
-    if (!user || !workspace || !workspace.finalVideo || !workspace.metadata) return;
+    if (!user || !workspace || !workspace.finalVideo || !workspace.metadata) {
+      toast.error('Approve both the rendered video and SEO metadata before uploading.');
+      return;
+    }
     if (ytStatus?.status !== 'connected' || !ytStatus.channel) {
       toast.error('Connect your YouTube channel before uploading.');
       return;
     }
+    if (launchingUploadRef.current || (activeUploadJob?.status === 'uploading' && !params.retry)) {
+      return;
+    }
 
+    launchingUploadRef.current = true;
     const storyId = workspace.story.id;
+    const channelId = ytStatus.channel.channelId;
+    const channelHandle = ytStatus.channel.handle;
+    const effectivePrivacy = params.mode === 'schedule' ? 'private' : params.privacyStatus;
+
     if (params.retry || !idempotencyKeysRef.current[storyId]) {
       idempotencyKeysRef.current[storyId] = `jjk_${storyId}_${crypto.randomUUID().slice(0, 12)}`;
     }
     const idempotencyKey = idempotencyKeysRef.current[storyId];
     const priorRetries = workspace.uploads.length;
 
-    const uploadRec = await createYouTubeUploadRecord(user.uid, {
+    const uploadTitle = (params.metadataOverride?.title ?? workspace.metadata.seoTitle).trim();
+    const uploadDescription = params.metadataOverride?.description ?? workspace.metadata.description;
+    const uploadTags = params.metadataOverride?.tags ?? workspace.metadata.tags;
+
+    let uploadRec: YouTubeUploadDoc | null = null;
+
+    setActiveUploadJob({
+      jobId: `pending_${idempotencyKey}`,
       storyId,
       idempotencyKey,
-      channelId: ytStatus.channel.channelId,
-      channelHandle: ytStatus.channel.handle,
-      uploadStatus: 'uploading',
+      status: 'uploading',
+      progress: 2,
+      stage: 'Preparing YouTube upload session...',
       processingStatus: 'uploading',
-      privacyStatus: params.mode === 'schedule' ? 'private' : params.privacyStatus,
-      scheduledPublishAtUtc: params.mode === 'schedule' ? params.scheduledAtUtc || '' : '',
+      privacyStatus: effectivePrivacy,
+      scheduledPublishAtUtc: params.mode === 'schedule' ? params.scheduledAtUtc : undefined,
       thumbnailUploaded: false,
-      errorMessage: '',
-      retryCount: params.retry ? priorRetries : 0,
+      channelId,
+      channelHandle,
     });
 
-    setWorkspace((prev) =>
-      prev && prev.story.id === storyId ? { ...prev, uploads: [uploadRec, ...prev.uploads] } : prev,
-    );
-    setAllUploads((prev) => [uploadRec, ...prev]);
-
     try {
+      uploadRec = await createYouTubeUploadRecord(user.uid, {
+        storyId,
+        idempotencyKey,
+        channelId,
+        channelHandle,
+        uploadStatus: 'uploading',
+        processingStatus: 'uploading',
+        privacyStatus: effectivePrivacy,
+        scheduledPublishAtUtc: params.mode === 'schedule' ? params.scheduledAtUtc || '' : '',
+        thumbnailUploaded: false,
+        errorMessage: '',
+        retryCount: params.retry ? priorRetries : 0,
+      });
+
+      const createdRec = uploadRec;
+      setWorkspace((prev) =>
+        prev && prev.story.id === storyId ? { ...prev, uploads: [createdRec, ...prev.uploads] } : prev,
+      );
+      setAllUploads((prev) => [createdRec, ...prev]);
+
       const categoryId =
         workspace.story.category === 'General Comedy' ||
         workspace.story.category === 'World Explorer Comedy'
@@ -1342,23 +1530,31 @@ export function App() {
         idempotencyKey,
         videoFilename: workspace.finalVideo.filename,
         thumbnailFilename: workspace.thumbnail?.approved ? workspace.thumbnail.filename : undefined,
-        title: workspace.metadata.seoTitle,
-        description: workspace.metadata.description,
-        tags: workspace.metadata.tags,
+        title: uploadTitle || workspace.story.title,
+        description: uploadDescription,
+        tags: uploadTags,
         categoryId,
         language: workspace.story.language,
         mode: params.mode,
-        privacyStatus: params.mode === 'schedule' ? 'private' : params.privacyStatus,
+        privacyStatus: effectivePrivacy,
         scheduledAtUtc: params.mode === 'schedule' ? params.scheduledAtUtc : undefined,
       });
 
       setActiveUploadJob(job);
 
       if (uploadPollRef.current) window.clearInterval(uploadPollRef.current);
+      let consecutivePollErrors = 0;
+      let pollInFlight = false;
+      const uploadRecId = createdRec.id;
+      const scheduleTz = workspace.schedule?.timezone;
+
       uploadPollRef.current = window.setInterval(() => {
+        if (pollInFlight) return;
+        pollInFlight = true;
         void (async () => {
           try {
             const latest = await apiGetYouTubeUploadJob(job.jobId);
+            consecutivePollErrors = 0;
             setActiveUploadJob(latest);
 
             if (
@@ -1372,7 +1568,7 @@ export function App() {
               const finalStoryStatus =
                 latest.status === 'scheduled' ? 'scheduled' : 'published';
 
-              await updateYouTubeUploadRecord(uploadRec.id, {
+              await updateYouTubeUploadRecord(uploadRecId, {
                 youtubeVideoId: latest.youtubeVideoId || '',
                 youtubeUrl: latest.youtubeUrl || '',
                 uploadStatus: latest.status,
@@ -1381,7 +1577,7 @@ export function App() {
                 scheduledPublishAtUtc: latest.scheduledPublishAtUtc || '',
                 thumbnailUploaded: latest.thumbnailUploaded,
                 errorMessage: latest.error || '',
-              });
+              }).catch(() => {});
 
               await updateStoryProgress(storyId, {
                 status: finalStoryStatus,
@@ -1389,7 +1585,7 @@ export function App() {
                 ...(latest.scheduledPublishAtUtc
                   ? { scheduledAtUtc: latest.scheduledPublishAtUtc }
                   : {}),
-              });
+              }).catch(() => {});
               patchStoryInState(storyId, {
                 status: finalStoryStatus,
                 latestYoutubeUrl: latest.youtubeUrl || '',
@@ -1398,24 +1594,24 @@ export function App() {
                   : {}),
               });
 
-              if (workspace.schedule) {
+              if (scheduleTz) {
                 await savePublishingSchedule(user.uid, storyId, {
                   mode: params.mode,
                   scheduledAtUtc: params.scheduledAtUtc || '',
-                  timezone: workspace.schedule.timezone,
+                  timezone: scheduleTz,
                   privacyStatus: latest.privacyStatus,
                   confirmed: true,
                   status: 'uploaded',
                 }).catch(() => {});
               }
 
-              await loadHistoryCaches(user.uid);
+              await loadHistoryCaches(user.uid).catch(() => {});
               setWorkspace((prev) =>
                 prev && prev.story.id === storyId
                   ? {
                       ...prev,
                       uploads: prev.uploads.map((u) =>
-                        u.id === uploadRec.id
+                        u.id === uploadRecId
                           ? {
                               ...u,
                               youtubeVideoId: latest.youtubeVideoId,
@@ -1438,23 +1634,26 @@ export function App() {
                   ? 'Confirmed! Video uploaded and scheduled on YouTube.'
                   : 'Confirmed! Video uploaded to YouTube.',
               );
+              if (latest.thumbnailWarning) {
+                toast.warning(latest.thumbnailWarning);
+              }
             } else if (latest.status === 'failed') {
               if (uploadPollRef.current) window.clearInterval(uploadPollRef.current);
               uploadPollRef.current = null;
               const errMsg = latest.error || 'YouTube upload failed.';
-              await updateYouTubeUploadRecord(uploadRec.id, {
+              await updateYouTubeUploadRecord(uploadRecId, {
                 uploadStatus: 'failed',
                 processingStatus: 'failed',
                 errorMessage: errMsg,
-              });
-              await updateStoryProgress(storyId, { status: 'upload_failed' });
+              }).catch(() => {});
+              await updateStoryProgress(storyId, { status: 'upload_failed' }).catch(() => {});
               patchStoryInState(storyId, { status: 'upload_failed' });
               setWorkspace((prev) =>
                 prev && prev.story.id === storyId
                   ? {
                       ...prev,
                       uploads: prev.uploads.map((u) =>
-                        u.id === uploadRec.id
+                        u.id === uploadRecId
                           ? { ...u, uploadStatus: 'failed', errorMessage: errMsg }
                           : u,
                       ),
@@ -1464,22 +1663,94 @@ export function App() {
               toast.error(errMsg);
             }
           } catch (pollErr) {
-            if (uploadPollRef.current) window.clearInterval(uploadPollRef.current);
-            uploadPollRef.current = null;
-            toast.error(extractErrorMessage(pollErr, 'Error checking YouTube upload progress.'));
+            const pollMsg = extractErrorMessage(pollErr, 'Error checking YouTube upload progress.');
+            const isJobGone =
+              /\b404\b/i.test(pollMsg) || /upload job not found/i.test(pollMsg);
+            consecutivePollErrors += 1;
+
+            if (isJobGone || consecutivePollErrors >= 6) {
+              if (uploadPollRef.current) window.clearInterval(uploadPollRef.current);
+              uploadPollRef.current = null;
+              const finalErr = isJobGone
+                ? 'Upload job was interrupted (server restarted). Check YouTube Studio or retry the upload.'
+                : `Lost connection while checking upload status: ${pollMsg}`;
+
+              setActiveUploadJob((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      status: 'failed',
+                      stage: 'Upload interrupted',
+                      error: finalErr,
+                    }
+                  : null,
+              );
+              await updateYouTubeUploadRecord(uploadRecId, {
+                uploadStatus: 'failed',
+                processingStatus: 'failed',
+                errorMessage: finalErr,
+              }).catch(() => {});
+              await updateStoryProgress(storyId, { status: 'upload_failed' }).catch(() => {});
+              patchStoryInState(storyId, { status: 'upload_failed' });
+              setWorkspace((prev) =>
+                prev && prev.story.id === storyId
+                  ? {
+                      ...prev,
+                      uploads: prev.uploads.map((u) =>
+                        u.id === uploadRecId
+                          ? { ...u, uploadStatus: 'failed', errorMessage: finalErr }
+                          : u,
+                      ),
+                    }
+                  : prev,
+              );
+              toast.error(finalErr);
+            }
+          } finally {
+            pollInFlight = false;
           }
         })();
       }, 1500);
     } catch (err) {
       const msg = extractErrorMessage(err, 'Failed to start YouTube upload.');
-      await updateYouTubeUploadRecord(uploadRec.id, {
-        uploadStatus: 'failed',
+      setActiveUploadJob({
+        jobId: `failed_${idempotencyKey}`,
+        storyId,
+        idempotencyKey,
+        status: 'failed',
+        progress: 0,
+        stage: 'Upload failed',
         processingStatus: 'failed',
-        errorMessage: msg,
-      }).catch(() => {});
+        privacyStatus: effectivePrivacy,
+        scheduledPublishAtUtc: params.mode === 'schedule' ? params.scheduledAtUtc : undefined,
+        thumbnailUploaded: false,
+        channelId,
+        channelHandle,
+        error: msg,
+      });
+      if (uploadRec) {
+        const failedRecId = uploadRec.id;
+        await updateYouTubeUploadRecord(failedRecId, {
+          uploadStatus: 'failed',
+          processingStatus: 'failed',
+          errorMessage: msg,
+        }).catch(() => {});
+        setWorkspace((prev) =>
+          prev && prev.story.id === storyId
+            ? {
+                ...prev,
+                uploads: prev.uploads.map((u) =>
+                  u.id === failedRecId ? { ...u, uploadStatus: 'failed', errorMessage: msg } : u,
+                ),
+              }
+            : prev,
+        );
+      }
       await updateStoryProgress(storyId, { status: 'upload_failed' }).catch(() => {});
       patchStoryInState(storyId, { status: 'upload_failed' });
       toast.error(msg);
+    } finally {
+      launchingUploadRef.current = false;
     }
   }
 
@@ -1538,10 +1809,22 @@ export function App() {
   }
 
   async function handleDeleteDraft(storyId: string) {
-    await deleteStoryDraft(storyId);
+    await deleteStoryDraft(storyId, user?.uid);
     const remaining = stories.filter((s) => s.id !== storyId);
     setStories(remaining);
     setAllSchedules((prev) => prev.filter((sc) => sc.storyId !== storyId));
+    setMetadataByStory((prev) => {
+      if (!(storyId in prev)) return prev;
+      const next = { ...prev };
+      delete next[storyId];
+      return next;
+    });
+    setFinalVideosByStory((prev) => {
+      if (!(storyId in prev)) return prev;
+      const next = { ...prev };
+      delete next[storyId];
+      return next;
+    });
     if (activeStoryId === storyId) {
       if (remaining.length > 0 && user) {
         await openWorkspaceForStory(user.uid, remaining[0]);
@@ -1550,7 +1833,7 @@ export function App() {
         setWorkspace(null);
       }
     }
-    toast.success('Draft deleted.');
+    toast.success('Story deleted.');
   }
 
   async function handleSaveProfile(
@@ -1796,6 +2079,7 @@ export function App() {
               onRefreshYouTube={() => refreshYouTubeStatus(user.uid, targetHandle)}
               onCreateStory={handleCreateStory}
               onOpenStory={(id, tab) => void handleSelectStory(id, tab)}
+              onDeleteStory={handleDeleteDraft}
             />
           )}
 
@@ -1806,7 +2090,9 @@ export function App() {
               providerStatus={providerStatus}
               generatingScript={generatingScript}
               polishingScript={polishingScript}
+              approvingScript={approvingScript}
               generatingScenes={generatingScenes}
+              deduplicatingScenes={deduplicatingScenes}
               uploadingSceneId={uploadingSceneId}
               uploadProgress={uploadProgress}
               onGenerateScript={(provider) =>
@@ -1822,6 +2108,7 @@ export function App() {
               onSaveScript={handleSaveScript}
               onApproveScript={handleApproveScript}
               onGenerateScenes={() => handleGenerateScenes()}
+              onDeduplicateScenes={handleDeduplicateScenes}
               onAddScene={handleAddScene}
               onUpdateScene={handleUpdateScene}
               onDeleteScene={handleDeleteScene}
@@ -1843,6 +2130,8 @@ export function App() {
               renderProgress={renderProgress}
               renderStage={renderStage}
               renderError={renderError}
+              deduplicatingScenes={deduplicatingScenes}
+              onDeduplicateScenes={handleDeduplicateScenes}
               onUpdateClipControls={handleUpdateClipControls}
               onStartRender={handleStartRender}
               onOpenApprovalModal={() => {

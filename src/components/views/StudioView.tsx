@@ -14,6 +14,7 @@ import {
   RefreshCw,
   ShieldAlert,
   Sparkles,
+  Trash2,
   Unlink,
   Volume2,
   Wand2,
@@ -22,6 +23,13 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/controls';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -94,6 +102,7 @@ interface StudioViewProps {
     autoGenerateScript: boolean,
   ) => Promise<void>;
   onOpenStory: (storyId: string, targetTab?: 'script-scenes' | 'video-editor' | 'metadata') => void;
+  onDeleteStory: (storyId: string) => Promise<void>;
 }
 
 export function StudioView({
@@ -108,6 +117,7 @@ export function StudioView({
   onRefreshYouTube,
   onCreateStory,
   onOpenStory,
+  onDeleteStory,
 }: StudioViewProps) {
   const worldStories = useMemo(
     () =>
@@ -138,6 +148,21 @@ export function StudioView({
   const [targetAudience, setTargetAudience] = useState(TARGET_AUDIENCES[0]);
   const [targetDurationSec, setTargetDurationSec] = useState<number>(270);
   const [comedyStyle, setComedyStyle] = useState(ALL_IN_ONE_TRAVEL_STYLE);
+  const [deleteTarget, setDeleteTarget] = useState<StoryDoc | null>(null);
+  const [deletingStory, setDeletingStory] = useState(false);
+
+  const confirmDeleteStory = async () => {
+    if (!deleteTarget) return;
+    setDeletingStory(true);
+    try {
+      await onDeleteStory(deleteTarget.id);
+      setDeleteTarget(null);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to delete story.');
+    } finally {
+      setDeletingStory(false);
+    }
+  };
   const [scriptModel, setScriptModel] = useState<AIProvider>('gemini');
   const [episodeNumber, setEpisodeNumber] = useState<number>(suggestedEpisodeNumber);
   const [locationPreset, setLocationPreset] = useState<string>(
@@ -327,18 +352,20 @@ export function StudioView({
     });
   };
 
+  const getVoiceSampleText = (charCode: 'J' | 'JK') =>
+    language === 'Tamil'
+      ? charCode === 'J'
+        ? 'ஹே ஜே.கே! இன்று என் காபி கப்பை யார் எடுத்தது?'
+        : 'நானில்லை ஜே... ஆனா அந்த கப் ரொம்ப சூப்பரா இருந்தது!'
+      : charCode === 'J'
+        ? 'Hey JK, wait a second—did you seriously drink my iced coffee again?'
+        : 'Me? Never! I was just protecting it from getting warm.';
+
   const handleTestVoice = async (charCode: 'J' | 'JK') => {
     unlockAudioContext();
     const rawVoice = charCode === 'J' ? voiceJ : voiceJK;
     const baseVoiceName = rawVoice.split(' ')[0].trim();
-    const sampleText =
-      language === 'Tamil'
-        ? charCode === 'J'
-          ? 'ஹே ஜே.கே! இன்று என் காபி கப்பை யார் எடுத்தது?'
-          : 'நானில்லை ஜே... ஆனா அந்த கப் ரொம்ப சூப்பரா இருந்தது!'
-        : charCode === 'J'
-          ? 'Hey JK, wait a second—did you seriously drink my iced coffee again?'
-          : 'Me? Never! I was just protecting it from getting warm.';
+    const sampleText = getVoiceSampleText(charCode);
     setPreviewingVoice(charCode);
     setVoiceSampleErrors((prev) => {
       const next = { ...prev };
@@ -346,7 +373,7 @@ export function StudioView({
       return next;
     });
     try {
-      const blob = await apiSynthesizeVoicePreview({
+      const result = await apiSynthesizeVoicePreview({
         text: sampleText,
         voiceName: baseVoiceName,
         style:
@@ -354,13 +381,15 @@ export function StudioView({
             ? 'Playful, expressive young male cartoon character with crisp comedic timing'
             : 'Witty, cheerful young female cartoon character with bright comedic timing',
       });
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(result.blob);
       const rendered: RenderedAudioSample = {
         id: `${charCode}-${baseVoiceName}-${Date.now()}`,
         label: `${charCode} · ${rawVoice} (${language})`,
         text: sampleText,
-        blob,
+        blob: result.blob,
         url,
+        dataUrl: result.dataUrl,
+        sourceNote: result.fallbackReason || (result.cached ? 'Cached' : undefined),
       };
       setVoiceSamples((prev) => {
         if (prev[charCode]?.url) URL.revokeObjectURL(prev[charCode]!.url);
@@ -1082,6 +1111,9 @@ export function StudioView({
                     loadingLabel={`Rendering J (${voiceJ.split(' ')[0]}) sample...`}
                     sample={voiceSamples.J || null}
                     error={voiceSampleErrors.J || null}
+                    fallbackText={getVoiceSampleText('J')}
+                    fallbackLang={language}
+                    onRetry={() => void handleTestVoice('J')}
                     onDismiss={() => dismissVoiceSample('J')}
                   />
                 </div>
@@ -1119,6 +1151,9 @@ export function StudioView({
                     loadingLabel={`Rendering JK (${voiceJK.split(' ')[0]}) sample...`}
                     sample={voiceSamples.JK || null}
                     error={voiceSampleErrors.JK || null}
+                    fallbackText={getVoiceSampleText('JK')}
+                    fallbackLang={language}
+                    onRetry={() => void handleTestVoice('JK')}
                     onDismiss={() => dismissVoiceSample('JK')}
                   />
                 </div>
@@ -1354,6 +1389,19 @@ export function StudioView({
                               Open
                               <ArrowRight className="h-3.5 w-3.5" />
                             </Button>
+                            {s.status !== 'published' && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="text-red-600 hover:text-red-700 hover:bg-red-50 px-2"
+                                onClick={() => setDeleteTarget(s)}
+                                aria-label={`Delete ${s.title}`}
+                                title="Delete story"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </Button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -1373,6 +1421,42 @@ export function StudioView({
           {...lightbox}
         />
       )}
+
+      <Dialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open && !deletingStory) setDeleteTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-md p-6">
+          <DialogHeader>
+            <DialogTitle>Delete story?</DialogTitle>
+            <DialogDescription>
+              This permanently removes{' '}
+              <span className="font-medium text-foreground">{deleteTarget?.title}</span> and its
+              draft script and scene prompts from your studio. Published episodes cannot be deleted.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="mt-4 flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setDeleteTarget(null)}
+              disabled={deletingStory}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              onClick={() => void confirmDeleteStory()}
+              disabled={deletingStory}
+            >
+              {deletingStory ? 'Deleting...' : 'Delete'}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

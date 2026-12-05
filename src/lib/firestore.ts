@@ -432,9 +432,37 @@ export async function updateStoryProgress(
   }
 }
 
-export async function deleteStoryDraft(storyId: string): Promise<void> {
+export async function deleteStoryDraft(storyId: string, uid?: string): Promise<void> {
   const path = `stories/${storyId}`;
   try {
+    if (uid) {
+      const childCollections = [
+        'scripts',
+        'scenes',
+        'scene_videos',
+        'final_videos',
+        'metadata',
+        'thumbnails',
+        'publishing_schedule',
+      ] as const;
+      await Promise.allSettled(
+        childCollections.map(async (colName) => {
+          const snap = await getDocs(
+            query(
+              collection(db, colName),
+              where('ownerId', '==', uid),
+              where('storyId', '==', storyId),
+              limit(60),
+            ),
+          );
+          await Promise.allSettled(
+            snap.docs
+              .filter((d) => !(colName === 'publishing_schedule' && d.data()?.status === 'uploaded'))
+              .map((d) => deleteDoc(d.ref)),
+          );
+        }),
+      );
+    }
     await deleteDoc(doc(db, 'stories', storyId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
@@ -465,10 +493,10 @@ export async function loadStoryWorkspace(uid: string, story: StoryDoc): Promise<
         handleFirestoreError(e, OperationType.LIST, 'scripts'),
       ),
       getDocs(
-        query(collection(db, 'scenes'), where('ownerId', '==', uid), where('storyId', '==', story.id), limit(40)),
+        query(collection(db, 'scenes'), where('ownerId', '==', uid), where('storyId', '==', story.id), limit(100)),
       ).catch((e) => handleFirestoreError(e, OperationType.LIST, 'scenes')),
       getDocs(
-        query(collection(db, 'scene_videos'), where('ownerId', '==', uid), where('storyId', '==', story.id), limit(40)),
+        query(collection(db, 'scene_videos'), where('ownerId', '==', uid), where('storyId', '==', story.id), limit(100)),
       ).catch((e) => handleFirestoreError(e, OperationType.LIST, 'scene_videos')),
       findOwnedStoryDoc('final_videos', uid, story.id).catch((e) =>
         handleFirestoreError(e, OperationType.LIST, 'final_videos'),
@@ -487,9 +515,15 @@ export async function loadStoryWorkspace(uid: string, story: StoryDoc): Promise<
       ).catch((e) => handleFirestoreError(e, OperationType.LIST, 'youtube_uploads')),
     ]);
 
+  const seenSceneIds = new Set<string>();
   const scenes = scenesSnap.docs
+    .filter((d) => {
+      if (seenSceneIds.has(d.id)) return false;
+      seenSceneIds.add(d.id);
+      return true;
+    })
     .map((d) => ({ id: d.id, ...(d.data() as Omit<SceneDoc, 'id'>) }))
-    .sort((a, b) => a.orderIndex - b.orderIndex);
+    .sort((a, b) => a.orderIndex - b.orderIndex || a.sceneNumber - b.sceneNumber || toMillis(a.createdAt) - toMillis(b.createdAt));
 
   const sceneVideos: Record<string, SceneVideoDoc> = {};
   for (const d of sceneVideosSnap.docs) {
@@ -571,8 +605,18 @@ export async function replaceStoryScenes(
   >,
 ): Promise<SceneDoc[]> {
   try {
+    // Always query Firestore directly for ALL existing scene docs of this story
+    // so stale client state or concurrent runs can never leave duplicate scenes behind.
+    const liveSnap = await getDocs(
+      query(collection(db, 'scenes'), where('ownerId', '==', uid), where('storyId', '==', storyId), limit(200)),
+    );
+    const idsToDelete = new Set<string>(existingSceneIds);
+    for (const d of liveSnap.docs) {
+      idsToDelete.add(d.id);
+    }
+
     const batch = writeBatch(db);
-    for (const oldId of existingSceneIds) {
+    for (const oldId of idsToDelete) {
       batch.delete(doc(db, 'scenes', oldId));
     }
     let cursor = 0;
@@ -612,6 +656,19 @@ export async function replaceStoryScenes(
     return created;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'scenes');
+  }
+}
+
+export async function deleteScenesBatch(sceneIds: string[]): Promise<void> {
+  if (sceneIds.length === 0) return;
+  try {
+    const batch = writeBatch(db);
+    for (const id of sceneIds) {
+      batch.delete(doc(db, 'scenes', id));
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, 'scenes');
   }
 }
 

@@ -19,13 +19,58 @@ async function getAuthHeaders(extra?: Record<string, string>): Promise<Record<st
   };
 }
 
+function describeNonJsonResponse(status: number, contentType: string, text: string): {
+  retryable: boolean;
+  message: string;
+} {
+  const lower = text.toLowerCase();
+  const isHtml = contentType.includes('text/html') || lower.includes('<!doctype') || lower.includes('<html');
+  if (status === 413 || lower.includes('entity too large') || lower.includes('payload too large')) {
+    return { retryable: false, message: 'File exceeded server request size limit.' };
+  }
+  if (isHtml) {
+    if (lower.includes('warm') || lower.includes('starting') || lower.includes('loading') || status >= 502) {
+      return {
+        retryable: true,
+        message: 'Studio server was waking up during the upload. Please try again in a moment.',
+      };
+    }
+    if (lower.includes('forbidden') || lower.includes('access denied') || status === 403) {
+      return {
+        retryable: false,
+        message: 'Preview session expired or forbidden. Please refresh the page and try again.',
+      };
+    }
+    if (lower.includes('sign in') || lower.includes('accounts.google.com') || lower.includes('login')) {
+      return {
+        retryable: false,
+        message: 'Preview session needs re-authentication. Please refresh the page and sign in again.',
+      };
+    }
+    const titleMatch = text.match(/<title[^>]*>([^<]{1,100})<\/title>/i);
+    const titleHint = titleMatch?.[1]?.trim();
+    return {
+      retryable: status === 200 || status >= 500,
+      message: titleHint
+        ? `Unexpected server response (${titleHint}). Please refresh the preview and retry.`
+        : `Server returned HTML instead of JSON (HTTP ${status}). Please refresh the preview and retry.`,
+    };
+  }
+  return {
+    retryable: status >= 502 && status <= 504,
+    message: text.slice(0, 180).trim() || `Request failed with HTTP ${status}`,
+  };
+}
+
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
   const text = await res.text();
   let parsed: unknown = {};
   try {
     parsed = text ? JSON.parse(text) : {};
   } catch {
-    if (!res.ok) throw new Error(text || `Request failed (${res.status})`);
+    const info = describeNonJsonResponse(res.status, contentType, text);
+    throw new Error(info.message);
   }
   if (!res.ok) {
     const errMsg =
@@ -310,18 +355,35 @@ export function stopActiveAudioPreview(): void {
   }
 }
 
+export interface SynthesizedVoicePreviewResult {
+  blob: Blob;
+  dataUrl: string;
+  mimeType: string;
+  provider?: 'gemini' | 'openai';
+  model?: string;
+  cached?: boolean;
+  fallbackReason?: string;
+}
+
 export async function apiSynthesizeVoicePreview(payload: {
   text: string;
   voiceName: string;
   style?: string;
-}): Promise<Blob> {
+}): Promise<SynthesizedVoicePreviewResult> {
   const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
   const res = await fetch('/api/ai/tts', {
     method: 'POST',
     headers,
     body: JSON.stringify({ ...payload, format: 'base64' }),
   });
-  const data = await parseJsonOrThrow<{ audioBase64: string; mimeType?: string }>(res);
+  const data = await parseJsonOrThrow<{
+    audioBase64: string;
+    mimeType?: string;
+    provider?: 'gemini' | 'openai';
+    model?: string;
+    cached?: boolean;
+    fallbackReason?: string;
+  }>(res);
   if (!data.audioBase64) {
     throw new Error('Server returned an empty audio preview.');
   }
@@ -330,8 +392,18 @@ export async function apiSynthesizeVoicePreview(payload: {
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  const mime = data.mimeType && data.mimeType.startsWith('audio/') ? data.mimeType : 'audio/wav';
-  return new Blob([bytes], { type: mime });
+  const mimeType =
+    data.mimeType && data.mimeType.startsWith('audio/') ? data.mimeType : 'audio/wav';
+  const blob = new Blob([bytes], { type: mimeType });
+  return {
+    blob,
+    dataUrl: `data:${mimeType};base64,${data.audioBase64}`,
+    mimeType,
+    provider: data.provider,
+    model: data.model,
+    cached: data.cached,
+    fallbackReason: data.fallbackReason,
+  };
 }
 
 export function unlockAudioContext(): void {
@@ -531,42 +603,224 @@ export interface UploadedSceneVideoDTO {
   url: string;
 }
 
+const SCENE_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks stay safely below 32 MB proxy cap
+const SCENE_UPLOAD_MAX_BYTES = 250 * 1024 * 1024; // 250 MB max
+
+async function sleepMs(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForServerWarm(): Promise<void> {
+  try {
+    const res = await fetch('/api/health', { credentials: 'same-origin', cache: 'no-store' });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.ok && ct.includes('application/json')) return;
+  } catch {
+    // Ignore transient wakeup errors
+  }
+}
+
+async function uploadFetchJsonWithRetry<T>(
+  url: string,
+  buildInit: (token: string) => RequestInit,
+  maxAttempts = 3,
+): Promise<T> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Please sign in with Google first.');
+  let token = await user.getIdToken();
+  let refreshedToken = false;
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        ...buildInit(token),
+      });
+
+      if (res.status === 401 && !refreshedToken) {
+        refreshedToken = true;
+        token = await user.getIdToken(true);
+        continue;
+      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const text = await res.text();
+      let parsed: unknown = null;
+      try {
+        parsed = text ? JSON.parse(text) : {};
+      } catch {
+        const info = describeNonJsonResponse(res.status, contentType, text);
+        lastError = new Error(info.message);
+        if (info.retryable && attempt < maxAttempts) {
+          await sleepMs(1200 * attempt);
+          await waitForServerWarm();
+          continue;
+        }
+        throw lastError;
+      }
+
+      if (res.ok) {
+        return parsed as T;
+      }
+
+      const serverMsg =
+        typeof parsed === 'object' && parsed !== null && 'error' in parsed
+          ? String((parsed as { error: unknown }).error)
+          : `Upload failed (HTTP ${res.status})`;
+      lastError = new Error(serverMsg);
+
+      if (res.status >= 502 && res.status <= 504 && attempt < maxAttempts) {
+        await sleepMs(1200 * attempt);
+        await waitForServerWarm();
+        continue;
+      }
+      throw lastError;
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error('Network error while uploading video.');
+      const isNetworkErr =
+        err instanceof TypeError || /network|failed to fetch|load failed/i.test(lastError.message);
+      if (isNetworkErr && attempt < maxAttempts) {
+        await sleepMs(1200 * attempt);
+        await waitForServerWarm();
+        continue;
+      }
+      throw lastError;
+    }
+  }
+
+  throw lastError || new Error('Scene video upload failed.');
+}
+
+async function uploadSceneVideoChunked(
+  file: File,
+  onProgress?: (pct: number) => void,
+): Promise<UploadedSceneVideoDTO> {
+  onProgress?.(4);
+  const initRes = await uploadFetchJsonWithRetry<{
+    uploadId: string;
+    chunkSize: number;
+    totalChunks: number;
+  }>('/api/uploads/scene/init', (token) => ({
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      originalName: file.name || 'scene.mp4',
+      mimeType: file.type || 'video/mp4',
+      totalSize: file.size,
+      chunkSize: SCENE_UPLOAD_CHUNK_BYTES,
+    }),
+  }));
+
+  const { uploadId, chunkSize, totalChunks } = initRes;
+  onProgress?.(8);
+
+  try {
+    for (let idx = 0; idx < totalChunks; idx++) {
+      const start = idx * chunkSize;
+      const end = Math.min(file.size, start + chunkSize);
+      const slice = file.slice(start, end);
+      const buf = await slice.arrayBuffer();
+
+      const qs = new URLSearchParams({
+        uploadId,
+        chunkIndex: String(idx),
+      }).toString();
+
+      await uploadFetchJsonWithRetry<{ ok: boolean; receivedCount: number; totalChunks: number }>(
+        `/api/uploads/scene/chunk?${qs}`,
+        (token) => ({
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/octet-stream',
+          },
+          body: buf,
+        }),
+      );
+
+      const pct = Math.min(92, Math.round(8 + ((idx + 1) / totalChunks) * 84));
+      onProgress?.(pct);
+    }
+
+    onProgress?.(95);
+    const completed = await uploadFetchJsonWithRetry<UploadedSceneVideoDTO>(
+      '/api/uploads/scene/complete',
+      (token) => ({
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ uploadId }),
+      }),
+    );
+    onProgress?.(100);
+    return completed;
+  } catch (err) {
+    // Best-effort abort so abandoned partial chunks are cleaned up promptly
+    const user = auth.currentUser;
+    if (user) {
+      user
+        .getIdToken()
+        .then((token) =>
+          fetch(`/api/uploads/scene/${encodeURIComponent(uploadId)}`, {
+            method: 'DELETE',
+            credentials: 'same-origin',
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+        )
+        .catch(() => {});
+    }
+    throw err;
+  }
+}
+
 export async function apiUploadSceneVideo(
   file: File,
   onProgress?: (pct: number) => void,
 ): Promise<UploadedSceneVideoDTO> {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Please sign in with Google first.');
-  const idToken = await user.getIdToken();
+  if (!file || file.size <= 0) {
+    throw new Error('Selected video file is empty.');
+  }
+  if (file.size > SCENE_UPLOAD_MAX_BYTES) {
+    throw new Error('Video file exceeds the 250 MB per-scene limit.');
+  }
 
-  return new Promise((resolve, reject) => {
-    const form = new FormData();
-    form.append('video', file);
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/uploads/scene');
-    xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
+  // Always use chunked uploads for clips above 4 MB so we stay safely under proxy 32 MB limits
+  // and provide reliable per-chunk progress and automatic retry on server wake-up.
+  if (file.size > SCENE_UPLOAD_CHUNK_BYTES) {
+    return uploadSceneVideoChunked(file, onProgress);
+  }
 
-    xhr.upload.onprogress = (evt) => {
-      if (evt.lengthComputable && onProgress) {
-        onProgress(Math.round((evt.loaded / evt.total) * 90));
-      }
-    };
-    xhr.onload = () => {
-      try {
-        const json = JSON.parse(xhr.responseText || '{}') as UploadedSceneVideoDTO & { error?: string };
-        if (xhr.status >= 200 && xhr.status < 300) {
-          onProgress?.(100);
-          resolve(json);
-        } else {
-          reject(new Error(json.error || `Upload failed (${xhr.status})`));
-        }
-      } catch {
-        reject(new Error(`Upload failed (${xhr.status})`));
-      }
-    };
-    xhr.onerror = () => reject(new Error('Network error while uploading scene video.'));
-    xhr.send(form);
-  });
+  onProgress?.(18);
+  try {
+    const result = await uploadFetchJsonWithRetry<UploadedSceneVideoDTO>(
+      '/api/uploads/scene',
+      (token) => {
+        const form = new FormData();
+        form.append('video', file);
+        return {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: form,
+        };
+      },
+    );
+    onProgress?.(100);
+    return result;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    // If multipart form upload was blocked by a proxy size/content-type quirk, retry via raw chunked upload
+    if (/size limit|html instead of json|waking up/i.test(msg)) {
+      return uploadSceneVideoChunked(file, onProgress);
+    }
+    throw err;
+  }
 }
 
 export async function apiUploadAudio(file: File): Promise<{
@@ -672,7 +926,7 @@ export async function apiGetYouTubeStatus(expectedHandle: string): Promise<YouTu
   const headers = await getAuthHeaders();
   const res = await fetch(
     `/api/youtube/status?expectedHandle=${encodeURIComponent(expectedHandle)}`,
-    { headers },
+    { headers, credentials: 'same-origin', cache: 'no-store' },
   );
   return parseJsonOrThrow<YouTubeStatusResponse>(res);
 }
@@ -706,6 +960,7 @@ export interface YouTubeUploadJobDTO {
   privacyStatus: 'private' | 'unlisted' | 'public';
   scheduledPublishAtUtc?: string;
   thumbnailUploaded: boolean;
+  thumbnailWarning?: string;
   channelId: string;
   channelHandle: string;
   error?: string;
@@ -729,6 +984,8 @@ export async function apiStartYouTubeUpload(payload: {
   const res = await fetch('/api/youtube/upload', {
     method: 'POST',
     headers,
+    credentials: 'same-origin',
+    cache: 'no-store',
     body: JSON.stringify(payload),
   });
   return parseJsonOrThrow<YouTubeUploadJobDTO>(res);
@@ -736,7 +993,11 @@ export async function apiStartYouTubeUpload(payload: {
 
 export async function apiGetYouTubeUploadJob(jobId: string): Promise<YouTubeUploadJobDTO> {
   const headers = await getAuthHeaders();
-  const res = await fetch(`/api/youtube/upload/${encodeURIComponent(jobId)}`, { headers });
+  const res = await fetch(`/api/youtube/upload/${encodeURIComponent(jobId)}`, {
+    headers,
+    credentials: 'same-origin',
+    cache: 'no-store',
+  });
   return parseJsonOrThrow<YouTubeUploadJobDTO>(res);
 }
 

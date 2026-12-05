@@ -184,8 +184,15 @@ export async function handleYouTubeOAuthCallback(code: string, stateToken: strin
 
   const vault = readVault();
   const existing = vault[state.uid];
-  const refreshToken =
-    tokenData.refresh_token || (existing ? decryptText(existing.encryptedRefreshToken) : '');
+  let fallbackRefresh = '';
+  if (!tokenData.refresh_token && existing) {
+    try {
+      fallbackRefresh = decryptText(existing.encryptedRefreshToken);
+    } catch {
+      fallbackRefresh = '';
+    }
+  }
+  const refreshToken = tokenData.refresh_token || fallbackRefresh;
 
   if (!refreshToken) {
     throw new Error('Google did not return an offline refresh token. Please disconnect and consent again.');
@@ -358,6 +365,7 @@ export interface YouTubeUploadJob {
   privacyStatus: 'private' | 'unlisted' | 'public';
   scheduledPublishAtUtc?: string;
   thumbnailUploaded: boolean;
+  thumbnailWarning?: string;
   channelId: string;
   channelHandle: string;
   error?: string;
@@ -429,6 +437,140 @@ export function startYouTubeResumableUpload(params: YouTubeUploadParams): YouTub
   return job;
 }
 
+/**
+ * Strips angle brackets rejected by YouTube Data API v3 (invalidTitle / invalidDescription)
+ * and trims to maxLen UTF-16 code units.
+ */
+function sanitizeYouTubeText(raw: string, maxLen: number): string {
+  return (raw || '')
+    .replace(/[<>]/g, '')
+    .replace(/\u0000/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+/**
+ * YouTube Data API v3 rejects `videos.insert` with HTTP 400 `invalidTags` if any tag
+ * contains `<`, `>`, commas, or if the combined tag length exceeds 500 characters
+ * (multi-word tags are counted wrapped in quotes plus commas between tags).
+ */
+export function sanitizeYouTubeTags(rawTags: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  let totalCost = 0;
+  const MAX_BUDGET = 480; // Safe margin below YouTube's strict 500-char limit
+
+  for (const item of rawTags || []) {
+    const cleaned = String(item || '')
+      .replace(/^#+/, '')
+      .replace(/[<>,\r\n\t"\\]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 60);
+    if (!cleaned || cleaned.length < 2) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+
+    // YouTube wraps tags containing spaces in double-quotes when counting the 500-char cap
+    const tagCost = cleaned.includes(' ') ? cleaned.length + 2 : cleaned.length;
+    const separatorCost = out.length > 0 ? 1 : 0;
+    if (totalCost + separatorCost + tagCost > MAX_BUDGET) {
+      continue;
+    }
+    seen.add(key);
+    out.push(cleaned);
+    totalCost += separatorCost + tagCost;
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+
+function formatYouTubeApiError(status: number, bodyText: string, fallback: string): string {
+  try {
+    const errJson = JSON.parse(bodyText) as {
+      error?: {
+        message?: string;
+        errors?: Array<{ reason?: string; message?: string }>;
+      };
+    };
+    const reason = errJson.error?.errors?.[0]?.reason;
+    const msg = errJson.error?.message || errJson.error?.errors?.[0]?.message;
+    if (reason === 'quotaExceeded') {
+      return 'YouTube API daily quota exceeded. Try again after quota resets (midnight Pacific).';
+    }
+    if (reason === 'uploadLimitExceeded') {
+      return 'YouTube channel daily upload limit reached. Please retry later.';
+    }
+    if (reason === 'youtubeSignupRequired') {
+      return 'This Google account does not have an active YouTube channel created yet.';
+    }
+    if (reason === 'forbidden' || reason === 'insufficientPermissions') {
+      return 'Missing YouTube upload permission. Disconnect and reconnect your channel, making sure to check the YouTube upload permission box.';
+    }
+    if (reason === 'invalidTags') {
+      return `YouTube rejected one or more tags: ${msg || 'remove special characters or shorten tags.'}`;
+    }
+    if (reason === 'invalidTitle') {
+      return `YouTube rejected the title: ${msg || 'keep under 100 characters without < or >.'}`;
+    }
+    if (reason === 'invalidPublishAt') {
+      return 'YouTube rejected the scheduled publish time. Choose a date/time further in the future.';
+    }
+    if (status === 401) {
+      return 'YouTube authorization expired. Please reconnect your YouTube channel and retry.';
+    }
+    if (msg) {
+      return `${msg} (HTTP ${status}${reason ? ` · ${reason}` : ''})`;
+    }
+  } catch {
+    // Non-JSON response
+  }
+  const snippet = bodyText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220);
+  return snippet ? `${fallback} (HTTP ${status}): ${snippet}` : `${fallback} (HTTP ${status}).`;
+}
+
+function parseCommittedRangeEnd(rangeHeader: string | null): number | null {
+  if (!rangeHeader) return null;
+  const match = /bytes=\d+-(\d+)/i.exec(rangeHeader);
+  if (!match) return null;
+  const end = Number(match[1]);
+  return Number.isFinite(end) && end >= 0 ? end : null;
+}
+
+async function queryResumableUploadOffset(
+  uploadUri: string,
+  totalBytes: number,
+): Promise<
+  | { kind: 'offset'; nextOffset: number }
+  | { kind: 'done'; video: { id?: string; status?: { privacyStatus?: string; uploadStatus?: string } } }
+  | { kind: 'expired' }
+> {
+  const probeRes = await fetch(uploadUri, {
+    method: 'PUT',
+    redirect: 'manual',
+    headers: {
+      'Content-Length': '0',
+      'Content-Range': `bytes */${totalBytes}`,
+    },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (probeRes.status === 200 || probeRes.status === 201) {
+    const video = (await probeRes.json()) as {
+      id?: string;
+      status?: { privacyStatus?: string; uploadStatus?: string };
+    };
+    return { kind: 'done', video };
+  }
+  if (probeRes.status === 308) {
+    const committedEnd = parseCommittedRangeEnd(probeRes.headers.get('range'));
+    return { kind: 'offset', nextOffset: committedEnd !== null ? committedEnd + 1 : 0 };
+  }
+  if (probeRes.status === 404 || probeRes.status === 410) {
+    return { kind: 'expired' };
+  }
+  return { kind: 'offset', nextOffset: 0 };
+}
+
 async function executeResumableUpload(
   params: YouTubeUploadParams,
   videoPath: string,
@@ -436,20 +578,27 @@ async function executeResumableUpload(
   publishAt: string | undefined,
   job: YouTubeUploadJob,
 ): Promise<void> {
+  let fileHandle: fs.promises.FileHandle | null = null;
   try {
     const { accessToken, record } = await getValidAccessToken(params.uid);
     job.channelId = record.channel?.channelId || '';
     job.channelHandle = record.channel?.handle || '';
 
-    const videoBuffer = fs.readFileSync(videoPath);
-    const totalBytes = videoBuffer.length;
+    const stat = await fs.promises.stat(videoPath);
+    const totalBytes = stat.size;
+    if (totalBytes <= 0) {
+      throw new Error('Rendered video file is empty. Please re-render the video before uploading.');
+    }
     const defaultAudioLanguage = params.language === 'Tamil' ? 'ta' : 'en';
+    const cleanTitle = sanitizeYouTubeText(params.title, 100) || 'J & JK Episode';
+    const cleanDescription = sanitizeYouTubeText(params.description, 5000);
+    const cleanTags = sanitizeYouTubeTags(params.tags);
 
     const snippetBody = {
       snippet: {
-        title: params.title.trim().slice(0, 100),
-        description: params.description.trim().slice(0, 5000),
-        tags: params.tags.slice(0, 30),
+        title: cleanTitle,
+        description: cleanDescription,
+        ...(cleanTags.length > 0 ? { tags: cleanTags } : {}),
         categoryId: params.categoryId || '23', // 23 = Comedy (1 = Film & Animation, 27 = Education)
         defaultLanguage: defaultAudioLanguage,
         defaultAudioLanguage,
@@ -475,21 +624,13 @@ async function executeResumableUpload(
           'X-Upload-Content-Type': 'video/mp4',
         },
         body: JSON.stringify(snippetBody),
+        signal: AbortSignal.timeout(45_000),
       },
     );
 
     if (!initRes.ok) {
-      const errJson = (await initRes.json().catch(() => ({}))) as {
-        error?: { message?: string; errors?: Array<{ reason?: string }> };
-      };
-      const reason = errJson.error?.errors?.[0]?.reason;
-      if (reason === 'quotaExceeded') {
-        throw new Error('YouTube API daily quota exceeded. Try again after quota resets (midnight Pacific).');
-      }
-      if (reason === 'uploadLimitExceeded') {
-        throw new Error('YouTube channel daily upload limit reached. Please retry later.');
-      }
-      throw new Error(errJson.error?.message || `Failed to initiate YouTube upload (HTTP ${initRes.status}).`);
+      const errText = await initRes.text().catch(() => '');
+      throw new Error(formatYouTubeApiError(initRes.status, errText, 'Failed to initiate YouTube upload'));
     }
 
     const uploadUri = initRes.headers.get('location');
@@ -497,49 +638,110 @@ async function executeResumableUpload(
       throw new Error('YouTube did not return a resumable upload session URL.');
     }
 
-    // Upload in 2 MiB chunks (multiple of 256 KiB required by YouTube resumable protocol)
-    const chunkSize = 2 * 1024 * 1024;
+    // Stream in 8 MiB chunks (strict multiple of 256 KiB required by YouTube resumable protocol)
+    const chunkSize = 8 * 1024 * 1024;
+    fileHandle = await fs.promises.open(videoPath, 'r');
     let offset = 0;
     let uploadedVideo: { id?: string; status?: { privacyStatus?: string; uploadStatus?: string } } | null = null;
-
-    job.stage = 'Uploading video chunks to YouTube';
+    const totalChunks = Math.ceil(totalBytes / chunkSize);
 
     while (offset < totalBytes) {
-      const end = Math.min(offset + chunkSize, totalBytes);
-      const chunk = videoBuffer.subarray(offset, end);
+      const currentChunkNum = Math.floor(offset / chunkSize) + 1;
+      const chunkLen = Math.min(chunkSize, totalBytes - offset);
+      const end = offset + chunkLen;
+      const chunkBuf = Buffer.allocUnsafe(chunkLen);
+      let bytesReadTotal = 0;
+      while (bytesReadTotal < chunkLen) {
+        const { bytesRead } = await fileHandle.read(
+          chunkBuf,
+          bytesReadTotal,
+          chunkLen - bytesReadTotal,
+          offset + bytesReadTotal,
+        );
+        if (bytesRead <= 0) break;
+        bytesReadTotal += bytesRead;
+      }
+      if (bytesReadTotal !== chunkLen) {
+        throw new Error('Unexpected end of rendered video file while reading upload chunk.');
+      }
+
+      job.stage = `Uploading to YouTube (part ${currentChunkNum}/${totalChunks})`;
       let chunkDone = false;
 
-      for (let attempt = 1; attempt <= 3 && !chunkDone; attempt++) {
-        const putRes = await fetch(uploadUri, {
-          method: 'PUT',
-          headers: {
-            'Content-Length': String(chunk.length),
-            'Content-Type': 'video/mp4',
-            'Content-Range': `bytes ${offset}-${end - 1}/${totalBytes}`,
-          },
-          body: chunk,
-        });
+      for (let attempt = 1; attempt <= 4 && !chunkDone; attempt++) {
+        try {
+          const putRes = await fetch(uploadUri, {
+            method: 'PUT',
+            redirect: 'manual',
+            headers: {
+              'Content-Length': String(chunkLen),
+              'Content-Type': 'video/mp4',
+              'Content-Range': `bytes ${offset}-${end - 1}/${totalBytes}`,
+            },
+            body: chunkBuf,
+            signal: AbortSignal.timeout(120_000),
+          });
 
-        if (putRes.status === 308) {
-          offset = end;
-          job.progress = Math.min(88, Math.round(10 + (offset / totalBytes) * 78));
-          chunkDone = true;
-        } else if (putRes.status === 200 || putRes.status === 201) {
-          uploadedVideo = (await putRes.json()) as {
-            id?: string;
-            status?: { privacyStatus?: string; uploadStatus?: string };
-          };
-          offset = totalBytes;
-          job.progress = 90;
-          chunkDone = true;
-        } else if (putRes.status >= 500 || putRes.status === 429) {
-          if (attempt === 3) {
-            throw new Error(`YouTube chunk upload failed after 3 retries (HTTP ${putRes.status}).`);
+          if (putRes.status === 308) {
+            const committedEnd = parseCommittedRangeEnd(putRes.headers.get('range'));
+            offset = committedEnd !== null ? Math.min(totalBytes, committedEnd + 1) : end;
+            job.progress = Math.min(88, Math.round(10 + (offset / totalBytes) * 78));
+            chunkDone = true;
+          } else if (putRes.status === 200 || putRes.status === 201) {
+            uploadedVideo = (await putRes.json()) as {
+              id?: string;
+              status?: { privacyStatus?: string; uploadStatus?: string };
+            };
+            offset = totalBytes;
+            job.progress = 90;
+            chunkDone = true;
+          } else if (putRes.status >= 500 || putRes.status === 429) {
+            if (attempt === 4) {
+              const errText = await putRes.text().catch(() => '');
+              throw new Error(
+                formatYouTubeApiError(putRes.status, errText, 'YouTube chunk upload failed after retries'),
+              );
+            }
+            await new Promise((r) => setTimeout(r, 1200 * attempt));
+            const resumed = await queryResumableUploadOffset(uploadUri, totalBytes).catch(() => null);
+            if (resumed?.kind === 'done') {
+              uploadedVideo = resumed.video;
+              offset = totalBytes;
+              job.progress = 90;
+              chunkDone = true;
+            } else if (resumed?.kind === 'expired') {
+              throw new Error('YouTube upload session expired mid-transfer. Click Retry Upload to start a fresh session.');
+            } else if (resumed?.kind === 'offset' && resumed.nextOffset !== offset) {
+              offset = resumed.nextOffset;
+              job.progress = Math.min(88, Math.round(10 + (offset / totalBytes) * 78));
+              chunkDone = true;
+            }
+          } else {
+            const text = await putRes.text().catch(() => '');
+            throw new Error(formatYouTubeApiError(putRes.status, text, 'YouTube rejected video upload'));
           }
-          await new Promise((r) => setTimeout(r, 1000 * attempt));
-        } else {
-          const text = await putRes.text();
-          throw new Error(`YouTube rejected video upload (HTTP ${putRes.status}): ${text.slice(0, 300)}`);
+        } catch (chunkErr) {
+          const isTimeoutOrNet =
+            chunkErr instanceof Error &&
+            (chunkErr.name === 'TimeoutError' ||
+              chunkErr.name === 'AbortError' ||
+              /fetch failed|ECONNRESET|ETIMEDOUT|socket|network/i.test(chunkErr.message));
+          if (isTimeoutOrNet && attempt < 4) {
+            await new Promise((r) => setTimeout(r, 1500 * attempt));
+            const resumed = await queryResumableUploadOffset(uploadUri, totalBytes).catch(() => null);
+            if (resumed?.kind === 'done') {
+              uploadedVideo = resumed.video;
+              offset = totalBytes;
+              job.progress = 90;
+              chunkDone = true;
+            } else if (resumed?.kind === 'offset' && resumed.nextOffset !== offset) {
+              offset = resumed.nextOffset;
+              job.progress = Math.min(88, Math.round(10 + (offset / totalBytes) * 78));
+              chunkDone = true;
+            }
+            continue;
+          }
+          throw chunkErr;
         }
       }
     }
@@ -551,29 +753,40 @@ async function executeResumableUpload(
     job.youtubeVideoId = uploadedVideo.id;
     job.youtubeUrl = `https://www.youtube.com/watch?v=${uploadedVideo.id}`;
 
-    // Optional thumbnail upload
+    // Optional thumbnail upload (never fails an already-confirmed video upload)
     if (params.thumbnailFilename && isSafeFilename(params.thumbnailFilename)) {
       const thumbPath = safeResolve(THUMBNAILS_DIR, params.uid, params.thumbnailFilename);
       if (fs.existsSync(thumbPath)) {
-        job.stage = 'Uploading custom thumbnail';
-        job.progress = 94;
-        const ext = params.thumbnailFilename.toLowerCase();
-        const mime = ext.endsWith('.png') ? 'image/png' : ext.endsWith('.webp') ? 'image/webp' : 'image/jpeg';
-        const thumbBytes = fs.readFileSync(thumbPath);
-        const thumbRes = await fetch(
-          `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(uploadedVideo.id)}&uploadType=media`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              'Content-Type': mime,
-              'Content-Length': String(thumbBytes.length),
+        try {
+          job.stage = 'Uploading custom thumbnail';
+          job.progress = 94;
+          const ext = params.thumbnailFilename.toLowerCase();
+          const mime = ext.endsWith('.png') ? 'image/png' : ext.endsWith('.webp') ? 'image/webp' : 'image/jpeg';
+          const thumbBytes = await fs.promises.readFile(thumbPath);
+          const thumbRes = await fetch(
+            `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(uploadedVideo.id)}&uploadType=media`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': mime,
+                'Content-Length': String(thumbBytes.length),
+              },
+              body: thumbBytes,
+              signal: AbortSignal.timeout(45_000),
             },
-            body: thumbBytes,
-          },
-        );
-        if (thumbRes.ok) {
-          job.thumbnailUploaded = true;
+          );
+          if (thumbRes.ok) {
+            job.thumbnailUploaded = true;
+          } else {
+            const thumbErr = await thumbRes.text().catch(() => '');
+            job.thumbnailWarning =
+              thumbRes.status === 403
+                ? 'Video uploaded, but YouTube requires phone verification on your channel to set custom thumbnails.'
+                : formatYouTubeApiError(thumbRes.status, thumbErr, 'Video uploaded, but custom thumbnail could not be applied');
+          }
+        } catch {
+          job.thumbnailWarning = 'Video uploaded, but the custom thumbnail upload timed out. You can set it in YouTube Studio.';
         }
       }
     }
@@ -586,6 +799,10 @@ async function executeResumableUpload(
     job.status = 'failed';
     job.stage = 'Upload failed';
     job.error = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (fileHandle) {
+      await fileHandle.close().catch(() => {});
+    }
   }
 }
 

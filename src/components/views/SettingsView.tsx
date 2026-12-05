@@ -108,6 +108,9 @@ export function SettingsView({
   const [playingVoice, setPlayingVoice] = useState<string | null>(null);
   const [voiceSamples, setVoiceSamples] = useState<Partial<Record<'J' | 'JK', RenderedAudioSample>>>({});
   const [voiceErrors, setVoiceErrors] = useState<Partial<Record<'J' | 'JK', string>>>({});
+  const [lastVoiceAttempt, setLastVoiceAttempt] = useState<
+    Partial<Record<'J' | 'JK', { key: string; preset: string; language: StoryLanguage; text: string }>>
+  >({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const [lightbox, setLightbox] = useState<{
@@ -226,6 +229,10 @@ export function SettingsView({
           ? "Hey, I'm J! Trust me, this plan is totally going to work."
           : "I'm JK. Every time he says trust me, we end up in trouble.";
 
+    setLastVoiceAttempt((prev) => ({
+      ...prev,
+      [slot]: { key, preset: voicePreset, language, text: sample },
+    }));
     setPlayingVoice(key);
     setVoiceErrors((prev) => {
       const next = { ...prev };
@@ -233,18 +240,20 @@ export function SettingsView({
       return next;
     });
     try {
-      const blob = await apiSynthesizeVoicePreview({
+      const result = await apiSynthesizeVoicePreview({
         text: sample,
         voiceName: baseVoice,
         style: language === 'Tamil' ? 'Natural lively Tamil cartoon dialogue' : 'Upbeat cartoon comedy dialogue',
       });
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(result.blob);
       const rendered: RenderedAudioSample = {
         id: `${key}-${baseVoice}-${Date.now()}`,
         label: `${slot} · ${voicePreset} (${language})`,
         text: sample,
-        blob,
+        blob: result.blob,
         url,
+        dataUrl: result.dataUrl,
+        sourceNote: result.fallbackReason || (result.cached ? 'Cached' : undefined),
       };
       setVoiceSamples((prev) => {
         if (prev[slot]?.url) URL.revokeObjectURL(prev[slot]!.url);
@@ -594,6 +603,21 @@ export function SettingsView({
                 loadingLabel="Rendering J voice sample..."
                 sample={voiceSamples.J || null}
                 error={voiceErrors.J || null}
+                fallbackText={
+                  lastVoiceAttempt.J?.text ||
+                  "Hey, I'm J! Trust me, this plan is totally going to work."
+                }
+                fallbackLang={lastVoiceAttempt.J?.language || 'English'}
+                onRetry={
+                  lastVoiceAttempt.J
+                    ? () =>
+                        void previewVoice(
+                          lastVoiceAttempt.J!.key,
+                          lastVoiceAttempt.J!.preset,
+                          lastVoiceAttempt.J!.language,
+                        )
+                    : () => void previewVoice('J_en', englishVoiceJ, 'English')
+                }
                 onDismiss={() => dismissVoiceSample('J')}
               />
             </div>
@@ -666,6 +690,21 @@ export function SettingsView({
                 loadingLabel="Rendering JK voice sample..."
                 sample={voiceSamples.JK || null}
                 error={voiceErrors.JK || null}
+                fallbackText={
+                  lastVoiceAttempt.JK?.text ||
+                  "I'm JK. Every time he says trust me, we end up in trouble."
+                }
+                fallbackLang={lastVoiceAttempt.JK?.language || 'English'}
+                onRetry={
+                  lastVoiceAttempt.JK
+                    ? () =>
+                        void previewVoice(
+                          lastVoiceAttempt.JK!.key,
+                          lastVoiceAttempt.JK!.preset,
+                          lastVoiceAttempt.JK!.language,
+                        )
+                    : () => void previewVoice('JK_en', englishVoiceJK, 'English')
+                }
                 onDismiss={() => dismissVoiceSample('JK')}
               />
             </div>

@@ -1,7 +1,12 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { AUDIO_DIR } from './config.ts';
 import {
   callAnthropicJson,
   callOpenAIJson,
+  callOpenAiTts,
   parseLooseJson,
   type AIProvider,
 } from './providers.ts';
@@ -105,7 +110,8 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const isRetryable = /429|500|502|503|504|UNAVAILABLE|DEADLINE/i.test(msg);
+      const isDailyQuota = /PerDay|requests per day|GenerateRequestsPerDay/i.test(msg);
+      const isRetryable = !isDailyQuota && /429|500|502|503|504|UNAVAILABLE|DEADLINE/i.test(msg);
       if (!isRetryable || attempt === maxAttempts) break;
       await new Promise((r) => setTimeout(r, 800 * attempt));
     }
@@ -708,8 +714,19 @@ ${LOCKED_CHARACTER_SPECS.JK}`;
     throw new Error('Gemini did not return any scenes.');
   }
 
+  const seenSceneKeys = new Set<string>();
+  const uniqueParsed = parsed.filter((sc) => {
+    const t = String(sc?.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const d = String(sc?.dialogue || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const a = String(sc?.actions || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const key = `${t}|${d || a}`;
+    if (t && seenSceneKeys.has(key)) return false;
+    if (t) seenSceneKeys.add(key);
+    return true;
+  });
+
   let cursor = 0;
-  return parsed.slice(0, 40).map((scene, idx) => {
+  return uniqueParsed.slice(0, 40).map((scene, idx) => {
     const durationSec = Math.min(40, Math.max(3, Math.round(Number(scene.durationSec) || (isLongForm ? 20 : 6))));
     const startSec = cursor;
     const endSec = cursor + durationSec;
@@ -1141,29 +1158,95 @@ function ensurePlayableWavOrAudio(
   };
 }
 
+export interface TtsSynthesisResult {
+  buffer: Buffer;
+  mimeType: string;
+  provider: 'gemini' | 'openai';
+  model: string;
+  cached: boolean;
+  fallbackReason?: string;
+}
+
 interface CachedTtsEntry {
   buffer: Buffer;
   mimeType: string;
+  provider: 'gemini' | 'openai';
+  model: string;
+  fallbackReason?: string;
   expiresAt: number;
 }
-const TTS_CACHE_MAX = 24;
-const TTS_CACHE_TTL_MS = 30 * 60 * 1000;
-const ttsPreviewCache = new Map<string, CachedTtsEntry>();
 
-function getCachedTts(key: string): { buffer: Buffer; mimeType: string } | null {
-  const entry = ttsPreviewCache.get(key);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
-    ttsPreviewCache.delete(key);
-    return null;
-  }
-  // Refresh LRU order
-  ttsPreviewCache.delete(key);
-  ttsPreviewCache.set(key, entry);
-  return { buffer: entry.buffer, mimeType: entry.mimeType };
+const TTS_CACHE_DIR = path.resolve(AUDIO_DIR, 'tts_cache');
+const TTS_CACHE_MAX = 32;
+const TTS_DISK_CACHE_MAX = 60;
+const TTS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const ttsPreviewCache = new Map<string, CachedTtsEntry>();
+const ttsModelCooldownUntil = new Map<string, number>();
+
+function hashTtsKey(key: string): string {
+  return crypto.createHash('sha256').update(key).digest('hex').slice(0, 32);
 }
 
-function setCachedTts(key: string, value: { buffer: Buffer; mimeType: string }): void {
+function getCachedTts(key: string): TtsSynthesisResult | null {
+  const entry = ttsPreviewCache.get(key);
+  if (entry) {
+    if (Date.now() <= entry.expiresAt) {
+      ttsPreviewCache.delete(key);
+      ttsPreviewCache.set(key, entry);
+      return {
+        buffer: entry.buffer,
+        mimeType: entry.mimeType,
+        provider: entry.provider,
+        model: entry.model,
+        cached: true,
+        fallbackReason: entry.fallbackReason,
+      };
+    }
+    ttsPreviewCache.delete(key);
+  }
+
+  // Check persistent disk cache so samples survive server restarts and never waste TTS quota
+  try {
+    const hash = hashTtsKey(key);
+    const metaPath = path.join(TTS_CACHE_DIR, `${hash}.json`);
+    if (fs.existsSync(metaPath)) {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+        ext: string;
+        mimeType: string;
+        provider: 'gemini' | 'openai';
+        model: string;
+        fallbackReason?: string;
+      };
+      const audioPath = path.join(TTS_CACHE_DIR, `${hash}${meta.ext}`);
+      if (fs.existsSync(audioPath)) {
+        const buffer = fs.readFileSync(audioPath);
+        if (buffer.length >= 32) {
+          ttsPreviewCache.set(key, {
+            buffer,
+            mimeType: meta.mimeType,
+            provider: meta.provider,
+            model: meta.model,
+            fallbackReason: meta.fallbackReason,
+            expiresAt: Date.now() + TTS_CACHE_TTL_MS,
+          });
+          return {
+            buffer,
+            mimeType: meta.mimeType,
+            provider: meta.provider,
+            model: meta.model,
+            cached: true,
+            fallbackReason: meta.fallbackReason,
+          };
+        }
+      }
+    }
+  } catch {
+    // Ignore corrupt cache entries and regenerate cleanly
+  }
+  return null;
+}
+
+function setCachedTts(key: string, value: Omit<TtsSynthesisResult, 'cached'>): void {
   if (ttsPreviewCache.size >= TTS_CACHE_MAX) {
     const oldest = ttsPreviewCache.keys().next().value;
     if (oldest) ttsPreviewCache.delete(oldest);
@@ -1172,37 +1255,77 @@ function setCachedTts(key: string, value: { buffer: Buffer; mimeType: string }):
     ...value,
     expiresAt: Date.now() + TTS_CACHE_TTL_MS,
   });
+
+  try {
+    fs.mkdirSync(TTS_CACHE_DIR, { recursive: true });
+    const hash = hashTtsKey(key);
+    const ext = value.mimeType === 'audio/mpeg' ? '.mp3' : value.mimeType === 'audio/ogg' ? '.ogg' : '.wav';
+    fs.writeFileSync(path.join(TTS_CACHE_DIR, `${hash}${ext}`), value.buffer);
+    fs.writeFileSync(
+      path.join(TTS_CACHE_DIR, `${hash}.json`),
+      JSON.stringify({
+        ext,
+        mimeType: value.mimeType,
+        provider: value.provider,
+        model: value.model,
+        fallbackReason: value.fallbackReason,
+        savedAt: Date.now(),
+      }),
+    );
+
+    // Lightweight pruning if cache grows beyond limit
+    const metaFiles = fs.readdirSync(TTS_CACHE_DIR).filter((f) => f.endsWith('.json'));
+    if (metaFiles.length > TTS_DISK_CACHE_MAX) {
+      const sorted = metaFiles
+        .map((f) => ({ f, mtime: fs.statSync(path.join(TTS_CACHE_DIR, f)).mtimeMs }))
+        .sort((a, b) => a.mtime - b.mtime);
+      const toRemove = sorted.slice(0, metaFiles.length - TTS_DISK_CACHE_MAX);
+      for (const item of toRemove) {
+        const stem = item.f.replace(/\.json$/, '');
+        for (const suffix of ['.json', '.wav', '.mp3', '.ogg']) {
+          const target = path.join(TTS_CACHE_DIR, `${stem}${suffix}`);
+          if (fs.existsSync(target)) fs.unlinkSync(target);
+        }
+      }
+    }
+  } catch {
+    // Disk cache is best-effort
+  }
 }
 
-export async function synthesizeVoicePreview(params: {
+function parseQuotaCooldownMs(rawErrorMsg: string): { isQuota: boolean; isDaily: boolean; waitMs: number; humanRetry: string } {
+  const isQuota = /429|quota|rate limit|RESOURCE_EXHAUSTED/i.test(rawErrorMsg);
+  const isDaily = /PerDay|requests per day|GenerateRequestsPerDay/i.test(rawErrorMsg);
+  const retryTextMatch = rawErrorMsg.match(/Please retry in ([0-9]+h[0-9]+m|[0-9]+m[0-9]+s|[0-9]+(?:\.[0-9]+)?s)/i);
+  const retrySecMatch = rawErrorMsg.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+  const delaySec = retrySecMatch ? Number(retrySecMatch[1]) : isDaily ? 3600 : 45;
+  const waitMs = Math.min(Math.max(delaySec * 1000, 15_000), 2 * 60 * 60 * 1000);
+  const humanRetry = retryTextMatch
+    ? retryTextMatch[1].replace(/\.[0-9]+s$/, 's')
+    : isDaily
+      ? 'later today'
+      : 'about a minute';
+  return { isQuota, isDaily, waitMs, humanRetry };
+}
+
+async function callGeminiTtsModel(params: {
+  model: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
   text: string;
   voiceName: string;
-  style?: string;
+  style: string;
 }): Promise<{ buffer: Buffer; mimeType: string }> {
   const ttsAi = getTtsClient();
-  const cleanText = params.text.trim().slice(0, 1200);
-  if (!cleanText) throw new Error('Dialogue text is required for voice synthesis.');
-
-  const cleanVoice = params.voiceName.trim();
-  const cleanStyle =
-    (params.style || '').trim() ||
-    'Expressive, clear 2D cartoon animation voice with natural comedic timing';
-  const cacheKey = `${cleanVoice}|${cleanStyle}|${cleanText}`;
-
-  const cached = getCachedTts(cacheKey);
-  if (cached) return cached;
-
   const response = await withRetry(() =>
     ttsAi.models.generateContent({
-      model: 'gemini-3.8-flash-lite-tts',
+      model: params.model,
       contents: [
         {
           role: 'user',
           parts: [
             {
-              text: cleanText,
+              text: params.text,
               speechMetadata: {
-                style: cleanStyle,
+                style: params.style,
               },
             },
           ],
@@ -1212,7 +1335,7 @@ export async function synthesizeVoicePreview(params: {
         responseModalities: ['AUDIO'],
         speechConfig: {
           voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: cleanVoice },
+            prebuiltVoiceConfig: { voiceName: params.voiceName },
           },
         },
       },
@@ -1231,9 +1354,113 @@ export async function synthesizeVoicePreview(params: {
   if (rawBuffer.length < 32) {
     throw new Error('TTS model returned an empty audio clip.');
   }
-  const result = ensurePlayableWavOrAudio(rawBuffer, reportedMime);
-  setCachedTts(cacheKey, result);
-  return result;
+  return ensurePlayableWavOrAudio(rawBuffer, reportedMime);
+}
+
+export async function synthesizeVoicePreview(params: {
+  text: string;
+  voiceName: string;
+  style?: string;
+}): Promise<TtsSynthesisResult> {
+  const cleanText = params.text.trim().slice(0, 1200);
+  if (!cleanText) throw new Error('Dialogue text is required for voice synthesis.');
+
+  const cleanVoice = params.voiceName.trim();
+  const cleanStyle =
+    (params.style || '').trim() ||
+    'Expressive, clear 2D cartoon animation voice with natural comedic timing';
+  const cacheKey = `${cleanVoice}|${cleanStyle}|${cleanText}`;
+
+  const cached = getCachedTts(cacheKey);
+  if (cached) return cached;
+
+  const geminiModels: Array<'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts'> = [
+    'gemini-3.8-flash-lite-tts',
+    'gemini-3.8-flash-tts',
+  ];
+
+  let quotaHitMessage = '';
+  let lastError: unknown = null;
+  let usedFallback = false;
+
+  if (process.env.GEMINI_API_KEY?.trim()) {
+    for (const model of geminiModels) {
+      const coolUntil = ttsModelCooldownUntil.get(model) || 0;
+      if (Date.now() < coolUntil) {
+        usedFallback = true;
+        continue;
+      }
+      try {
+        const audio = await callGeminiTtsModel({
+          model,
+          text: cleanText,
+          voiceName: cleanVoice,
+          style: cleanStyle,
+        });
+        const entry: Omit<TtsSynthesisResult, 'cached'> = {
+          buffer: audio.buffer,
+          mimeType: audio.mimeType,
+          provider: 'gemini',
+          model,
+          fallbackReason: usedFallback ? 'Gemini Flash TTS (Lite daily quota reached)' : undefined,
+        };
+        setCachedTts(cacheKey, entry);
+        return { ...entry, cached: false };
+      } catch (err) {
+        lastError = err;
+        const raw = err instanceof Error ? err.message : String(err);
+        const q = parseQuotaCooldownMs(raw);
+        if (q.isQuota) {
+          ttsModelCooldownUntil.set(model, Date.now() + q.waitMs);
+          usedFallback = true;
+          quotaHitMessage = q.isDaily
+            ? `Gemini TTS free-tier daily limit reached (resets in ${q.humanRetry}).`
+            : `Gemini TTS rate limit reached (retry in ${q.humanRetry}).`;
+          continue;
+        }
+        // Try next Gemini TTS model on transient errors before giving up
+        usedFallback = true;
+      }
+    }
+  }
+
+  // Fallback to OpenAI TTS if configured on server when Gemini TTS quota is exhausted
+  if (process.env.OPENAI_API_KEY?.trim()) {
+    try {
+      const openaiAudio = await callOpenAiTts({
+        text: cleanText,
+        voiceName: cleanVoice,
+        style: cleanStyle,
+      });
+      const entry: Omit<TtsSynthesisResult, 'cached'> = {
+        buffer: openaiAudio.buffer,
+        mimeType: openaiAudio.mimeType,
+        provider: 'openai',
+        model: openaiAudio.model,
+        fallbackReason: quotaHitMessage
+          ? 'OpenAI TTS preview (Gemini daily limit reached)'
+          : 'OpenAI TTS preview',
+      };
+      setCachedTts(cacheKey, entry);
+      return { ...entry, cached: false };
+    } catch (openaiErr) {
+      if (!quotaHitMessage) lastError = openaiErr;
+      else {
+        const oMsg = openaiErr instanceof Error ? openaiErr.message : String(openaiErr);
+        throw new Error(
+          `${quotaHitMessage} OpenAI fallback also unavailable (${oMsg}). Use Browser Voice below to audition timing immediately.`,
+        );
+      }
+    }
+  }
+
+  if (quotaHitMessage) {
+    throw new Error(
+      `${quotaHitMessage} Add billing or wait for reset, or use Browser Voice below to audition timing.`,
+    );
+  }
+  if (lastError instanceof Error) throw lastError;
+  throw new Error('Gemini API key is not configured on the server. Please attach one in Settings > Secrets.');
 }
 
 export { MANDATORY_PROMPT_HEADER, LOCKED_CHARACTER_SPECS };

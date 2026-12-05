@@ -26,6 +26,7 @@ import {
 } from '@/components/ui/select';
 import { StatusText } from '@/components/StatusText';
 import { apiSynthesizeVoiceTrack, apiUploadAudio } from '@/lib/api';
+import { planSceneDeduplication } from '@/lib/sceneDedup';
 import { formatBytes, formatSeconds } from '@/lib/utils';
 import type { StoryWorkspaceBundle } from '@/types/studio';
 
@@ -36,6 +37,8 @@ interface VideoEditorViewProps {
   renderProgress: number;
   renderStage: string;
   renderError: string | null;
+  deduplicatingScenes?: boolean;
+  onDeduplicateScenes?: () => Promise<void>;
   onUpdateClipControls: (
     sceneId: string,
     updates: { trimStartSec?: number; trimEndSec?: number; volume?: number },
@@ -67,6 +70,8 @@ export function VideoEditorView({
   renderProgress,
   renderStage,
   renderError,
+  deduplicatingScenes = false,
+  onDeduplicateScenes,
   onUpdateClipControls,
   onStartRender,
   onOpenApprovalModal,
@@ -474,12 +479,32 @@ export function VideoEditorView({
 
           {/* Ordered Scene Timeline: Per-Scene Trim & Volume */}
           <Card>
-            <CardHeader>
-              <CardTitle>Scene Timeline — Trimming &amp; Clip Volume</CardTitle>
-              <CardDescription>
-                Scenes are merged in exact numeric order. Adjust start/end trim points or clip audio
-                gain before rendering.
-              </CardDescription>
+            <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <CardTitle>Scene Timeline — Trimming &amp; Clip Volume</CardTitle>
+                <CardDescription>
+                  Scenes are merged in exact numeric order. Adjust start/end trim points or clip audio
+                  gain before rendering.
+                </CardDescription>
+              </div>
+              {(() => {
+                const dupCount = planSceneDeduplication(scenes, sceneVideos, mediaUrls).duplicateCount;
+                if (dupCount === 0 || !onDeduplicateScenes) return null;
+                return (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 shrink-0"
+                    onClick={() => void onDeduplicateScenes()}
+                    disabled={deduplicatingScenes || rendering}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {deduplicatingScenes
+                      ? 'Removing...'
+                      : `Remove ${dupCount} Duplicate${dupCount === 1 ? '' : 's'}`}
+                  </Button>
+                );
+              })()}
             </CardHeader>
             <CardContent className="p-0">
               {scenes.length === 0 ? (
