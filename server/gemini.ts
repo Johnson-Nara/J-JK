@@ -1,0 +1,1239 @@
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  callAnthropicJson,
+  callOpenAIJson,
+  parseLooseJson,
+  type AIProvider,
+} from './providers.ts';
+
+const MANDATORY_PROMPT_HEADER = [
+  "Refer the Uploaded image, don't change the character face  appearences",
+  'No water mark',
+  'Neet and clean animation video',
+  'Script and character actions need to match perfectly',
+].join('\n');
+
+const LOCKED_CHARACTER_SPECS = {
+  J: 'J (Boy): Young man with messy dark brown hair, light trimmed beard and stubble, expressive warm smile, wearing an orange long-sleeve crewneck sweatshirt with a small black palm tree emblem centered on the chest, blue knee-length shorts, and dark slide sandals with a subtle red stripe. Keep exact original face, hairstyle, clothing colors, and body proportions from the uploaded J model sheet.',
+  JK: 'JK (Girl): Young woman with long wavy dark brown hair, dark sunglasses resting on top of her head, expressive smile, wearing an open peach/coral zip-up hoodie over a black t-shirt, black biker shorts, and pastel mint-green Crocs clogs. Keep exact original face, hairstyle, clothing colors, and body proportions from the uploaded JK model sheet.',
+};
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('Gemini API key is not configured on the server. Please attach one in Settings > Secrets.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+// Dedicated v1beta client for Gemini 3.8 TTS (SDK 3.x defaults to v1)
+let cachedTtsClient: GoogleGenAI | null = null;
+let cachedTtsKey = '';
+function getTtsClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('Gemini API key is not configured on the server. Please attach one in Settings > Secrets.');
+  }
+  if (!cachedTtsClient || cachedTtsKey !== apiKey) {
+    cachedTtsKey = apiKey;
+    cachedTtsClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedTtsClient;
+}
+
+function parseJsonResponse<T>(rawText: string, label: string): T {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) {
+    throw new Error(`Gemini returned an empty ${label} response.`);
+  }
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1)) as T;
+    }
+    throw new Error(`Unable to parse ${label} response from Gemini. Please try again.`);
+  }
+}
+
+export function formatGeminiError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as { error?: { message?: string; status?: string } };
+    if (parsed?.error?.message) return parsed.error.message;
+  } catch {
+    const jsonIdx = raw.indexOf('{"error":');
+    if (jsonIdx >= 0) {
+      try {
+        const parsed = JSON.parse(raw.slice(jsonIdx)) as { error?: { message?: string } };
+        if (parsed?.error?.message) return parsed.error.message;
+      } catch {
+        // Use raw message
+      }
+    }
+  }
+  return raw;
+}
+
+async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isRetryable = /429|500|502|503|504|UNAVAILABLE|DEADLINE/i.test(msg);
+      if (!isRetryable || attempt === maxAttempts) break;
+      await new Promise((r) => setTimeout(r, 800 * attempt));
+    }
+  }
+  throw lastError;
+}
+
+export type StoryCategoryServer =
+  | 'World Explorer Comedy'
+  | 'General Comedy'
+  | 'Bible Stories'
+  | 'Educational'
+  | 'Other';
+
+export interface ScriptGenerationInput {
+  title: string;
+  idea: string;
+  category: StoryCategoryServer;
+  language: 'English' | 'Tamil';
+  targetAudience: string;
+  targetDurationSec: number;
+  comedyStyle: string;
+  characters: string[];
+  voiceJ: string;
+  voiceJK: string;
+  provider?: AIProvider;
+  episodeNumber?: number;
+  location?: string;
+  previousEpisodeEnding?: string;
+  nextDestination?: string;
+}
+
+export interface GeneratedScriptResult {
+  title: string;
+  hookFormula: string;
+  openingHook: string;
+  introduction: string;
+  fullScript: string;
+  comedyBeats: string;
+  visualActions: string;
+  endingPunchline: string;
+  callToAction: string;
+  endingCliffhanger: string;
+  nextDestination: string;
+  realFacts: string;
+  estimatedDurationSec: number;
+  scriptModel: AIProvider;
+}
+
+function normalizeScriptNewlines(raw: string): string {
+  return String(raw || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\s*\|\s*(?=\[\d{1,2}:\d{2}|SCENE\s+\d+)/gi, '\n\n')
+    .trim();
+}
+
+const SCREENPLAY_FORMAT_RULE = `CRITICAL FORMATTING FOR "fullScript" (NO "|" PIPE DIVIDERS EVER!):
+Separate EVERY scene with a blank line and put EVERY element on its OWN line using this exact readable screenplay template:
+
+[00:00 - 00:25] SCENE 1 — Setting & Scene Title (Cold Open / Continuation)
+ACTION: Camera angle, landmark visuals, and character movements.
+FACT: One real, verified educational/history/geography fact about this place (when applicable).
+J (Smile): Crisp spoken dialogue line.
+JK (Laughing): Crisp spoken reply.
+SFX: Ambient sound or cartoon reaction cue.
+
+[00:25 - 00:52] SCENE 2 — Next Landmark or Moment (Exploration / Vlog Beat)
+ACTION: ...
+J (Talking): ...
+JK (Normal): ...
+SFX: ...
+
+Do NOT mash multiple scenes onto one line. Do NOT use "|" pipe symbols between scenes. Every speaker line MUST start on a fresh line as "J (Expression):", "JK (Expression):", or "Narrator:".`;
+
+export async function generateStoryScript(input: ScriptGenerationInput): Promise<GeneratedScriptResult> {
+  const provider: AIProvider = input.provider || 'gemini';
+  const targetSec = Math.min(360, Math.max(10, Math.round(input.targetDurationSec)));
+  const isLongForm = targetSec >= 90;
+  const targetMinsLabel =
+    targetSec >= 60
+      ? `${Math.floor(targetSec / 60)} min ${targetSec % 60 ? `${targetSec % 60} sec` : ''}`.trim()
+      : `${targetSec} seconds`;
+
+  // Spoken words target (excluding stage directions, timestamps, and SFX)
+  const wps = input.language === 'Tamil' ? (isLongForm ? 1.65 : 1.8) : (isLongForm ? 2.0 : 2.2);
+  const targetWords = Math.round(targetSec * wps);
+  const recommendedScenes = isLongForm
+    ? Math.min(14, Math.max(8, Math.round(targetSec / 25)))
+    : targetSec <= 18
+      ? 3
+      : targetSec <= 28
+        ? 4
+        : 6;
+
+  const epNum = input.episodeNumber && input.episodeNumber >= 1 ? Math.round(input.episodeNumber) : 1;
+  const location = (input.location || '').trim() || 'India — Tamil Nadu (Chennai & Mahabalipuram)';
+  const prevEnding = (input.previousEpisodeEnding || '').trim();
+  const plannedNext = (input.nextDestination || '').trim();
+
+  const isWorldTravel =
+    input.category === 'World Explorer Comedy' ||
+    input.comedyStyle.toLowerCase().includes('all-in-one') ||
+    input.comedyStyle.toLowerCase().includes('travel');
+
+  const languageRule =
+    input.language === 'Tamil'
+      ? `Write all spoken dialogue, title, opening hook, punchline, cliffhanger, and CTA in lively, natural conversational Tamil (Tamil script with speaker labels "J (Expression):" and "JK (Expression):"). Keep ACTION/FACT/SFX cues crisp and easy for a Tamil/English creator to produce.`
+      : `Write crisp, natural, lively spoken English crafted for animated voice acting (J: ${input.voiceJ}, JK: ${input.voiceJK}).`;
+
+  const categoryRule = isWorldTravel
+    ? `ALL-IN-ONE WORLD EXPLORER FORMAT (combine ALL of these in ONE cohesive episode about ONE place — ${location}):
+1. Funny Travel Adventure: J & JK actually explore the landmarks, local food, transport, and hidden quirks of ${location}.
+2. Real Verified Facts: Weave 4 to 6 accurate, fascinating, verifiable facts (history, architecture, geography, food, records, culture) naturally into the adventure using FACT: lines and JK's clever explanations. Never invent fake statistics.
+3. Comedy Vlog Energy: Moments where J talks directly to the handheld vlog camera, bragging confidently before hilariously getting proved wrong.
+4. Educational Payoff: Viewers finish genuinely learning something cool about ${location}.
+5. Animated Travel Documentary Feel: Vivid establishing shots, map transitions, and atmospheric SFX of ${location}.
+6. Comedy Banter: Classic J (overconfident, enthusiastic) vs JK (sharp, witty, deadpan) escalation, mid-episode twist, and big laugh punchline.`
+    : input.category === 'Bible Stories'
+      ? `Keep the biblical context accurate, respectful, warm, and kid-friendly, with an authentic encouraging takeaway and relevant scripture reference.`
+      : input.category === 'General Comedy'
+        ? `Follow a sharp comedy arc: establish the relatable situation, escalate the joke, drop an unexpected twist, and land a clear visual or dialogue punchline before the CTA.`
+        : `Keep the story engaging, accurate, structured (beginning, development, twist/insight, satisfying ending), and visually expressive.`;
+
+  const continuityRule = prevEnding
+    ? `STRICT EPISODE CONTINUITY (MANDATORY):
+This is Episode ${epNum}. It MUST directly continue from the ending of the previous episode:
+"${prevEnding}"
+Open Scene 1 immediately picking up from that exact moment/gag/travel transition, then launch into exploring ${location}.`
+    : isWorldTravel
+      ? `SERIES LAUNCH (Episode ${epNum}):
+J & JK kick off their around-the-world animated adventure right at their starting point: ${location}! Establish their goal of exploring the whole world one hilarious stop at a time.`
+      : `Standalone Episode ${epNum} opening cleanly with a high-retention hook.`;
+
+  const endingRule = isWorldTravel
+    ? `ENDING BRIDGE & CONTINUITY HOOK:
+End the episode with (a) a big comedy punchline about ${location}, (b) a natural @Johnson-Nara CTA, and (c) a concrete travel cliffhanger / transition where J & JK pack up, check a ticket/map/sign, or accidentally trigger their departure toward their NEXT world destination${plannedNext ? ` (${plannedNext})` : ' (suggest a logical nearby next stop on their world journey)'} so Episode ${epNum + 1} picks up right there!`
+    : `Include a brief endingCliffhanger note and suggested nextDestination so the next episode can continue directly from where J & JK leave off.`;
+
+  const systemInstruction = `You are the head cartoon comedy & animated travel documentary writer for "J & JK Creators" (YouTube channel @Johnson-Nara).
+Apply high-retention YouTube storytelling discipline:
+- Immediate visual + spoken hook in the first 3–5 seconds using a named hook formula (e.g., Continuation Callback, Instant Chaos, Bold Claim, Pattern Interrupt, Mystery Landmark).
+- Structure into ~${recommendedScenes} contiguous timed scenes totaling EXACTLY ${targetSec} seconds (${targetMinsLabel}).
+- Aim for approximately ${targetWords} TOTAL SPOKEN WORDS across dialogue lines (excluding ACTION/FACT/SFX/headers) so voice pacing lands right around ${targetMinsLabel}.
+- Never redesign characters J or JK. Use their locked cartoon expressions (Smile, Laughing, Angry, Sad, Cry, Abnormal/Shocked, Normal, Walking, Talking, Running).
+${categoryRule}
+${continuityRule}
+${endingRule}
+${languageRule}
+${SCREENPLAY_FORMAT_RULE}`;
+
+  const prompt = `Create a complete, approval-ready cartoon episode script returning a JSON object with these exact keys:
+{
+  "title": string (catchy episode title, max 140 chars),
+  "hookFormula": string (short name of the opening hook technique),
+  "openingHook": string (the opening 0-5s visual & spoken hook line),
+  "introduction": string (2-3 sentence setup explaining where J & JK are and how it links to the prior episode),
+  "fullScript": string (complete newline-separated screenplay covering 00:00 to ${Math.floor(targetSec / 60)
+    .toString()
+    .padStart(2, '0')}:${(targetSec % 60).toString().padStart(2, '0')} across ~${recommendedScenes} scenes, NO "|" separators!),
+  "comedyBeats": string (numbered newline-separated list: "1. ...\\n2. ...\\n3. ..."),
+  "visualActions": string (numbered newline-separated list of key facial reactions, props, and camera beats),
+  "realFacts": string (numbered newline-separated list of the real verified facts included in this episode),
+  "endingPunchline": string (final funny twist/punchline dialogue and reaction),
+  "endingCliffhanger": string (2-3 sentences describing the EXACT final scene/ending state so Episode ${epNum + 1} continues directly from here),
+  "nextDestination": string (the single next place J & JK head toward in Episode ${epNum + 1}, e.g. "India — Kerala Backwaters"),
+  "callToAction": string (short natural CTA for @Johnson-Nara asking viewers to subscribe & vote/guess the next stop),
+  "estimatedDurationSec": number (realistic duration in seconds, close to ${targetSec})
+}
+
+Episode Brief:
+- Episode Number: Episode ${epNum}
+- Featured Single Place / Location: ${location}
+- Working Title: ${input.title}
+- Story Idea: ${input.idea}
+- Category: ${input.category}
+- Language: ${input.language}
+- Target Audience: ${input.targetAudience}
+- Target Duration: ${targetSec} seconds (${targetMinsLabel})
+- Combined Tone / Style: ${input.comedyStyle}
+- Characters Included: ${input.characters.join(', ')}
+- Locked Voices: J (${input.voiceJ}), JK (${input.voiceJK})
+${prevEnding ? `- Previous Episode Ending (CONTINUE DIRECTLY FROM THIS): ${prevEnding}` : '- Previous Episode Ending: None (Series premiere starting in India — Tamil Nadu)'}
+${plannedNext ? `- Planned Next Episode Destination: ${plannedNext}` : ''}
+
+Character references (preserve strictly):
+${LOCKED_CHARACTER_SPECS.J}
+${LOCKED_CHARACTER_SPECS.JK}`;
+
+  let parsed: Partial<GeneratedScriptResult>;
+
+  if (provider === 'openai') {
+    parsed = await callOpenAIJson<Partial<GeneratedScriptResult>>({
+      systemInstruction,
+      prompt,
+      maxTokens: isLongForm ? 6000 : 2800,
+      label: 'script',
+    });
+  } else if (provider === 'anthropic') {
+    parsed = await callAnthropicJson<Partial<GeneratedScriptResult>>({
+      systemInstruction,
+      prompt,
+      maxTokens: isLongForm ? 6000 : 2800,
+      label: 'script',
+    });
+  } else {
+    const ai = getAiClient();
+    const response = await withRetry(() =>
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              hookFormula: { type: Type.STRING },
+              openingHook: { type: Type.STRING },
+              introduction: { type: Type.STRING },
+              fullScript: { type: Type.STRING },
+              comedyBeats: { type: Type.STRING },
+              visualActions: { type: Type.STRING },
+              realFacts: { type: Type.STRING },
+              endingPunchline: { type: Type.STRING },
+              endingCliffhanger: { type: Type.STRING },
+              nextDestination: { type: Type.STRING },
+              callToAction: { type: Type.STRING },
+              estimatedDurationSec: { type: Type.NUMBER },
+            },
+            required: [
+              'title',
+              'hookFormula',
+              'openingHook',
+              'introduction',
+              'fullScript',
+              'comedyBeats',
+              'visualActions',
+              'realFacts',
+              'endingPunchline',
+              'endingCliffhanger',
+              'nextDestination',
+              'callToAction',
+              'estimatedDurationSec',
+            ],
+          },
+        },
+      }),
+    );
+    const rawText = (response.text ?? '').trim();
+    parsed = parseLooseJson<Partial<GeneratedScriptResult>>(rawText, 'Gemini', 'script');
+  }
+
+  return {
+    title: String(parsed.title || input.title).trim().slice(0, 160),
+    hookFormula: String(parsed.hookFormula || 'Travel Vlog Hook').trim().slice(0, 120),
+    openingHook: String(parsed.openingHook || '').trim().slice(0, 1000),
+    introduction: String(parsed.introduction || '').trim().slice(0, 2000),
+    fullScript: normalizeScriptNewlines(String(parsed.fullScript || '')).slice(0, 45000),
+    comedyBeats: String(parsed.comedyBeats || '').trim().slice(0, 8000),
+    visualActions: String(parsed.visualActions || '').trim().slice(0, 8000),
+    realFacts: String(parsed.realFacts || '').trim().slice(0, 6000),
+    endingPunchline: String(parsed.endingPunchline || '').trim().slice(0, 1500),
+    endingCliffhanger: String(parsed.endingCliffhanger || parsed.endingPunchline || '')
+      .trim()
+      .slice(0, 1500),
+    nextDestination: String(parsed.nextDestination || plannedNext || '').trim().slice(0, 160),
+    callToAction: String(parsed.callToAction || '').trim().slice(0, 1000),
+    estimatedDurationSec: Math.min(
+      600,
+      Math.max(8, Math.round(Number(parsed.estimatedDurationSec) || targetSec)),
+    ),
+    scriptModel: provider,
+  };
+}
+
+export interface PolishDialogueInput {
+  provider: AIProvider;
+  language: 'English' | 'Tamil';
+  targetDurationSec: number;
+  location?: string;
+  previousEpisodeEnding?: string;
+  voiceJ: string;
+  voiceJK: string;
+  polishNote?: string;
+  draft: {
+    title: string;
+    openingHook: string;
+    introduction: string;
+    fullScript: string;
+    comedyBeats: string;
+    visualActions: string;
+    endingPunchline: string;
+    endingCliffhanger?: string;
+    nextDestination?: string;
+    realFacts?: string;
+    callToAction: string;
+  };
+}
+
+export interface PolishedDialogueResult {
+  openingHook: string;
+  fullScript: string;
+  endingPunchline: string;
+  endingCliffhanger: string;
+  callToAction: string;
+  polishedBy: AIProvider;
+  polishSummary: string;
+}
+
+export async function polishScriptDialogue(
+  input: PolishDialogueInput,
+): Promise<PolishedDialogueResult> {
+  const provider: AIProvider = input.provider || 'anthropic';
+  const targetSec = Math.min(360, Math.max(10, Math.round(input.targetDurationSec)));
+
+  const systemInstruction = `You are a master animation comedy dialogue doctor polishing a script for "J & JK Creators" (@Johnson-Nara).
+Your job:
+1. Sharpen J and JK's spoken dialogue so it sounds effortlessly funny, witty, rhythmic, and alive for voice acting (J: ${input.voiceJ}, JK: ${input.voiceJK}).
+2. Preserve EVERY real educational/travel fact, every scene timestamp window, and the target runtime (~${targetSec}s).
+3. Preserve strict continuity with the previous episode ending and keep the ending cliffhanger bridging cleanly to the next stop.
+4. Keep exact locked character personalities: J = playful, overconfident, expressive; JK = sharp, witty, observant, deadpan timing.
+5. ${
+    input.language === 'Tamil'
+      ? 'Keep spoken dialogue in natural, snappy conversational Tamil script with clear comedic rhythm.'
+      : 'Keep spoken dialogue in natural, punchy conversational English.'
+  }
+${SCREENPLAY_FORMAT_RULE}`;
+
+  const prompt = `Polish the dialogue and clean up the screenplay formatting of this episode script. Return a single JSON object with keys:
+{
+  "openingHook": string,
+  "fullScript": string (clean newline-separated screenplay — NEVER "|" pipe dividers),
+  "endingPunchline": string,
+  "endingCliffhanger": string,
+  "callToAction": string,
+  "polishSummary": string (1 short sentence summarizing what was improved)
+}
+
+Context:
+- Title: ${input.draft.title}
+- Location: ${input.location || 'General'}
+- Target Duration: ${targetSec} seconds
+${input.previousEpisodeEnding ? `- Prior Episode Ending (keep continuity intact): ${input.previousEpisodeEnding}` : ''}
+${input.draft.nextDestination ? `- Next Episode Destination: ${input.draft.nextDestination}` : ''}
+${input.polishNote?.trim() ? `- Creator's Specific Polish Request: ${input.polishNote.trim()}` : '- Polish Goal: Punch up jokes, smooth conversational flow, balance J & JK banter, and ensure readable screenplay line breaks.'}
+
+Current Draft:
+Opening Hook: ${input.draft.openingHook}
+Introduction: ${input.draft.introduction}
+Real Facts: ${input.draft.realFacts || ''}
+Full Script:
+${input.draft.fullScript}
+Ending Punchline: ${input.draft.endingPunchline}
+Ending Cliffhanger: ${input.draft.endingCliffhanger || ''}
+Call To Action: ${input.draft.callToAction}`;
+
+  let parsed: Partial<PolishedDialogueResult>;
+  if (provider === 'anthropic') {
+    parsed = await callAnthropicJson<Partial<PolishedDialogueResult>>({
+      systemInstruction,
+      prompt,
+      maxTokens: targetSec >= 90 ? 6000 : 2800,
+      label: 'dialogue polish',
+    });
+  } else if (provider === 'openai') {
+    parsed = await callOpenAIJson<Partial<PolishedDialogueResult>>({
+      systemInstruction,
+      prompt,
+      maxTokens: targetSec >= 90 ? 6000 : 2800,
+      label: 'dialogue polish',
+    });
+  } else {
+    const ai = getAiClient();
+    const response = await withRetry(() =>
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              openingHook: { type: Type.STRING },
+              fullScript: { type: Type.STRING },
+              endingPunchline: { type: Type.STRING },
+              endingCliffhanger: { type: Type.STRING },
+              callToAction: { type: Type.STRING },
+              polishSummary: { type: Type.STRING },
+            },
+            required: [
+              'openingHook',
+              'fullScript',
+              'endingPunchline',
+              'endingCliffhanger',
+              'callToAction',
+              'polishSummary',
+            ],
+          },
+        },
+      }),
+    );
+    parsed = parseLooseJson<Partial<PolishedDialogueResult>>(
+      (response.text ?? '').trim(),
+      'Gemini',
+      'dialogue polish',
+    );
+  }
+
+  return {
+    openingHook: String(parsed.openingHook || input.draft.openingHook).trim().slice(0, 1000),
+    fullScript: normalizeScriptNewlines(String(parsed.fullScript || input.draft.fullScript)).slice(
+      0,
+      45000,
+    ),
+    endingPunchline: String(parsed.endingPunchline || input.draft.endingPunchline)
+      .trim()
+      .slice(0, 1500),
+    endingCliffhanger: String(parsed.endingCliffhanger || input.draft.endingCliffhanger || '')
+      .trim()
+      .slice(0, 1500),
+    callToAction: String(parsed.callToAction || input.draft.callToAction).trim().slice(0, 1000),
+    polishedBy: provider,
+    polishSummary: String(parsed.polishSummary || 'Polished dialogue rhythm and comedic timing.')
+      .trim()
+      .slice(0, 240),
+  };
+}
+
+export interface ScenePromptInput {
+  storyTitle: string;
+  category: string;
+  language: 'English' | 'Tamil';
+  targetDurationSec: number;
+  comedyStyle: string;
+  characters: string[];
+  voiceJ: string;
+  voiceJK: string;
+  approvedScript: {
+    title: string;
+    openingHook: string;
+    introduction: string;
+    fullScript: string;
+    comedyBeats: string;
+    visualActions: string;
+    endingPunchline: string;
+    callToAction: string;
+  };
+}
+
+export interface GeneratedSceneItem {
+  sceneNumber: number;
+  title: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  characters: string[];
+  speaker: string;
+  voicePreset: string;
+  dialogue: string;
+  actions: string;
+  cameraDirection: string;
+  background: string;
+  soundEffects: string;
+  videoPrompt: string;
+}
+
+export function enforceMandatoryPromptHeader(rawPrompt: string, characters: string[], language: 'English' | 'Tamil', voiceJ: string, voiceJK: string): string {
+  const normalized = rawPrompt.trim();
+  const hasHeader = normalized.toLowerCase().includes("refer the uploaded image");
+  const voiceLine =
+    language === 'English'
+      ? `Voice consistency: J uses ${voiceJ} voice; JK uses ${voiceJK} voice.`
+      : `Voice consistency (Tamil): J uses ${voiceJ} preset; JK uses ${voiceJK} preset.`;
+
+  const charBlock: string[] = [];
+  if (characters.some((c) => c === 'J' || c.toLowerCase().startsWith('j '))) {
+    charBlock.push(LOCKED_CHARACTER_SPECS.J);
+  }
+  if (characters.some((c) => c === 'JK' || c.toLowerCase().includes('jk'))) {
+    charBlock.push(LOCKED_CHARACTER_SPECS.JK);
+  }
+
+  if (hasHeader) {
+    return normalized;
+  }
+
+  return [
+    MANDATORY_PROMPT_HEADER,
+    '',
+    charBlock.length > 0 ? `Character Lock:\n${charBlock.join('\n')}` : '',
+    voiceLine,
+    '',
+    normalized,
+  ]
+    .filter((section) => section !== '')
+    .join('\n');
+}
+
+export async function generateScenePrompts(input: ScenePromptInput): Promise<GeneratedSceneItem[]> {
+  const ai = getAiClient();
+  const totalSec = Math.min(360, Math.max(12, Math.round(input.targetDurationSec)));
+  const isLongForm = totalSec > 45;
+  const recommendedScenes = isLongForm
+    ? Math.min(18, Math.max(6, Math.round(totalSec / 22)))
+    : totalSec <= 18
+      ? 3
+      : totalSec <= 28
+        ? 4
+        : totalSec <= 35
+          ? 5
+          : 6;
+  const minClipSec = isLongForm ? 12 : 4;
+  const maxClipSec = isLongForm ? 35 : 10;
+
+  const systemInstruction = `You are a senior 2D cartoon animation director creating precise scene-by-scene AI video generation prompts for "J & JK Creators".
+CRITICAL RULES:
+1. Divide the APPROVED script into ${recommendedScenes} contiguous scenes whose durations sum to approximately ${totalSec} seconds. Keep EACH individual scene clip between ${minClipSec} and ${maxClipSec} seconds (strictly <= 40 seconds per clip so each clip can be generated cleanly in external AI video tools).
+2. Preserve 100% character consistency for J and JK. NEVER alter their face, hair, clothing, colors, accessories, or body proportions.
+3. Every scene's "videoPrompt" MUST begin with these EXACT 4 lines verbatim:
+${MANDATORY_PROMPT_HEADER}
+4. After those 4 mandatory lines, each "videoPrompt" must specify: 16:9 clean 2D flat-shaded cartoon animation style, exact character lock for whichever of J/JK appears, setting/background, camera framing & movement, step-by-step character pose/expression matching the script, exact spoken dialogue with lip-sync cues & voice preset, and sound effects/lighting.
+5. Keep dialogue concise enough to fit naturally inside each scene's durationSec (${input.language === 'Tamil' ? 'Tamil script dialogue' : 'English dialogue'}).`;
+
+  const prompt = `Approved Script to break into ${recommendedScenes} timed scenes (total ~${totalSec}s, max 40s per individual clip):
+Title: ${input.approvedScript.title}
+Category: ${input.category}
+Language: ${input.language}
+Comedy Style: ${input.comedyStyle}
+Voice Presets: J = ${input.voiceJ}, JK = ${input.voiceJK}
+Opening Hook: ${input.approvedScript.openingHook}
+Introduction: ${input.approvedScript.introduction}
+Full Script:
+${input.approvedScript.fullScript.slice(0, 18000)}
+Comedy Beats: ${input.approvedScript.comedyBeats}
+Visual Actions: ${input.approvedScript.visualActions}
+Ending Punchline: ${input.approvedScript.endingPunchline}
+CTA: ${input.approvedScript.callToAction}
+
+Locked Character Visual References:
+${LOCKED_CHARACTER_SPECS.J}
+${LOCKED_CHARACTER_SPECS.JK}`;
+
+  const response = await withRetry(() =>
+    ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        systemInstruction,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              sceneNumber: { type: Type.INTEGER },
+              title: { type: Type.STRING },
+              durationSec: { type: Type.INTEGER },
+              characters: { type: Type.ARRAY, items: { type: Type.STRING } },
+              speaker: { type: Type.STRING },
+              voicePreset: { type: Type.STRING },
+              dialogue: { type: Type.STRING },
+              actions: { type: Type.STRING },
+              cameraDirection: { type: Type.STRING },
+              background: { type: Type.STRING },
+              soundEffects: { type: Type.STRING },
+              videoPrompt: { type: Type.STRING },
+            },
+            required: [
+              'sceneNumber',
+              'title',
+              'durationSec',
+              'characters',
+              'speaker',
+              'voicePreset',
+              'dialogue',
+              'actions',
+              'cameraDirection',
+              'background',
+              'soundEffects',
+              'videoPrompt',
+            ],
+          },
+        },
+      },
+    }),
+  );
+
+  const rawText = (response.text ?? '[]').trim();
+  const parsed = parseLooseJson<Array<Omit<GeneratedSceneItem, 'startSec' | 'endSec'>>>(
+    rawText,
+    'Gemini',
+    'scenes',
+  );
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new Error('Gemini did not return any scenes.');
+  }
+
+  let cursor = 0;
+  return parsed.slice(0, 40).map((scene, idx) => {
+    const durationSec = Math.min(40, Math.max(3, Math.round(Number(scene.durationSec) || (isLongForm ? 20 : 6))));
+    const startSec = cursor;
+    const endSec = cursor + durationSec;
+    cursor = endSec;
+    const chars = Array.isArray(scene.characters) && scene.characters.length > 0 ? scene.characters.slice(0, 8) : ['J', 'JK'];
+    const promptWithHeader = enforceMandatoryPromptHeader(
+      scene.videoPrompt || '',
+      chars,
+      input.language,
+      input.voiceJ,
+      input.voiceJK,
+    );
+    return {
+      sceneNumber: idx + 1,
+      title: String(scene.title || `Scene ${idx + 1}`).slice(0, 140),
+      startSec,
+      endSec,
+      durationSec,
+      characters: chars,
+      speaker: String(scene.speaker || chars.join(' & ')).slice(0, 80),
+      voicePreset: String(
+        scene.voicePreset ||
+          (scene.speaker === 'J' ? input.voiceJ : scene.speaker === 'JK' ? input.voiceJK : `J: ${input.voiceJ}, JK: ${input.voiceJK}`),
+      ).slice(0, 80),
+      dialogue: String(scene.dialogue || '').slice(0, 2500),
+      actions: String(scene.actions || '').slice(0, 2500),
+      cameraDirection: String(scene.cameraDirection || '').slice(0, 800),
+      background: String(scene.background || '').slice(0, 1000),
+      soundEffects: String(scene.soundEffects || '').slice(0, 800),
+      videoPrompt: promptWithHeader.slice(0, 6000),
+    };
+  });
+}
+
+export interface MetadataGenerationInput {
+  storyTitle: string;
+  idea: string;
+  category: StoryCategoryServer;
+  language: 'English' | 'Tamil';
+  targetAudience: string;
+  targetDurationSec: number;
+  scriptText: string;
+  punchline: string;
+  channelHandle: string;
+  location?: string;
+  episodeNumber?: number;
+}
+
+export interface GeneratedMetadataResult {
+  seoTitle: string;
+  description: string;
+  storySummary: string;
+  lessonOrTakeaway: string;
+  scriptureReference: string;
+  callToAction: string;
+  tags: string[];
+  keywords: string[];
+  longTailKeywords: string[];
+  hashtags: string[];
+  thumbnailPrompt: string;
+  thumbnailTextIdea: string;
+  searchIntent: string;
+  promiseAlignment: string;
+}
+
+export async function generateYouTubeMetadata(input: MetadataGenerationInput): Promise<GeneratedMetadataResult> {
+  const ai = getAiClient();
+
+  const categoryGuidance =
+    input.category === 'World Explorer Comedy'
+      ? `CATEGORY: World Explorer Comedy (Animated Travel Documentary + Comedy Vlog + Real Facts).
+- Write curiosity-driven travel comedy titles naming the destination clearly (${input.location || 'the featured place'}) without spoiling the funniest twist!
+- Mention the episode number (Ep ${input.episodeNumber || 1}) naturally where helpful for binge-watching continuity.
+- Strong opening 2 lines in description teasing the funny travel disaster + real facts viewers will discover.
+- Include destination travel keywords, animated documentary keywords, comedy vlog keywords, and J & JK series branding for ${input.channelHandle}.`
+      : input.category === 'Bible Stories'
+        ? `CATEGORY: Bible Stories.
+- Write respectful, warm, curiosity-friendly Bible-story titles (<= 65 chars ideally, strict max 100).
+- Include accurate biblical context, kid-friendly explanation, clear Bible lesson, and appropriate scriptureReference (e.g. "1 Samuel 17:45-47").
+- Focus on authentic Bible keywords and hashtags.`
+        : input.category === 'General Comedy'
+          ? `CATEGORY: General Comedy.
+- Write funny, curiosity-driven titles that pair seamlessly with a visual thumbnail (no spoiling the punchline!).
+- Strong opening 2 lines in description (shows above the "Show more" fold).
+- Include J & JK series branding for ${input.channelHandle} plus relevant comedy keywords & hashtags.`
+          : `CATEGORY: ${input.category}.
+- Write clear, curiosity-driven, honest titles paired with the thumbnail concept.
+- Deliver a concise takeaway in the description and natural topical keywords.`;
+
+  const systemInstruction = `You are a YouTube packaging & SEO strategist for "${input.channelHandle}" ("J & JK Creators").
+Draw upon modern human-in-the-loop packaging discipline:
+- Evaluate Title + Thumbnail as ONE unified promise (do not duplicate the exact same words in title and thumbnail text; make them amplify each other).
+- Perform real search-intent analysis and group keywords naturally (primary keywords + long-tail phrases).
+- STRICTLY avoid keyword stuffing, misleading clickbait, or unsupported claims.
+- Keep seoTitle concise and punchy (40-68 characters ideal, NEVER exceed 95 characters).
+- Include the mandatory character consistency instruction inside thumbnailPrompt so J and JK preserve their exact original faces, hair, clothing, and proportions.
+${input.language === 'Tamil' ? 'Write title, description, CTA, and hashtags tailored for Tamil YouTube viewers (natural Tamil + helpful English/Tanglish discoverability terms where viewers search).' : 'Write natural, engaging English metadata.'}
+${categoryGuidance}`;
+
+  const prompt = `Generate complete YouTube SEO & packaging metadata for:
+- Channel: ${input.channelHandle}
+${input.episodeNumber ? `- Episode Number: Episode ${input.episodeNumber}` : ''}
+${input.location ? `- Featured Destination: ${input.location}` : ''}
+- Story Title: ${input.storyTitle}
+- Story Idea: ${input.idea}
+- Category: ${input.category}
+- Language: ${input.language}
+- Target Audience: ${input.targetAudience}
+- Video Duration: ~${input.targetDurationSec}s
+- Script Summary / Full Text:
+${input.scriptText.slice(0, 6000)}
+- Ending Punchline: ${input.punchline}
+
+Locked Character Visual Specs for Thumbnail Prompt:
+${LOCKED_CHARACTER_SPECS.J}
+${LOCKED_CHARACTER_SPECS.JK}`;
+
+  const response = await withRetry(() =>
+    ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        systemInstruction,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            seoTitle: { type: Type.STRING, description: 'YouTube video title (max 95 characters).' },
+            description: { type: Type.STRING, description: 'Full structured YouTube description with strong hook lines, summary, takeaway, CTA, and hashtags.' },
+            storySummary: { type: Type.STRING, description: '2-3 sentence summary of the episode without spoiling the twist.' },
+            lessonOrTakeaway: { type: Type.STRING, description: 'Core comedic insight, educational takeaway, or Bible lesson.' },
+            scriptureReference: { type: Type.STRING, description: 'Relevant scripture reference if Bible Stories, otherwise empty string.' },
+            callToAction: { type: Type.STRING, description: 'Specific viewer engagement prompt (comment/like/subscribe).' },
+            tags: { type: Type.ARRAY, items: { type: Type.STRING }, description: '12-18 clean YouTube tags (no # prefix).' },
+            keywords: { type: Type.ARRAY, items: { type: Type.STRING }, description: '6-10 core clustered search keywords.' },
+            longTailKeywords: { type: Type.ARRAY, items: { type: Type.STRING }, description: '5-8 high-intent long-tail search phrases.' },
+            hashtags: { type: Type.ARRAY, items: { type: Type.STRING }, description: '4-6 hashtags prefixed with #.' },
+            thumbnailPrompt: { type: Type.STRING, description: '16:9 thumbnail image generation prompt preserving original J & JK faces and outfits.' },
+            thumbnailTextIdea: { type: Type.STRING, description: '2-4 punchy words max for the thumbnail overlay (complementary to title, not repeating it).' },
+            searchIntent: { type: Type.STRING, description: 'Explanation of viewer search/browse intent and target cluster.' },
+            promiseAlignment: { type: Type.STRING, description: 'How the title, thumbnail concept, and opening hook deliver one honest unified promise.' },
+          },
+          required: [
+            'seoTitle',
+            'description',
+            'storySummary',
+            'lessonOrTakeaway',
+            'scriptureReference',
+            'callToAction',
+            'tags',
+            'keywords',
+            'longTailKeywords',
+            'hashtags',
+            'thumbnailPrompt',
+            'thumbnailTextIdea',
+            'searchIntent',
+            'promiseAlignment',
+          ],
+        },
+      },
+    }),
+  );
+
+  const rawText = (response.text ?? '').trim();
+  if (!rawText) throw new Error('Gemini returned an empty metadata response.');
+  const parsed = JSON.parse(rawText) as GeneratedMetadataResult;
+
+  const cleanList = (arr: unknown, max: number, maxLen: number): string[] =>
+    Array.isArray(arr)
+      ? arr
+          .map((item) => String(item ?? '').trim().slice(0, maxLen))
+          .filter(Boolean)
+          .slice(0, max)
+      : [];
+
+  return {
+    seoTitle: String(parsed.seoTitle || input.storyTitle).trim().slice(0, 100),
+    description: String(parsed.description || '').trim().slice(0, 5000),
+    storySummary: String(parsed.storySummary || '').trim().slice(0, 1500),
+    lessonOrTakeaway: String(parsed.lessonOrTakeaway || '').trim().slice(0, 1000),
+    scriptureReference: String(parsed.scriptureReference || '').trim().slice(0, 300),
+    callToAction: String(parsed.callToAction || '').trim().slice(0, 600),
+    tags: cleanList(parsed.tags, 30, 75),
+    keywords: cleanList(parsed.keywords, 20, 75),
+    longTailKeywords: cleanList(parsed.longTailKeywords, 15, 115),
+    hashtags: cleanList(parsed.hashtags, 12, 55).map((h) => (h.startsWith('#') ? h : `#${h.replace(/\s+/g, '')}`)),
+    thumbnailPrompt: String(parsed.thumbnailPrompt || '').trim().slice(0, 3000),
+    thumbnailTextIdea: String(parsed.thumbnailTextIdea || '').trim().slice(0, 120),
+    searchIntent: String(parsed.searchIntent || '').trim().slice(0, 800),
+    promiseAlignment: String(parsed.promiseAlignment || '').trim().slice(0, 800),
+  };
+}
+
+export interface GenerateStoryIdeaInput {
+  category: StoryCategoryServer;
+  language: 'English' | 'Tamil';
+  targetAudience: string;
+  targetDurationSec: number;
+  comedyStyle: string;
+  characters: string[];
+  previousTitles?: string[];
+  topicHint?: string;
+  provider?: AIProvider;
+  episodeNumber?: number;
+  location?: string;
+  previousEpisodeEnding?: string;
+}
+
+export interface GeneratedStoryIdeaResult {
+  title: string;
+  idea: string;
+  location?: string;
+  nextDestination?: string;
+}
+
+export async function generateStoryIdea(
+  input: GenerateStoryIdeaInput,
+): Promise<GeneratedStoryIdeaResult> {
+  const provider: AIProvider = input.provider || 'gemini';
+  const avoidList = (input.previousTitles || []).filter(Boolean).slice(0, 15);
+  const castText = input.characters.length > 0 ? input.characters.join(' and ') : 'J and JK';
+  const epNum = input.episodeNumber && input.episodeNumber >= 1 ? Math.round(input.episodeNumber) : 1;
+  const location = (input.location || '').trim() || 'India — Tamil Nadu (Chennai & Mahabalipuram)';
+  const prevEnding = (input.previousEpisodeEnding || '').trim();
+  const durationLabel =
+    input.targetDurationSec >= 60
+      ? `${Math.floor(input.targetDurationSec / 60)}m ${input.targetDurationSec % 60}s`
+      : `${input.targetDurationSec}s`;
+
+  const categoryGuidance =
+    input.category === 'World Explorer Comedy'
+      ? `Create a rich ${durationLabel} animated world-explorer episode focused strictly on ONE place: ${location}. Blend ALL of: funny travel adventure + real verified facts + comedy vlog energy + educational facts + animated travel documentary + comedy banter! Include 2–3 real landmark/cultural hooks and suggest a logical next world destination for Episode ${epNum + 1}.`
+      : input.category === 'Bible Stories'
+        ? 'Create a warm, faithful, kid- and family-friendly 2D cartoon story concept based on a real Bible story or scripture lesson, presented naturally through J and JK.'
+        : input.category === 'Educational'
+          ? 'Create a clever, surprising learning concept where J confidently gets something hilariously wrong and JK explains the true fact with a funny payoff.'
+          : input.category === 'General Comedy'
+            ? 'Create a super relatable, punchy comedy situation (setup -> escalation -> unexpected twist -> sharp visual/dialogue punchline) perfect for 2D cartoon animation.'
+            : 'Create a creative, original 2D cartoon story concept with strong emotional or comedic payoff.';
+
+  const languageGuidance =
+    input.language === 'Tamil'
+      ? 'Write the title in natural, catchy Tamil (optional short English hook word only if natural for Tamil YouTube creators) and write the story idea clearly in natural conversational Tamil script so the script generator can expand it directly.'
+      : 'Write both title and story idea in crisp, natural, punchy English.';
+
+  const systemInstruction = `You are the head story developer for the 2D cartoon channel "J & JK Creators" (@Johnson-Nara).
+Characters (preserve personalities & original locked appearances):
+- J (Boy): Playful, overconfident, enthusiastic vlogger, gets swept into funny travel mishaps.
+- JK (Girl): Sharp, witty, observant fact-checker, deadpan comedic timing, always sees the twist coming.
+${categoryGuidance}
+${languageGuidance}
+${
+  prevEnding
+    ? `CRITICAL CONTINUITY: This is Episode ${epNum}. The story MUST begin directly from where the previous episode ended: "${prevEnding}".`
+    : input.category === 'World Explorer Comedy'
+      ? `SERIES PREMIERE (Episode ${epNum}): Start J & JK's around-the-world journey right in ${location}!`
+      : ''
+}`;
+
+  const prompt = `Invent ONE completely fresh, original cartoon episode concept and return JSON:
+{
+  "title": "Short catchy episode title (max 110 chars)",
+  "idea": "3-5 sentences covering how it picks up from the last episode (or launches the trip), the funny travel/comedy adventure, 2-3 real verified facts, the unexpected twist, punchline, and how they leave for the next destination.",
+  "location": "${location}",
+  "nextDestination": "Single logical next world travel destination for Episode ${epNum + 1}"
+}
+
+Brief:
+- Episode #: ${epNum}
+- Featured Single Place: ${location}
+- Category: ${input.category}
+- Language: ${input.language}
+- Cast: ${castText}
+- Target Audience: ${input.targetAudience}
+- Target Duration: ${input.targetDurationSec} seconds (${durationLabel})
+- Combined Tone / Style: ${input.comedyStyle}
+${prevEnding ? `- Previous Episode Ending: ${prevEnding}` : ''}
+${input.topicHint?.trim() ? `- Optional Topic Hint: ${input.topicHint.trim()}` : '- Topic: Surprise me with a fresh, memorable adventure & hilarious vlog premise.'}
+${avoidList.length > 0 ? `- Avoid repeating these existing titles: ${avoidList.join(' | ')}` : ''}
+- Freshness seed: ${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+
+  let parsed: Partial<GeneratedStoryIdeaResult>;
+  if (provider === 'openai') {
+    parsed = await callOpenAIJson<Partial<GeneratedStoryIdeaResult>>({
+      systemInstruction,
+      prompt,
+      maxTokens: 900,
+      label: 'story idea',
+    });
+  } else if (provider === 'anthropic') {
+    parsed = await callAnthropicJson<Partial<GeneratedStoryIdeaResult>>({
+      systemInstruction,
+      prompt,
+      maxTokens: 900,
+      label: 'story idea',
+    });
+  } else {
+    const ai = getAiClient();
+    const response = await withRetry(() =>
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              idea: { type: Type.STRING },
+              location: { type: Type.STRING },
+              nextDestination: { type: Type.STRING },
+            },
+            required: ['title', 'idea', 'location', 'nextDestination'],
+          },
+        },
+      }),
+    );
+    const rawText = (response.text ?? '').trim();
+    parsed = parseJsonResponse<Partial<GeneratedStoryIdeaResult>>(rawText, 'story idea');
+  }
+
+  const title = String(parsed.title || '').trim().slice(0, 140);
+  const idea = String(parsed.idea || '').trim().slice(0, 3000);
+  if (!title || !idea) {
+    throw new Error('Could not generate a complete story title and idea. Please try again.');
+  }
+  return {
+    title,
+    idea,
+    location: String(parsed.location || location).trim().slice(0, 160),
+    nextDestination: String(parsed.nextDestination || '').trim().slice(0, 160),
+  };
+}
+
+function buildWavFromPcm16(
+  pcmData: Buffer,
+  sampleRate = 24000,
+  channels = 1,
+  bitsPerSample = 16,
+): Buffer {
+  const byteRate = (sampleRate * channels * bitsPerSample) / 8;
+  const blockAlign = (channels * bitsPerSample) / 8;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + pcmData.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16); // PCM fmt chunk size
+  header.writeUInt16LE(1, 20); // AudioFormat 1 = PCM
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(pcmData.length, 40);
+  return Buffer.concat([header, pcmData]);
+}
+
+function ensurePlayableWavOrAudio(
+  raw: Buffer,
+  reportedMime?: string,
+): { buffer: Buffer; mimeType: string } {
+  const mime = (reportedMime || '').toLowerCase();
+
+  // Already a RIFF/WAVE container? Validate/repair streaming chunk sizes (0 or 0xFFFFFFFF).
+  if (
+    raw.length >= 44 &&
+    raw.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    raw.subarray(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    const fixed = Buffer.from(raw);
+    const riffSize = fixed.readUInt32LE(4);
+    if (riffSize === 0 || riffSize === 0xffffffff || riffSize > fixed.length - 8) {
+      fixed.writeUInt32LE(Math.max(0, fixed.length - 8), 4);
+    }
+    // Locate the 'data' subchunk to patch streaming unknown length if present
+    let offset = 12;
+    while (offset + 8 <= fixed.length) {
+      const id = fixed.subarray(offset, offset + 4).toString('ascii');
+      const sz = fixed.readUInt32LE(offset + 4);
+      if (id === 'data') {
+        const remaining = fixed.length - (offset + 8);
+        if (sz === 0 || sz === 0xffffffff || sz > remaining) {
+          fixed.writeUInt32LE(Math.max(0, remaining), offset + 4);
+        }
+        break;
+      }
+      if (sz === 0 && id !== 'data') break;
+      offset += 8 + sz + (sz % 2);
+    }
+    return { buffer: fixed, mimeType: 'audio/wav' };
+  }
+
+  // Known compressed container formats (MP3, OGG, WebM, MP4/M4A, FLAC)
+  const isMp3 =
+    mime.includes('mpeg') ||
+    mime.includes('mp3') ||
+    (raw.length >= 3 && raw.subarray(0, 3).toString('ascii') === 'ID3') ||
+    (raw.length >= 2 && raw[0] === 0xff && (raw[1] & 0xe0) === 0xe0);
+  if (isMp3) return { buffer: raw, mimeType: 'audio/mpeg' };
+
+  if (mime.includes('ogg') || (raw.length >= 4 && raw.subarray(0, 4).toString('ascii') === 'OggS')) {
+    return { buffer: raw, mimeType: 'audio/ogg' };
+  }
+  if (mime.includes('webm')) return { buffer: raw, mimeType: 'audio/webm' };
+  if (mime.includes('mp4') || mime.includes('aac')) return { buffer: raw, mimeType: 'audio/mp4' };
+
+  // Otherwise headerless raw 16-bit PCM (e.g., audio/L16;codec=pcm;rate=24000) — wrap in valid 44-byte WAV header
+  const rateMatch = mime.match(/rate=(\d+)/);
+  const sampleRate = rateMatch ? Math.min(96000, Math.max(8000, Number(rateMatch[1]))) : 24000;
+  const chanMatch = mime.match(/channels=(\d+)/);
+  const channels = chanMatch ? Math.min(2, Math.max(1, Number(chanMatch[1]))) : 1;
+
+  // Ensure even byte count for 16-bit samples
+  let pcm = raw.length % 2 === 1 ? raw.subarray(0, raw.length - 1) : raw;
+  if (mime.includes('endianness=big')) {
+    const swapped = Buffer.from(pcm);
+    swapped.swap16();
+    pcm = swapped;
+  }
+
+  return {
+    buffer: buildWavFromPcm16(pcm, sampleRate, channels, 16),
+    mimeType: 'audio/wav',
+  };
+}
+
+interface CachedTtsEntry {
+  buffer: Buffer;
+  mimeType: string;
+  expiresAt: number;
+}
+const TTS_CACHE_MAX = 24;
+const TTS_CACHE_TTL_MS = 30 * 60 * 1000;
+const ttsPreviewCache = new Map<string, CachedTtsEntry>();
+
+function getCachedTts(key: string): { buffer: Buffer; mimeType: string } | null {
+  const entry = ttsPreviewCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    ttsPreviewCache.delete(key);
+    return null;
+  }
+  // Refresh LRU order
+  ttsPreviewCache.delete(key);
+  ttsPreviewCache.set(key, entry);
+  return { buffer: entry.buffer, mimeType: entry.mimeType };
+}
+
+function setCachedTts(key: string, value: { buffer: Buffer; mimeType: string }): void {
+  if (ttsPreviewCache.size >= TTS_CACHE_MAX) {
+    const oldest = ttsPreviewCache.keys().next().value;
+    if (oldest) ttsPreviewCache.delete(oldest);
+  }
+  ttsPreviewCache.set(key, {
+    ...value,
+    expiresAt: Date.now() + TTS_CACHE_TTL_MS,
+  });
+}
+
+export async function synthesizeVoicePreview(params: {
+  text: string;
+  voiceName: string;
+  style?: string;
+}): Promise<{ buffer: Buffer; mimeType: string }> {
+  const ttsAi = getTtsClient();
+  const cleanText = params.text.trim().slice(0, 1200);
+  if (!cleanText) throw new Error('Dialogue text is required for voice synthesis.');
+
+  const cleanVoice = params.voiceName.trim();
+  const cleanStyle =
+    (params.style || '').trim() ||
+    'Expressive, clear 2D cartoon animation voice with natural comedic timing';
+  const cacheKey = `${cleanVoice}|${cleanStyle}|${cleanText}`;
+
+  const cached = getCachedTts(cacheKey);
+  if (cached) return cached;
+
+  const response = await withRetry(() =>
+    ttsAi.models.generateContent({
+      model: 'gemini-3.8-flash-lite-tts',
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: cleanText,
+              speechMetadata: {
+                style: cleanStyle,
+              },
+            },
+          ],
+        },
+      ],
+      config: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: cleanVoice },
+          },
+        },
+      },
+    }),
+  );
+
+  const parts = response.candidates?.[0]?.content?.parts || [];
+  const audioPart = parts.find((p) => Boolean(p.inlineData?.data));
+  const base64Audio = audioPart?.inlineData?.data;
+  const reportedMime = audioPart?.inlineData?.mimeType;
+
+  if (!base64Audio) {
+    throw new Error('TTS model did not return audio data.');
+  }
+  const rawBuffer = Buffer.from(base64Audio, 'base64');
+  if (rawBuffer.length < 32) {
+    throw new Error('TTS model returned an empty audio clip.');
+  }
+  const result = ensurePlayableWavOrAudio(rawBuffer, reportedMime);
+  setCachedTts(cacheKey, result);
+  return result;
+}
+
+export { MANDATORY_PROMPT_HEADER, LOCKED_CHARACTER_SPECS };

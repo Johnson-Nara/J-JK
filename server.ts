@@ -1,0 +1,811 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express, { type Request, type Response } from 'express';
+import multer from 'multer';
+import { z } from 'zod';
+import { requireAuth, type AuthenticatedRequest } from './server/auth.ts';
+import {
+  AUDIO_DIR,
+  DEFAULT_TARGET_HANDLE,
+  RENDERS_DIR,
+  ROOT_DIR,
+  SCENES_DIR,
+  THUMBNAILS_DIR,
+  createSignedMediaUrl,
+  ensureStorageDirs,
+  isSafeFilename,
+  isSafeId,
+  safeResolve,
+  verifySignedPayload,
+} from './server/config.ts';
+import {
+  formatGeminiError,
+  generateScenePrompts,
+  generateStoryIdea,
+  generateStoryScript,
+  generateYouTubeMetadata,
+  polishScriptDialogue,
+  synthesizeVoicePreview,
+} from './server/gemini.ts';
+import { getProviderStatus } from './server/providers.ts';
+import {
+  deleteStoredFile,
+  getRenderJob,
+  probeMediaFile,
+  startRenderJob,
+} from './server/media.ts';
+import {
+  buildYouTubeAuthUrl,
+  checkYouTubeVideoStatus,
+  disconnectYouTubeChannel,
+  getUploadJob,
+  getYouTubeConnectionStatus,
+  handleYouTubeOAuthCallback,
+  startYouTubeResumableUpload,
+} from './server/youtube.ts';
+
+ensureStorageDirs();
+
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '2mb' }));
+
+// ---------- Multer Upload Storage Configurations ----------
+
+const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime', 'video/webm', 'video/x-matroska']);
+const ALLOWED_VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv']);
+
+const ALLOWED_AUDIO_MIMES = new Set(['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/mp4', 'audio/m4a', 'audio/ogg', 'audio/webm']);
+const ALLOWED_AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.aac']);
+
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const ALLOWED_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+
+function createScopedDiskStorage(baseDir: string, allowedExts: Set<string>, fallbackExt: string) {
+  return multer.diskStorage({
+    destination(req, _file, cb) {
+      const uid = (req as AuthenticatedRequest).authUser?.uid;
+      if (!uid || !isSafeId(uid)) {
+        cb(new Error('Unauthorized upload'), '');
+        return;
+      }
+      const userDir = safeResolve(baseDir, uid);
+      fs.mkdirSync(userDir, { recursive: true });
+      cb(null, userDir);
+    },
+    filename(_req, file, cb) {
+      const rawExt = path.extname(file.originalname || '').toLowerCase();
+      const safeExt = allowedExts.has(rawExt) ? rawExt : fallbackExt;
+      cb(null, `${Date.now()}_${crypto.randomUUID()}${safeExt}`);
+    },
+  });
+}
+
+const uploadSceneVideo = multer({
+  storage: createScopedDiskStorage(SCENES_DIR, ALLOWED_VIDEO_EXTS, '.mp4'),
+  limits: { fileSize: 250 * 1024 * 1024 }, // 250 MB per scene clip
+  fileFilter(_req, file, cb) {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (ALLOWED_VIDEO_MIMES.has(file.mimetype) || ALLOWED_VIDEO_EXTS.has(ext)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Unsupported video format. Upload MP4, MOV, WebM, or MKV.'));
+    }
+  },
+});
+
+const uploadAudioTrack = multer({
+  storage: createScopedDiskStorage(AUDIO_DIR, ALLOWED_AUDIO_EXTS, '.mp3'),
+  limits: { fileSize: 50 * 1024 * 1024 }, // 50 MB audio
+  fileFilter(_req, file, cb) {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (ALLOWED_AUDIO_MIMES.has(file.mimetype) || ALLOWED_AUDIO_EXTS.has(ext)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Unsupported audio format. Upload MP3, WAV, M4A, or OGG.'));
+    }
+  },
+});
+
+const uploadThumbnail = multer({
+  storage: createScopedDiskStorage(THUMBNAILS_DIR, ALLOWED_IMAGE_EXTS, '.png'),
+  limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB (YouTube limit is 2 MB, we warn clearly if > 2 MB)
+  fileFilter(_req, file, cb) {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (ALLOWED_IMAGE_MIMES.has(file.mimetype) || ALLOWED_IMAGE_EXTS.has(ext)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Unsupported image format. Upload PNG, JPG, or WebP.'));
+    }
+  },
+});
+
+// ---------- Health & Signed Media Delivery ----------
+
+app.get('/api/health', (_req: Request, res: Response) => {
+  const providers = getProviderStatus();
+  res.json({
+    ok: true,
+    geminiConfigured: providers.gemini,
+    providers,
+    youtubeOAuthConfigured: Boolean(
+      process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim(),
+    ),
+    targetHandle: DEFAULT_TARGET_HANDLE,
+  });
+});
+
+app.post('/api/media/sign', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const schema = z.object({
+    items: z
+      .array(
+        z.object({
+          folder: z.enum(['scenes', 'audio', 'thumbnails', 'renders']),
+          filename: z.string().min(1).max(200),
+        }),
+      )
+      .max(100),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid media sign request.' });
+    return;
+  }
+  const uid = req.authUser!.uid;
+  const baseMap = {
+    scenes: SCENES_DIR,
+    audio: AUDIO_DIR,
+    thumbnails: THUMBNAILS_DIR,
+    renders: RENDERS_DIR,
+  };
+  const urls: Record<string, { url: string; exists: boolean }> = {};
+  for (const item of parsed.data.items) {
+    if (!isSafeFilename(item.filename)) continue;
+    const full = safeResolve(baseMap[item.folder], uid, item.filename);
+    const exists = fs.existsSync(full);
+    urls[`${item.folder}/${item.filename}`] = {
+      url: createSignedMediaUrl(uid, item.folder, item.filename),
+      exists,
+    };
+  }
+  res.json({ urls });
+});
+
+app.get('/api/media/:folder/:filename', (req: Request, res: Response) => {
+  const folder = String(req.params.folder || '');
+  const filename = String(req.params.filename || '');
+  const token = String(req.query.token || '');
+
+  if (!['scenes', 'audio', 'thumbnails', 'renders'].includes(folder) || !isSafeFilename(filename)) {
+    res.status(400).json({ error: 'Invalid media parameters.' });
+    return;
+  }
+
+  const verified = verifySignedPayload<{ uid: string; folder: string; filename: string }>(token);
+  if (!verified || verified.folder !== folder || verified.filename !== filename || !isSafeId(verified.uid)) {
+    res.status(403).json({ error: 'Media link expired or unauthorized.' });
+    return;
+  }
+
+  const baseMap: Record<string, string> = {
+    scenes: SCENES_DIR,
+    audio: AUDIO_DIR,
+    thumbnails: THUMBNAILS_DIR,
+    renders: RENDERS_DIR,
+  };
+  const filePath = safeResolve(baseMap[folder], verified.uid, filename);
+  if (!fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Media file not found on local disk.' });
+    return;
+  }
+
+  if (req.query.download === '1') {
+    res.download(filePath, filename);
+    return;
+  }
+  res.sendFile(filePath);
+});
+
+app.delete('/api/media/:folder/:filename', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const folder = String(req.params.folder || '') as 'scenes' | 'audio' | 'thumbnails' | 'renders';
+  const filename = String(req.params.filename || '');
+  if (!['scenes', 'audio', 'thumbnails', 'renders'].includes(folder) || !isSafeFilename(filename)) {
+    res.status(400).json({ error: 'Invalid file specifier.' });
+    return;
+  }
+  const deleted = deleteStoredFile(folder, req.authUser!.uid, filename);
+  res.json({ deleted });
+});
+
+// ---------- Gemini AI Studio Routes (Server-Side Only) ----------
+
+const categoryEnum = z.enum([
+  'World Explorer Comedy',
+  'General Comedy',
+  'Bible Stories',
+  'Educational',
+  'Other',
+]);
+const providerEnum = z.enum(['gemini', 'openai', 'anthropic']);
+
+const ideaSchema = z.object({
+  category: categoryEnum,
+  language: z.enum(['English', 'Tamil']),
+  targetAudience: z.string().min(1).max(120).default('Family & All Ages'),
+  targetDurationSec: z.number().min(10).max(360).default(270),
+  comedyStyle: z.string().min(1).max(160).default('All-in-One Travel Blend (Adventure + Vlog + Documentary + Real Facts + Comedy)'),
+  characters: z.array(z.string().min(1).max(64)).min(1).max(10).default(['J', 'JK']),
+  previousTitles: z.array(z.string().max(160)).max(20).optional(),
+  topicHint: z.string().max(240).optional(),
+  provider: providerEnum.optional().default('gemini'),
+  episodeNumber: z.number().min(1).max(9999).optional(),
+  location: z.string().max(160).optional(),
+  previousEpisodeEnding: z.string().max(2000).optional(),
+});
+
+app.post('/api/ai/idea', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = ideaSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid idea generator input.' });
+    return;
+  }
+  try {
+    const result = await generateStoryIdea(parsed.data);
+    res.json(result);
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Story idea generation failed.');
+    console.error('[POST /api/ai/idea]', msg);
+    const status = /not configured/i.test(msg) ? 503 : 502;
+    res.status(status).json({ error: msg });
+  }
+});
+
+const scriptSchema = z.object({
+  title: z.string().min(1).max(140),
+  idea: z.string().min(3).max(3000),
+  category: categoryEnum,
+  language: z.enum(['English', 'Tamil']),
+  targetAudience: z.string().min(1).max(120),
+  targetDurationSec: z.number().min(10).max(360),
+  comedyStyle: z.string().min(1).max(160),
+  characters: z.array(z.string().min(1).max(64)).min(1).max(10),
+  voiceJ: z.string().min(1).max(60),
+  voiceJK: z.string().min(1).max(60),
+  provider: providerEnum.optional().default('gemini'),
+  episodeNumber: z.number().min(1).max(9999).optional(),
+  location: z.string().max(160).optional(),
+  previousEpisodeEnding: z.string().max(2000).optional(),
+  nextDestination: z.string().max(160).optional(),
+});
+
+app.post('/api/ai/script', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = scriptSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid story input.' });
+    return;
+  }
+  try {
+    const result = await generateStoryScript(parsed.data);
+    res.json(result);
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Script generation failed.');
+    console.error('[POST /api/ai/script]', msg);
+    const status = /not configured/i.test(msg) ? 503 : 502;
+    res.status(status).json({ error: msg });
+  }
+});
+
+const polishSchema = z.object({
+  provider: providerEnum.default('anthropic'),
+  language: z.enum(['English', 'Tamil']),
+  targetDurationSec: z.number().min(10).max(360),
+  location: z.string().max(160).optional(),
+  previousEpisodeEnding: z.string().max(2000).optional(),
+  voiceJ: z.string().min(1).max(60),
+  voiceJK: z.string().min(1).max(60),
+  polishNote: z.string().max(400).optional(),
+  draft: z.object({
+    title: z.string().min(1).max(160),
+    openingHook: z.string().max(1000),
+    introduction: z.string().max(2000),
+    fullScript: z.string().min(1).max(45000),
+    comedyBeats: z.string().max(8000),
+    visualActions: z.string().max(8000),
+    endingPunchline: z.string().max(1500),
+    endingCliffhanger: z.string().max(1500).optional(),
+    nextDestination: z.string().max(160).optional(),
+    realFacts: z.string().max(6000).optional(),
+    callToAction: z.string().max(1000),
+  }),
+});
+
+app.post('/api/ai/polish', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = polishSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid polish input.' });
+    return;
+  }
+  try {
+    const result = await polishScriptDialogue(parsed.data);
+    res.json(result);
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Dialogue polishing failed.');
+    console.error('[POST /api/ai/polish]', msg);
+    const status = /not configured/i.test(msg) ? 503 : 502;
+    res.status(status).json({ error: msg });
+  }
+});
+
+const scenePromptsSchema = z.object({
+  storyTitle: z.string().min(1).max(140),
+  category: z.string().min(1).max(60),
+  language: z.enum(['English', 'Tamil']),
+  targetDurationSec: z.number().min(10).max(360),
+  comedyStyle: z.string().min(1).max(160),
+  characters: z.array(z.string()).max(10),
+  voiceJ: z.string().min(1).max(60),
+  voiceJK: z.string().min(1).max(60),
+  approvedScript: z.object({
+    title: z.string().min(1).max(160),
+    openingHook: z.string().max(1000),
+    introduction: z.string().max(2000),
+    fullScript: z.string().min(1).max(45000),
+    comedyBeats: z.string().max(8000),
+    visualActions: z.string().max(8000),
+    endingPunchline: z.string().max(1500),
+    callToAction: z.string().max(1000),
+  }),
+});
+
+app.post('/api/ai/scenes', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = scenePromptsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid script input.' });
+    return;
+  }
+  try {
+    const scenes = await generateScenePrompts(parsed.data);
+    res.json({ scenes });
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Scene prompt generation failed.');
+    console.error('[POST /api/ai/scenes]', msg);
+    const status = /not configured/i.test(msg) ? 503 : 502;
+    res.status(status).json({ error: msg });
+  }
+});
+
+const metadataSchema = z.object({
+  storyTitle: z.string().min(1).max(140),
+  idea: z.string().max(3000),
+  category: categoryEnum,
+  language: z.enum(['English', 'Tamil']),
+  targetAudience: z.string().max(120),
+  targetDurationSec: z.number().min(10).max(360),
+  scriptText: z.string().min(1).max(45000),
+  punchline: z.string().max(1500),
+  channelHandle: z.string().max(100).default(DEFAULT_TARGET_HANDLE),
+  location: z.string().max(160).optional(),
+  episodeNumber: z.number().min(1).max(9999).optional(),
+});
+
+app.post('/api/ai/metadata', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = metadataSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid metadata input.' });
+    return;
+  }
+  try {
+    const result = await generateYouTubeMetadata(parsed.data);
+    res.json(result);
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Metadata generation failed.');
+    console.error('[POST /api/ai/metadata]', msg);
+    const status = /not configured/i.test(msg) ? 503 : 502;
+    res.status(status).json({ error: msg });
+  }
+});
+
+const ttsSchema = z.object({
+  text: z.string().min(1).max(1200),
+  voiceName: z.string().min(1).max(60),
+  style: z.string().max(240).optional(),
+  saveAsTrack: z.boolean().optional(),
+  format: z.enum(['binary', 'base64']).optional(),
+});
+
+app.post('/api/ai/tts', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = ttsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid voice preview request.' });
+    return;
+  }
+  try {
+    const { buffer: audioBuffer, mimeType } = await synthesizeVoicePreview(parsed.data);
+    if (parsed.data.saveAsTrack) {
+      const uid = req.authUser!.uid;
+      const userDir = safeResolve(AUDIO_DIR, uid);
+      fs.mkdirSync(userDir, { recursive: true });
+      const ext = mimeType === 'audio/mpeg' ? '.mp3' : mimeType === 'audio/ogg' ? '.ogg' : '.wav';
+      const filename = `tts_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+      const outPath = safeResolve(userDir, filename);
+      fs.writeFileSync(outPath, audioBuffer);
+      const probe = await probeMediaFile(outPath);
+      res.json({
+        filename,
+        url: createSignedMediaUrl(uid, 'audio', filename),
+        durationSec: probe.durationSec,
+        sizeBytes: audioBuffer.length,
+      });
+      return;
+    }
+    if (parsed.data.format === 'base64') {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        audioBase64: audioBuffer.toString('base64'),
+        mimeType,
+        sizeBytes: audioBuffer.length,
+      });
+      return;
+    }
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Content-Length', String(audioBuffer.length));
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(audioBuffer);
+  } catch (err) {
+    const rawMsg = formatGeminiError(err, 'Voice preview synthesis failed.');
+    console.error('[POST /api/ai/tts]', rawMsg);
+    if (/not configured/i.test(rawMsg)) {
+      res.status(503).json({ error: rawMsg });
+      return;
+    }
+    if (/429|quota|rate limit|RESOURCE_EXHAUSTED/i.test(rawMsg)) {
+      res.status(429).json({
+        error: 'Voice preview rate limit reached — please wait a few seconds and try again.',
+      });
+      return;
+    }
+    res.status(502).json({ error: rawMsg });
+  }
+});
+
+// ---------- Local Media Upload & FFprobe Inspection Routes ----------
+
+app.post(
+  '/api/uploads/scene',
+  requireAuth,
+  uploadSceneVideo.single('video'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    if (!req.file) {
+      res.status(400).json({ error: 'No video file received.' });
+      return;
+    }
+    const uid = req.authUser!.uid;
+    try {
+      const probed = await probeMediaFile(req.file.path);
+      if (probed.width === 0 || probed.height === 0 || probed.durationSec <= 0) {
+        fs.unlinkSync(req.file.path);
+        res.status(400).json({ error: 'Uploaded file does not contain a valid video stream.' });
+        return;
+      }
+      res.json({
+        filename: req.file.filename,
+        originalName: req.file.originalname.slice(0, 260),
+        mimeType: req.file.mimetype || 'video/mp4',
+        sizeBytes: req.file.size,
+        durationSec: probed.durationSec,
+        width: probed.width,
+        height: probed.height,
+        fps: probed.fps,
+        hasAudio: probed.hasAudio,
+        url: createSignedMediaUrl(uid, 'scenes', req.file.filename),
+      });
+    } catch (err) {
+      if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to inspect uploaded scene video.',
+      });
+    }
+  },
+);
+
+app.post(
+  '/api/uploads/audio',
+  requireAuth,
+  uploadAudioTrack.single('audio'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    if (!req.file) {
+      res.status(400).json({ error: 'No audio file received.' });
+      return;
+    }
+    const uid = req.authUser!.uid;
+    try {
+      const probed = await probeMediaFile(req.file.path);
+      res.json({
+        filename: req.file.filename,
+        originalName: req.file.originalname.slice(0, 260),
+        mimeType: req.file.mimetype || 'audio/mpeg',
+        sizeBytes: req.file.size,
+        durationSec: probed.durationSec,
+        url: createSignedMediaUrl(uid, 'audio', req.file.filename),
+      });
+    } catch (err) {
+      if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid audio file.' });
+    }
+  },
+);
+
+app.post(
+  '/api/uploads/thumbnail',
+  requireAuth,
+  uploadThumbnail.single('thumbnail'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    if (!req.file) {
+      res.status(400).json({ error: 'No thumbnail image received.' });
+      return;
+    }
+    const uid = req.authUser!.uid;
+    try {
+      const probed = await probeMediaFile(req.file.path).catch(() => ({
+        width: 0,
+        height: 0,
+      }));
+      res.json({
+        filename: req.file.filename,
+        originalName: req.file.originalname.slice(0, 260),
+        mimeType: req.file.mimetype || 'image/png',
+        sizeBytes: req.file.size,
+        width: probed.width || 0,
+        height: probed.height || 0,
+        exceedsYouTube2Mb: req.file.size > 2 * 1024 * 1024,
+        url: createSignedMediaUrl(uid, 'thumbnails', req.file.filename),
+      });
+    } catch (err) {
+      if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid image file.' });
+    }
+  },
+);
+
+// ---------- FFmpeg Video Render Routes ----------
+
+const renderSchema = z.object({
+  storyId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  clips: z
+    .array(
+      z.object({
+        filename: z.string().min(1).max(200),
+        trimStartSec: z.number().min(0).max(300),
+        trimEndSec: z.number().min(0).max(300),
+        volume: z.number().min(0).max(2),
+        durationSec: z.number().min(0).max(300),
+        hasAudio: z.boolean(),
+      }),
+    )
+    .min(1)
+    .max(60),
+  resolutionPreset: z.enum(['1920x1080', '1280x720', '1080x1920']).default('1920x1080'),
+  fps: z.number().min(24).max(60).default(30),
+  transition: z.enum(['none', 'fade', 'dissolve', 'wipeleft']).default('none'),
+  transitionDurationSec: z.number().min(0).max(1).default(0.35),
+  bgmFilename: z.string().max(200).optional(),
+  bgmVolume: z.number().min(0).max(2).default(0.2),
+  sfxFilename: z.string().max(200).optional(),
+  sfxVolume: z.number().min(0).max(2).default(0.6),
+  narrationFilename: z.string().max(200).optional(),
+  narrationVolume: z.number().min(0).max(2).default(1),
+  normalizeAudio: z.boolean().default(true),
+});
+
+app.post('/api/video/render', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const parsed = renderSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid render configuration.' });
+    return;
+  }
+  try {
+    const job = startRenderJob({
+      uid: req.authUser!.uid,
+      ...parsed.data,
+    });
+    res.status(202).json(job);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to start render job.' });
+  }
+});
+
+app.get('/api/video/render/:jobId', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const job = getRenderJob(String(req.params.jobId || ''), req.authUser!.uid);
+  if (!job) {
+    res.status(404).json({ error: 'Render job not found.' });
+    return;
+  }
+  res.json(job);
+});
+
+// ---------- YouTube OAuth 2.0 & Data API v3 Routes ----------
+
+app.get('/api/youtube/status', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const expectedHandle =
+    typeof req.query.expectedHandle === 'string' && req.query.expectedHandle.trim()
+      ? req.query.expectedHandle.trim().slice(0, 80)
+      : DEFAULT_TARGET_HANDLE;
+  const status = await getYouTubeConnectionStatus(req.authUser!.uid, expectedHandle);
+  res.json(status);
+});
+
+app.get('/api/youtube/auth-url', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const expectedHandle =
+    typeof req.query.expectedHandle === 'string' && req.query.expectedHandle.trim()
+      ? req.query.expectedHandle.trim().slice(0, 80)
+      : DEFAULT_TARGET_HANDLE;
+  try {
+    const url = buildYouTubeAuthUrl(req.authUser!.uid, expectedHandle);
+    res.json({ url });
+  } catch (err) {
+    res.status(503).json({
+      error: err instanceof Error ? err.message : 'YouTube OAuth not configured.',
+    });
+  }
+});
+
+async function oauthCallbackHandler(req: Request, res: Response): Promise<void> {
+  const errorParam = typeof req.query.error === 'string' ? req.query.error : '';
+  const code = typeof req.query.code === 'string' ? req.query.code : '';
+  const state = typeof req.query.state === 'string' ? req.query.state : '';
+
+  const renderPopupHtml = (payload: Record<string, unknown>, message: string) => {
+    const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+    const safeMsg = message.replace(/[<>&"]/g, (ch) =>
+      ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[ch] || ch,
+    );
+    return `<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>YouTube Connection</title></head>
+  <body style="font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#f6f6f9;color:#111827;">
+    <div style="background:#fff;border:1px solid #e4e6ec;border-radius:12px;padding:24px 28px;max-width:420px;text-align:center;">
+      <p style="font-size:15px;font-weight:600;margin:0 0 8px;">${safeMsg}</p>
+      <p style="font-size:13px;color:#525866;margin:0;">This window will close automatically.</p>
+    </div>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage(${safeJson}, window.location.origin);
+        setTimeout(() => window.close(), 350);
+      }
+    </script>
+  </body>
+</html>`;
+  };
+
+  if (errorParam) {
+    res
+      .status(200)
+      .send(renderPopupHtml({ type: 'YOUTUBE_OAUTH_ERROR', error: errorParam }, 'YouTube authorization was cancelled.'));
+    return;
+  }
+
+  if (!code || !state) {
+    res
+      .status(400)
+      .send(renderPopupHtml({ type: 'YOUTUBE_OAUTH_ERROR', error: 'Missing authorization code.' }, 'Invalid OAuth callback.'));
+    return;
+  }
+
+  try {
+    const { channel } = await handleYouTubeOAuthCallback(code, state);
+    res
+      .status(200)
+      .send(
+        renderPopupHtml(
+          { type: 'YOUTUBE_OAUTH_SUCCESS', channel },
+          `Connected to ${channel.title} (${channel.handle}).`,
+        ),
+      );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to connect YouTube channel.';
+    res
+      .status(200)
+      .send(renderPopupHtml({ type: 'YOUTUBE_OAUTH_ERROR', error: message }, message));
+  }
+}
+
+app.get(['/auth/youtube/callback', '/auth/youtube/callback/'], (req, res) => {
+  void oauthCallbackHandler(req, res);
+});
+
+app.post('/api/youtube/disconnect', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  await disconnectYouTubeChannel(req.authUser!.uid);
+  res.json({ disconnected: true });
+});
+
+const ytUploadSchema = z.object({
+  storyId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  idempotencyKey: z.string().min(8).max(128),
+  videoFilename: z.string().min(1).max(200),
+  thumbnailFilename: z.string().max(200).optional(),
+  title: z.string().min(1).max(100),
+  description: z.string().max(5000),
+  tags: z.array(z.string().max(80)).max(35),
+  categoryId: z.string().max(10).optional(),
+  language: z.enum(['English', 'Tamil']),
+  mode: z.enum(['now', 'schedule']),
+  privacyStatus: z.enum(['private', 'unlisted', 'public']),
+  scheduledAtUtc: z.string().max(64).optional(),
+});
+
+app.post('/api/youtube/upload', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const parsed = ytUploadSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid upload payload.' });
+    return;
+  }
+  try {
+    const job = startYouTubeResumableUpload({
+      uid: req.authUser!.uid,
+      ...parsed.data,
+    });
+    res.status(202).json(job);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not start YouTube upload.' });
+  }
+});
+
+app.get('/api/youtube/upload/:jobId', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const job = getUploadJob(String(req.params.jobId || ''), req.authUser!.uid);
+  if (!job) {
+    res.status(404).json({ error: 'Upload job not found.' });
+    return;
+  }
+  res.json(job);
+});
+
+app.get('/api/youtube/video-status/:videoId', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const status = await checkYouTubeVideoStatus(req.authUser!.uid, String(req.params.videoId || ''));
+    res.json(status);
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to check YouTube video status.' });
+  }
+});
+
+// Express error handler (Multer file limits, malformed JSON, etc.)
+app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const message = err instanceof Error ? err.message : 'Unexpected server error';
+  const status = err instanceof multer.MulterError ? 400 : 500;
+  res.status(status).json({ error: message });
+});
+
+// ---------- Vite Dev Middleware / Production Static Serving ----------
+
+async function startServer() {
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(ROOT_DIR, 'dist');
+    app.use(express.static(distDir));
+    app.get('/{*splat}', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT || 3000);
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`J & JK Creators server listening on http://0.0.0.0:${port}`);
+  });
+}
+
+void startServer();

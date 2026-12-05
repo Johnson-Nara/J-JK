@@ -1,0 +1,6 @@
+{
+  "name": "J-JK",
+  "description": "J & JK Creators — AI-Powered Cartoon Video Production & YouTube Publishing Studio for @Johnson-Nara.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

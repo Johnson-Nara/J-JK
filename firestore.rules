@@ -1,0 +1,792 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Global Hardened Helpers ----------
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptStr(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isBoundedStringList(val, maxItems, maxItemLen) {
+      return val is list
+        && val.size() <= maxItems
+        && (val.size() == 0 || (val[0] is string && val[0].size() <= maxItemLen));
+    }
+
+    function isOwnerField(uid) {
+      return isSignedIn() && uid is string && uid == request.auth.uid;
+    }
+
+    function ownsStory(storyId) {
+      return isValidId(storyId)
+        && exists(/databases/$(database)/documents/stories/$(storyId))
+        && get(/databases/$(database)/documents/stories/$(storyId)).data.ownerId == request.auth.uid;
+    }
+
+    // ---------- Entity Validation Blueprints ----------
+
+    function isValidUserProfile(d) {
+      return d.keys().hasAll([
+          'ownerId', 'displayName', 'email', 'defaultLanguage',
+          'defaultTimezone', 'targetChannelHandle', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'displayName', 'email', 'photoURL', 'defaultLanguage',
+          'defaultTimezone', 'targetChannelHandle', 'tamilVoiceJ', 'tamilVoiceJK',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.ownerId) && d.ownerId == request.auth.uid
+        && isStr(d.displayName, 0, 120)
+        && isStr(d.email, 3, 254)
+        && isOptStr(d, 'photoURL', 1000)
+        && d.defaultLanguage in ['English', 'Tamil']
+        && isStr(d.defaultTimezone, 1, 80)
+        && isStr(d.targetChannelHandle, 1, 80)
+        && isOptStr(d, 'tamilVoiceJ', 60)
+        && isOptStr(d, 'tamilVoiceJK', 60)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidYouTubeChannel(d) {
+      return d.keys().hasAll([
+          'ownerId', 'channelId', 'title', 'handle', 'expectedHandle',
+          'isTargetVerified', 'status', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'channelId', 'title', 'handle', 'thumbnailUrl',
+          'expectedHandle', 'isTargetVerified', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.ownerId) && d.ownerId == request.auth.uid
+        && isStr(d.channelId, 0, 128)
+        && isStr(d.title, 0, 160)
+        && isStr(d.handle, 0, 100)
+        && isOptStr(d, 'thumbnailUrl', 1000)
+        && isStr(d.expectedHandle, 1, 100)
+        && d.isTargetVerified is bool
+        && d.status in ['connected', 'disconnected', 'revoked']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidCharacter(d) {
+      return d.keys().hasAll([
+          'ownerId', 'code', 'name', 'role', 'referenceImageUrl',
+          'visualTraits', 'englishVoice', 'tamilVoice', 'isLockedOriginal',
+          'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'code', 'name', 'role', 'referenceImageUrl',
+          'visualTraits', 'englishVoice', 'tamilVoice', 'isLockedOriginal',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.ownerId) && d.ownerId == request.auth.uid
+        && isStr(d.code, 1, 32)
+        && isStr(d.name, 1, 80)
+        && isStr(d.role, 1, 80)
+        && isStr(d.referenceImageUrl, 1, 500)
+        && isStr(d.visualTraits, 1, 1200)
+        && isStr(d.englishVoice, 1, 60)
+        && isStr(d.tamilVoice, 1, 60)
+        && d.isLockedOriginal is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidStory(d) {
+      return d.keys().hasAll([
+          'ownerId', 'title', 'idea', 'category', 'language', 'targetAudience',
+          'targetDurationSec', 'comedyStyle', 'characterIds', 'voiceJ', 'voiceJK',
+          'status', 'sceneCount', 'uploadedSceneCount', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'title', 'idea', 'category', 'language', 'targetAudience',
+          'targetDurationSec', 'comedyStyle', 'characterIds', 'voiceJ', 'voiceJK',
+          'status', 'sceneCount', 'uploadedSceneCount', 'latestYoutubeUrl',
+          'scheduledAtUtc', 'episodeNumber', 'location', 'previousStoryId',
+          'previousEpisodeEnding', 'nextDestination', 'endingSummary', 'scriptModel',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.ownerId) && d.ownerId == request.auth.uid
+        && isStr(d.title, 1, 140)
+        && isStr(d.idea, 1, 3000)
+        && d.category in ['World Explorer Comedy', 'General Comedy', 'Bible Stories', 'Educational', 'Other']
+        && d.language in ['English', 'Tamil']
+        && isStr(d.targetAudience, 1, 120)
+        && d.targetDurationSec is number && d.targetDurationSec >= 10 && d.targetDurationSec <= 360
+        && isStr(d.comedyStyle, 1, 160)
+        && isBoundedStringList(d.characterIds, 10, 64)
+        && isStr(d.voiceJ, 1, 60)
+        && isStr(d.voiceJK, 1, 60)
+        && d.status in [
+          'draft', 'script_generated', 'script_approved', 'scenes_ready',
+          'video_rendered', 'video_approved', 'scheduled', 'published', 'upload_failed'
+        ]
+        && d.sceneCount is number && d.sceneCount >= 0 && d.sceneCount <= 60
+        && d.uploadedSceneCount is number && d.uploadedSceneCount >= 0 && d.uploadedSceneCount <= 60
+        && isOptStr(d, 'latestYoutubeUrl', 500)
+        && isOptStr(d, 'scheduledAtUtc', 64)
+        && (!('episodeNumber' in d) || (d.episodeNumber is number && d.episodeNumber >= 1 && d.episodeNumber <= 9999))
+        && isOptStr(d, 'location', 160)
+        && isOptStr(d, 'previousStoryId', 128)
+        && isOptStr(d, 'previousEpisodeEnding', 2000)
+        && isOptStr(d, 'nextDestination', 160)
+        && isOptStr(d, 'endingSummary', 2000)
+        && (!('scriptModel' in d) || d.scriptModel in ['gemini', 'openai', 'anthropic'])
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidScript(d) {
+      return d.keys().hasAll([
+          'ownerId', 'storyId', 'title', 'openingHook', 'introduction',
+          'fullScript', 'comedyBeats', 'visualActions', 'endingPunchline',
+          'callToAction', 'estimatedDurationSec', 'version', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'storyId', 'title', 'hookFormula', 'openingHook',
+          'introduction', 'fullScript', 'comedyBeats', 'visualActions',
+          'endingPunchline', 'callToAction', 'endingCliffhanger', 'nextDestination',
+          'realFacts', 'scriptModel', 'polishedBy', 'estimatedDurationSec', 'version',
+          'status', 'approvedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.ownerId) && d.ownerId == request.auth.uid
+        && isValidId(d.storyId)
+        && isStr(d.title, 1, 160)
+        && isOptStr(d, 'hookFormula', 120)
+        && isStr(d.openingHook, 0, 1000)
+        && isStr(d.introduction, 0, 2000)
+        && isStr(d.fullScript, 0, 45000)
+        && isStr(d.comedyBeats, 0, 8000)
+        && isStr(d.visualActions, 0, 8000)
+        && isStr(d.endingPunchline, 0, 1500)
+        && isStr(d.callToAction, 0, 1000)
+        && isOptStr(d, 'endingCliffhanger', 1500)
+        && isOptStr(d, 'nextDestination', 160)
+        && isOptStr(d, 'realFacts', 6000)
+        && isOptStr(d, 'scriptModel', 40)
+        && isOptStr(d, 'polishedBy', 40)
+        && d.estimatedDurationSec is number && d.estimatedDurationSec >= 0 && d.estimatedDurationSec <= 600
+        && d.version is number && d.version >= 1 && d.version <= 999
+        && d.status in ['draft', 'approved']
+        && isOptStr(d, 'approvedAt', 64)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidScene(d) {
+      return d.keys().hasAll([
+          'ownerId', 'storyId', 'orderIndex', 'sceneNumber', 'title',
+          'startSec', 'endSec', 'durationSec', 'characters', 'dialogue',
+          'actions', 'cameraDirection', 'background', 'soundEffects',
+          'videoPrompt', 'status', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'storyId', 'orderIndex', 'sceneNumber', 'title',
+          'startSec', 'endSec', 'durationSec', 'characters', 'dialogue',
+          'speaker', 'voicePreset', 'actions', 'cameraDirection', 'background',
+          'soundEffects', 'videoPrompt', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.ownerId) && d.ownerId == request.auth.uid
+        && isValidId(d.storyId)
+        && d.orderIndex is number && d.orderIndex >= 0 && d.orderIndex <= 100
+        && d.sceneNumber is number && d.sceneNumber >= 1 && d.sceneNumber <= 100
+        && isStr(d.title, 1, 140)
+        && d.startSec is number && d.startSec >= 0 && d.startSec <= 900
+        && d.endSec is number && d.endSec >= 0 && d.endSec <= 900
+        && d.durationSec is number && d.durationSec >= 1 && d.durationSec <= 60
+        && isBoundedStringList(d.characters, 10, 64)
+        && isStr(d.dialogue, 0, 2500)
+        && isOptStr(d, 'speaker', 80)
+        && isOptStr(d, 'voicePreset', 80)
+        && isStr(d.actions, 0, 2500)
+        && isStr(d.cameraDirection, 0, 800)
+        && isStr(d.background, 0, 1000)
+        && isStr(d.soundEffects, 0, 800)
+        && isStr(d.videoPrompt, 0, 6000)
+        && d.status in ['pending_upload', 'uploaded', 'approved']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidSceneVideo(d) {
+      return d.keys().hasAll([
+          'ownerId', 'storyId', 'sceneId', 'filename', 'originalName',
+          'mimeType', 'sizeBytes', 'durationSec', 'width', 'height', 'fps',
+          'hasAudio', 'trimStartSec', 'trimEndSec', 'volume', 'approved',
+          'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'storyId', 'sceneId', 'filename', 'originalName',
+          'mimeType', 'sizeBytes', 'durationSec', 'width', 'height', 'fps',
+          'hasAudio', 'trimStartSec', 'trimEndSec', 'volume', 'approved',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.ownerId) && d.ownerId == request.auth.uid
+        && isValidId(d.storyId)
+        && isValidId(d.sceneId)
+        && isStr(d.filename, 1, 260)
+        && isStr(d.originalName, 1, 260)
+        && isStr(d.mimeType, 1, 100)
+        && d.sizeBytes is number && d.sizeBytes >= 0 && d.sizeBytes <= 536870912
+        && d.durationSec is number && d.durationSec >= 0 && d.durationSec <= 300
+        && d.width is number && d.width >= 0 && d.width <= 7680
+        && d.height is number && d.height >= 0 && d.height <= 4320
+        && d.fps is number && d.fps >= 0 && d.fps <= 120
+        && d.hasAudio is bool
+        && d.trimStartSec is number && d.trimStartSec >= 0 && d.trimStartSec <= 300
+        && d.trimEndSec is number && d.trimEndSec >= 0 && d.trimEndSec <= 300
+        && d.volume is number && d.volume >= 0 && d.volume <= 2
+        && d.approved is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidFinalVideo(d) {
+      return d.keys().hasAll([
+          'ownerId', 'storyId', 'filename', 'durationSec', 'width', 'height',
+          'fps', 'sizeBytes', 'resolutionPreset', 'transition', 'bgmVolume',
+          'sfxVolume', 'normalizeAudio', 'status', 'approved', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'storyId', 'filename', 'durationSec', 'width', 'height',
+          'fps', 'sizeBytes', 'resolutionPreset', 'transition', 'bgmFilename',
+          'bgmOriginalName', 'bgmVolume', 'sfxFilename', 'sfxOriginalName',
+          'sfxVolume', 'normalizeAudio', 'status', 'approved', 'approvedAt',
+          'errorMessage', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.ownerId) && d.ownerId == request.auth.uid
+        && isValidId(d.storyId)
+        && isStr(d.filename, 0, 260)
+        && d.durationSec is number && d.durationSec >= 0 && d.durationSec <= 600
+        && d.width is number && d.width >= 0 && d.width <= 7680
+        && d.height is number && d.height >= 0 && d.height <= 4320
+        && d.fps is number && d.fps >= 0 && d.fps <= 120
+        && d.sizeBytes is number && d.sizeBytes >= 0 && d.sizeBytes <= 2147483648
+        && isStr(d.resolutionPreset, 1, 40)
+        && d.transition in ['none', 'fade', 'dissolve', 'wipeleft']
+        && isOptStr(d, 'bgmFilename', 260)
+        && isOptStr(d, 'bgmOriginalName', 260)
+        && d.bgmVolume is number && d.bgmVolume >= 0 && d.bgmVolume <= 2
+        && isOptStr(d, 'sfxFilename', 260)
+        && isOptStr(d, 'sfxOriginalName', 260)
+        && d.sfxVolume is number && d.sfxVolume >= 0 && d.sfxVolume <= 2
+        && d.normalizeAudio is bool
+        && d.status in ['rendering', 'ready', 'approved', 'failed']
+        && d.approved is bool
+        && isOptStr(d, 'approvedAt', 64)
+        && isOptStr(d, 'errorMessage', 2000)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidMetadata(d) {
+      return d.keys().hasAll([
+          'ownerId', 'storyId', 'seoTitle', 'description', 'storySummary',
+          'lessonOrTakeaway', 'callToAction', 'tags', 'keywords',
+          'longTailKeywords', 'hashtags', 'thumbnailPrompt', 'searchIntent',
+          'promiseAlignment', 'approved', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'storyId', 'seoTitle', 'description', 'storySummary',
+          'lessonOrTakeaway', 'scriptureReference', 'callToAction', 'tags',
+          'keywords', 'longTailKeywords', 'hashtags', 'thumbnailPrompt',
+          'thumbnailTextIdea', 'searchIntent', 'promiseAlignment', 'approved',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.ownerId) && d.ownerId == request.auth.uid
+        && isValidId(d.storyId)
+        && isStr(d.seoTitle, 0, 100)
+        && isStr(d.description, 0, 5000)
+        && isStr(d.storySummary, 0, 1500)
+        && isStr(d.lessonOrTakeaway, 0, 1000)
+        && isOptStr(d, 'scriptureReference', 300)
+        && isStr(d.callToAction, 0, 600)
+        && isBoundedStringList(d.tags, 35, 80)
+        && isBoundedStringList(d.keywords, 25, 80)
+        && isBoundedStringList(d.longTailKeywords, 20, 120)
+        && isBoundedStringList(d.hashtags, 15, 60)
+        && isStr(d.thumbnailPrompt, 0, 3000)
+        && isOptStr(d, 'thumbnailTextIdea', 120)
+        && isStr(d.searchIntent, 0, 800)
+        && isStr(d.promiseAlignment, 0, 800)
+        && d.approved is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidThumbnail(d) {
+      return d.keys().hasAll([
+          'ownerId', 'storyId', 'filename', 'originalName', 'mimeType',
+          'sizeBytes', 'source', 'approved', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'storyId', 'filename', 'originalName', 'mimeType',
+          'sizeBytes', 'width', 'height', 'prompt', 'source', 'approved',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.ownerId) && d.ownerId == request.auth.uid
+        && isValidId(d.storyId)
+        && isStr(d.filename, 1, 260)
+        && isStr(d.originalName, 1, 260)
+        && isStr(d.mimeType, 1, 80)
+        && d.sizeBytes is number && d.sizeBytes >= 0 && d.sizeBytes <= 10485760
+        && (!('width' in d) || (d.width is number && d.width >= 0 && d.width <= 7680))
+        && (!('height' in d) || (d.height is number && d.height >= 0 && d.height <= 4320))
+        && isOptStr(d, 'prompt', 3000)
+        && d.source in ['upload', 'ai']
+        && d.approved is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidSchedule(d) {
+      return d.keys().hasAll([
+          'ownerId', 'storyId', 'mode', 'timezone', 'privacyStatus',
+          'confirmed', 'status', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'storyId', 'mode', 'scheduledAtUtc', 'timezone',
+          'privacyStatus', 'confirmed', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.ownerId) && d.ownerId == request.auth.uid
+        && isValidId(d.storyId)
+        && d.mode in ['now', 'schedule']
+        && isOptStr(d, 'scheduledAtUtc', 64)
+        && isStr(d.timezone, 1, 80)
+        && d.privacyStatus in ['private', 'unlisted', 'public']
+        && d.confirmed is bool
+        && d.status in ['draft', 'confirmed', 'uploaded', 'cancelled']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidYouTubeUpload(d) {
+      return d.keys().hasAll([
+          'ownerId', 'storyId', 'idempotencyKey', 'channelId', 'channelHandle',
+          'uploadStatus', 'processingStatus', 'privacyStatus',
+          'thumbnailUploaded', 'retryCount', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'storyId', 'idempotencyKey', 'channelId', 'channelHandle',
+          'youtubeVideoId', 'youtubeUrl', 'uploadStatus', 'processingStatus',
+          'privacyStatus', 'scheduledPublishAtUtc', 'thumbnailUploaded',
+          'errorMessage', 'retryCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.ownerId) && d.ownerId == request.auth.uid
+        && isValidId(d.storyId)
+        && isStr(d.idempotencyKey, 1, 128)
+        && isStr(d.channelId, 0, 128)
+        && isStr(d.channelHandle, 0, 100)
+        && isOptStr(d, 'youtubeVideoId', 64)
+        && isOptStr(d, 'youtubeUrl', 300)
+        && d.uploadStatus in ['uploading', 'uploaded', 'scheduled', 'published', 'failed']
+        && isStr(d.processingStatus, 1, 64)
+        && d.privacyStatus in ['private', 'unlisted', 'public']
+        && isOptStr(d, 'scheduledPublishAtUtc', 64)
+        && d.thumbnailUploaded is bool
+        && isOptStr(d, 'errorMessage', 2000)
+        && d.retryCount is number && d.retryCount >= 0 && d.retryCount <= 50
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    // ---------- Collection Rules ----------
+
+    // 1. users (PII isolated — owner get/create/update only, no list)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && userId == request.auth.uid;
+      allow list: if false;
+      allow create: if isVerified() && isValidId(userId) && userId == request.auth.uid
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId) && userId == request.auth.uid
+        && isValidUserProfile(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'email', 'photoURL', 'defaultLanguage',
+          'defaultTimezone', 'targetChannelHandle', 'tamilVoiceJ',
+          'tamilVoiceJK', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // 2. oauth_tokens (Server-only encrypted vault — strictly denied to all clients)
+    match /oauth_tokens/{tokenId} {
+      allow read, write: if false;
+    }
+
+    // 3. youtube_channels
+    match /youtube_channels/{channelDocId} {
+      allow get: if isSignedIn() && isValidId(channelDocId)
+        && (channelDocId == 'yt_' + request.auth.uid || isOwnerField(existing().ownerId));
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(channelDocId)
+        && isValidYouTubeChannel(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(channelDocId)
+        && isValidYouTubeChannel(incoming())
+        && isOwnerField(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'channelId', 'title', 'handle', 'thumbnailUrl', 'expectedHandle',
+            'isTargetVerified', 'status', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerified() && isValidId(channelDocId) && isOwnerField(existing().ownerId);
+    }
+
+    // 4. characters (Original locked J & JK sheets cannot be deleted or redesigned)
+    match /characters/{characterId} {
+      allow get: if isSignedIn() && isValidId(characterId) && isOwnerField(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(characterId)
+        && isValidCharacter(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(characterId)
+        && isValidCharacter(incoming())
+        && isOwnerField(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action A: Update voice preset on locked original character (preserve visual identity)
+          (existing().isLockedOriginal == true
+            && incoming().isLockedOriginal == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['tamilVoice', 'englishVoice', 'updatedAt']))
+          ||
+          // Action B: Update custom supporting character
+          (existing().isLockedOriginal == false
+            && incoming().isLockedOriginal == false
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'role', 'visualTraits', 'englishVoice', 'tamilVoice', 'updatedAt'
+            ]))
+        );
+      allow delete: if isVerified() && isValidId(characterId)
+        && isOwnerField(existing().ownerId)
+        && existing().isLockedOriginal == false;
+    }
+
+    // 5. stories
+    match /stories/{storyId} {
+      allow get: if isSignedIn() && isValidId(storyId) && isOwnerField(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(storyId)
+        && isValidStory(incoming())
+        && incoming().status == 'draft'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(storyId)
+        && isValidStory(incoming())
+        && isOwnerField(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action A: Edit story brief fields before published
+          (existing().status != 'published'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'idea', 'category', 'language', 'targetAudience',
+              'targetDurationSec', 'comedyStyle', 'characterIds', 'voiceJ',
+              'voiceJK', 'episodeNumber', 'location', 'previousStoryId',
+              'previousEpisodeEnding', 'nextDestination', 'scriptModel', 'updatedAt'
+            ]))
+          ||
+          // Action B: Advance workflow status, counters & episode continuity summary
+          (existing().status != 'published'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'sceneCount', 'uploadedSceneCount', 'latestYoutubeUrl',
+              'scheduledAtUtc', 'endingSummary', 'nextDestination', 'scriptModel',
+              'updatedAt'
+            ]))
+        );
+      allow delete: if isVerified() && isValidId(storyId)
+        && isOwnerField(existing().ownerId)
+        && existing().status != 'published';
+    }
+
+    // 6. scripts
+    match /scripts/{scriptId} {
+      allow get: if isSignedIn() && isValidId(scriptId) && isOwnerField(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(scriptId)
+        && isValidScript(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsStory(incoming().storyId);
+      allow update: if isVerified() && isValidId(scriptId)
+        && isValidScript(incoming())
+        && isOwnerField(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().storyId == existing().storyId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action A: Edit, regenerate, or polish script content
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'hookFormula', 'openingHook', 'introduction', 'fullScript',
+            'comedyBeats', 'visualActions', 'endingPunchline', 'callToAction',
+            'endingCliffhanger', 'nextDestination', 'realFacts', 'scriptModel',
+            'polishedBy', 'estimatedDurationSec', 'version', 'status', 'approvedAt',
+            'updatedAt'
+          ])
+        );
+      allow delete: if isVerified() && isValidId(scriptId) && isOwnerField(existing().ownerId);
+    }
+
+    // 7. scenes
+    match /scenes/{sceneId} {
+      allow get: if isSignedIn() && isValidId(sceneId) && isOwnerField(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(sceneId)
+        && isValidScene(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsStory(incoming().storyId);
+      allow update: if isVerified() && isValidId(sceneId)
+        && isValidScene(incoming())
+        && isOwnerField(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().storyId == existing().storyId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action A: Edit scene prompt & fields
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'startSec', 'endSec', 'durationSec', 'characters',
+            'dialogue', 'speaker', 'voicePreset', 'actions', 'cameraDirection',
+            'background', 'soundEffects', 'videoPrompt', 'updatedAt'
+          ])
+          ||
+          // Action B: Reorder scene
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'orderIndex', 'sceneNumber', 'startSec', 'endSec', 'updatedAt'
+          ])
+          ||
+          // Action C: Update upload/approval status
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        );
+      allow delete: if isVerified() && isValidId(sceneId) && isOwnerField(existing().ownerId);
+    }
+
+    // 8. scene_videos
+    match /scene_videos/{videoId} {
+      allow get: if isSignedIn() && isValidId(videoId) && isOwnerField(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(videoId)
+        && isValidSceneVideo(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsStory(incoming().storyId);
+      allow update: if isVerified() && isValidId(videoId)
+        && isValidSceneVideo(incoming())
+        && isOwnerField(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().storyId == existing().storyId
+        && incoming().sceneId == existing().sceneId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action A: Replace uploaded clip metadata
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'filename', 'originalName', 'mimeType', 'sizeBytes', 'durationSec',
+            'width', 'height', 'fps', 'hasAudio', 'trimStartSec', 'trimEndSec',
+            'volume', 'approved', 'updatedAt'
+          ])
+          ||
+          // Action B: Adjust trim, volume, or approval
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'trimStartSec', 'trimEndSec', 'volume', 'approved', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerified() && isValidId(videoId) && isOwnerField(existing().ownerId);
+    }
+
+    // 9. final_videos
+    match /final_videos/{finalVideoId} {
+      allow get: if isSignedIn() && isValidId(finalVideoId) && isOwnerField(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(finalVideoId)
+        && isValidFinalVideo(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsStory(incoming().storyId);
+      allow update: if isVerified() && isValidId(finalVideoId)
+        && isValidFinalVideo(incoming())
+        && isOwnerField(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().storyId == existing().storyId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action A: Re-render / update output metadata
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'filename', 'durationSec', 'width', 'height', 'fps', 'sizeBytes',
+            'resolutionPreset', 'transition', 'bgmFilename', 'bgmOriginalName',
+            'bgmVolume', 'sfxFilename', 'sfxOriginalName', 'sfxVolume',
+            'normalizeAudio', 'status', 'approved', 'approvedAt', 'errorMessage',
+            'updatedAt'
+          ])
+          ||
+          // Action B: User approves final video
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'approved', 'approvedAt', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerified() && isValidId(finalVideoId) && isOwnerField(existing().ownerId);
+    }
+
+    // 10. metadata
+    match /metadata/{metadataId} {
+      allow get: if isSignedIn() && isValidId(metadataId) && isOwnerField(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(metadataId)
+        && isValidMetadata(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsStory(incoming().storyId);
+      allow update: if isVerified() && isValidId(metadataId)
+        && isValidMetadata(incoming())
+        && isOwnerField(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().storyId == existing().storyId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'seoTitle', 'description', 'storySummary', 'lessonOrTakeaway',
+          'scriptureReference', 'callToAction', 'tags', 'keywords',
+          'longTailKeywords', 'hashtags', 'thumbnailPrompt',
+          'thumbnailTextIdea', 'searchIntent', 'promiseAlignment',
+          'approved', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(metadataId) && isOwnerField(existing().ownerId);
+    }
+
+    // 11. thumbnails
+    match /thumbnails/{thumbnailId} {
+      allow get: if isSignedIn() && isValidId(thumbnailId) && isOwnerField(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(thumbnailId)
+        && isValidThumbnail(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsStory(incoming().storyId);
+      allow update: if isVerified() && isValidId(thumbnailId)
+        && isValidThumbnail(incoming())
+        && isOwnerField(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().storyId == existing().storyId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'filename', 'originalName', 'mimeType', 'sizeBytes',
+            'width', 'height', 'prompt', 'source', 'approved', 'updatedAt'
+          ])
+          ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['approved', 'prompt', 'updatedAt'])
+        );
+      allow delete: if isVerified() && isValidId(thumbnailId) && isOwnerField(existing().ownerId);
+    }
+
+    // 12. publishing_schedule
+    match /publishing_schedule/{scheduleId} {
+      allow get: if isSignedIn() && isValidId(scheduleId) && isOwnerField(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(scheduleId)
+        && isValidSchedule(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsStory(incoming().storyId);
+      allow update: if isVerified() && isValidId(scheduleId)
+        && isValidSchedule(incoming())
+        && isOwnerField(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().storyId == existing().storyId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status != 'uploaded'
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'mode', 'scheduledAtUtc', 'timezone', 'privacyStatus',
+          'confirmed', 'status', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(scheduleId)
+        && isOwnerField(existing().ownerId)
+        && existing().status != 'uploaded';
+    }
+
+    // 13. youtube_uploads (Terminal state lock once published & succeeded)
+    match /youtube_uploads/{uploadId} {
+      allow get: if isSignedIn() && isValidId(uploadId) && isOwnerField(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(uploadId)
+        && isValidYouTubeUpload(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsStory(incoming().storyId);
+      allow update: if isVerified() && isValidId(uploadId)
+        && isValidYouTubeUpload(incoming())
+        && isOwnerField(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().storyId == existing().storyId
+        && incoming().idempotencyKey == existing().idempotencyKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && !(existing().uploadStatus == 'published' && existing().processingStatus == 'succeeded')
+        && (
+          // Action A: Record confirmed YouTube API result / retry
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'youtubeVideoId', 'youtubeUrl', 'uploadStatus', 'processingStatus',
+            'privacyStatus', 'scheduledPublishAtUtc', 'thumbnailUploaded',
+            'errorMessage', 'retryCount', 'updatedAt'
+          ])
+          ||
+          // Action B: Refresh YouTube processing status
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'processingStatus', 'uploadStatus', 'updatedAt'
+          ])
+        );
+      allow delete: if false;
+    }
+  }
+}

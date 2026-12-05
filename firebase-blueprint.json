@@ -1,0 +1,357 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated creator profile and studio defaults. Strictly private to the owner.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "photoURL": { "type": "string", "maxLength": 1000 },
+        "defaultLanguage": { "type": "string", "enum": ["English", "Tamil"] },
+        "defaultTimezone": { "type": "string", "maxLength": 80 },
+        "targetChannelHandle": { "type": "string", "maxLength": 80 },
+        "tamilVoiceJ": { "type": "string", "maxLength": 60 },
+        "tamilVoiceJK": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "displayName", "email", "defaultLanguage", "defaultTimezone", "targetChannelHandle", "createdAt", "updatedAt"]
+    },
+    "YouTubeChannel": {
+      "title": "YouTubeChannel",
+      "description": "Connected YouTube channel metadata for the creator (never contains OAuth tokens).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 160 },
+        "handle": { "type": "string", "maxLength": 100 },
+        "thumbnailUrl": { "type": "string", "maxLength": 1000 },
+        "expectedHandle": { "type": "string", "maxLength": 100 },
+        "isTargetVerified": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["connected", "disconnected", "revoked"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "channelId", "title", "handle", "expectedHandle", "isTargetVerified", "status", "createdAt", "updatedAt"]
+    },
+    "OAuthToken": {
+      "title": "OAuthToken",
+      "description": "Server-only encrypted OAuth token schema. Permanently blocked from client Firestore access.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "encryptedRefreshToken": { "type": "string", "maxLength": 4096 },
+        "iv": { "type": "string", "maxLength": 128 },
+        "authTag": { "type": "string", "maxLength": 128 },
+        "scope": { "type": "string", "maxLength": 512 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "encryptedRefreshToken", "iv", "authTag", "scope", "updatedAt"]
+    },
+    "CharacterRef": {
+      "title": "CharacterRef",
+      "description": "Saved character model sheet and voice preset reference.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "maxLength": 32 },
+        "name": { "type": "string", "maxLength": 80 },
+        "role": { "type": "string", "maxLength": 80 },
+        "referenceImageUrl": { "type": "string", "maxLength": 500 },
+        "visualTraits": { "type": "string", "maxLength": 1200 },
+        "englishVoice": { "type": "string", "maxLength": 60 },
+        "tamilVoice": { "type": "string", "maxLength": 60 },
+        "isLockedOriginal": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "code", "name", "role", "referenceImageUrl", "visualTraits", "englishVoice", "tamilVoice", "isLockedOriginal", "createdAt", "updatedAt"]
+    },
+    "Story": {
+      "title": "Story",
+      "description": "Top-level cartoon video production project owned by a creator.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "idea": { "type": "string", "minLength": 1, "maxLength": 3000 },
+        "category": { "type": "string", "enum": ["General Comedy", "Bible Stories", "Educational", "Other"] },
+        "language": { "type": "string", "enum": ["English", "Tamil"] },
+        "targetAudience": { "type": "string", "maxLength": 120 },
+        "targetDurationSec": { "type": "number" },
+        "comedyStyle": { "type": "string", "maxLength": 120 },
+        "characterIds": { "type": "array" },
+        "voiceJ": { "type": "string", "maxLength": 60 },
+        "voiceJK": { "type": "string", "maxLength": 60 },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "script_generated", "script_approved", "scenes_ready", "video_rendered", "video_approved", "scheduled", "published", "upload_failed"]
+        },
+        "sceneCount": { "type": "number" },
+        "uploadedSceneCount": { "type": "number" },
+        "latestYoutubeUrl": { "type": "string", "maxLength": 500 },
+        "scheduledAtUtc": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "idea", "category", "language", "targetAudience", "targetDurationSec", "comedyStyle", "characterIds", "voiceJ", "voiceJK", "status", "sceneCount", "uploadedSceneCount", "createdAt", "updatedAt"]
+    },
+    "Script": {
+      "title": "Script",
+      "description": "Generated and user-editable cartoon script with approval gate.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "hookFormula": { "type": "string", "maxLength": 120 },
+        "openingHook": { "type": "string", "maxLength": 1000 },
+        "introduction": { "type": "string", "maxLength": 2000 },
+        "fullScript": { "type": "string", "maxLength": 20000 },
+        "comedyBeats": { "type": "string", "maxLength": 4000 },
+        "visualActions": { "type": "string", "maxLength": 4000 },
+        "endingPunchline": { "type": "string", "maxLength": 1500 },
+        "callToAction": { "type": "string", "maxLength": 1000 },
+        "estimatedDurationSec": { "type": "number" },
+        "version": { "type": "number" },
+        "status": { "type": "string", "enum": ["draft", "approved"] },
+        "approvedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "storyId", "title", "openingHook", "introduction", "fullScript", "comedyBeats", "visualActions", "endingPunchline", "callToAction", "estimatedDurationSec", "version", "status", "createdAt", "updatedAt"]
+    },
+    "Scene": {
+      "title": "Scene",
+      "description": "Individual ordered scene card and AI video prompt belonging to an approved story.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderIndex": { "type": "number" },
+        "sceneNumber": { "type": "number" },
+        "title": { "type": "string", "maxLength": 140 },
+        "startSec": { "type": "number" },
+        "endSec": { "type": "number" },
+        "durationSec": { "type": "number" },
+        "characters": { "type": "array" },
+        "dialogue": { "type": "string", "maxLength": 2500 },
+        "speaker": { "type": "string", "maxLength": 80 },
+        "voicePreset": { "type": "string", "maxLength": 80 },
+        "actions": { "type": "string", "maxLength": 2500 },
+        "cameraDirection": { "type": "string", "maxLength": 800 },
+        "background": { "type": "string", "maxLength": 1000 },
+        "soundEffects": { "type": "string", "maxLength": 800 },
+        "videoPrompt": { "type": "string", "maxLength": 6000 },
+        "status": { "type": "string", "enum": ["pending_upload", "uploaded", "approved"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "storyId", "orderIndex", "sceneNumber", "title", "startSec", "endSec", "durationSec", "characters", "dialogue", "actions", "cameraDirection", "background", "soundEffects", "videoPrompt", "status", "createdAt", "updatedAt"]
+    },
+    "SceneVideo": {
+      "title": "SceneVideo",
+      "description": "Metadata for a manually uploaded scene video clip inspected via FFprobe.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sceneId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "filename": { "type": "string", "maxLength": 260 },
+        "originalName": { "type": "string", "maxLength": 260 },
+        "mimeType": { "type": "string", "maxLength": 100 },
+        "sizeBytes": { "type": "number" },
+        "durationSec": { "type": "number" },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "fps": { "type": "number" },
+        "hasAudio": { "type": "boolean" },
+        "trimStartSec": { "type": "number" },
+        "trimEndSec": { "type": "number" },
+        "volume": { "type": "number" },
+        "approved": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "storyId", "sceneId", "filename", "originalName", "mimeType", "sizeBytes", "durationSec", "width", "height", "fps", "hasAudio", "trimStartSec", "trimEndSec", "volume", "approved", "createdAt", "updatedAt"]
+    },
+    "FinalVideo": {
+      "title": "FinalVideo",
+      "description": "Metadata for the FFmpeg-rendered composite MP4 ready for user approval.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "filename": { "type": "string", "maxLength": 260 },
+        "durationSec": { "type": "number" },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "fps": { "type": "number" },
+        "sizeBytes": { "type": "number" },
+        "resolutionPreset": { "type": "string", "maxLength": 40 },
+        "transition": { "type": "string", "enum": ["none", "fade", "dissolve", "wipeleft"] },
+        "bgmFilename": { "type": "string", "maxLength": 260 },
+        "bgmOriginalName": { "type": "string", "maxLength": 260 },
+        "bgmVolume": { "type": "number" },
+        "sfxFilename": { "type": "string", "maxLength": 260 },
+        "sfxOriginalName": { "type": "string", "maxLength": 260 },
+        "sfxVolume": { "type": "number" },
+        "normalizeAudio": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["rendering", "ready", "approved", "failed"] },
+        "approved": { "type": "boolean" },
+        "approvedAt": { "type": "string", "maxLength": 64 },
+        "errorMessage": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "storyId", "filename", "durationSec", "width", "height", "fps", "sizeBytes", "resolutionPreset", "transition", "bgmVolume", "sfxVolume", "normalizeAudio", "status", "approved", "createdAt", "updatedAt"]
+    },
+    "YouTubeMetadata": {
+      "title": "YouTubeMetadata",
+      "description": "Editable YouTube SEO metadata, keyword clusters, and packaging alignment check.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "seoTitle": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 5000 },
+        "storySummary": { "type": "string", "maxLength": 1500 },
+        "lessonOrTakeaway": { "type": "string", "maxLength": 1000 },
+        "scriptureReference": { "type": "string", "maxLength": 300 },
+        "callToAction": { "type": "string", "maxLength": 600 },
+        "tags": { "type": "array" },
+        "keywords": { "type": "array" },
+        "longTailKeywords": { "type": "array" },
+        "hashtags": { "type": "array" },
+        "thumbnailPrompt": { "type": "string", "maxLength": 3000 },
+        "thumbnailTextIdea": { "type": "string", "maxLength": 120 },
+        "searchIntent": { "type": "string", "maxLength": 800 },
+        "promiseAlignment": { "type": "string", "maxLength": 800 },
+        "approved": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "storyId", "seoTitle", "description", "storySummary", "lessonOrTakeaway", "callToAction", "tags", "keywords", "longTailKeywords", "hashtags", "thumbnailPrompt", "searchIntent", "promiseAlignment", "approved", "createdAt", "updatedAt"]
+    },
+    "Thumbnail": {
+      "title": "Thumbnail",
+      "description": "Uploaded or generated 16:9 video thumbnail metadata and approval flag.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "filename": { "type": "string", "maxLength": 260 },
+        "originalName": { "type": "string", "maxLength": 260 },
+        "mimeType": { "type": "string", "maxLength": 80 },
+        "sizeBytes": { "type": "number" },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "prompt": { "type": "string", "maxLength": 3000 },
+        "source": { "type": "string", "enum": ["upload", "ai"] },
+        "approved": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "storyId", "filename", "originalName", "mimeType", "sizeBytes", "source", "approved", "createdAt", "updatedAt"]
+    },
+    "PublishingSchedule": {
+      "title": "PublishingSchedule",
+      "description": "Publishing mode, UTC scheduled time, user timezone, and YouTube privacy choice.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mode": { "type": "string", "enum": ["now", "schedule"] },
+        "scheduledAtUtc": { "type": "string", "maxLength": 64 },
+        "timezone": { "type": "string", "maxLength": 80 },
+        "privacyStatus": { "type": "string", "enum": ["private", "unlisted", "public"] },
+        "confirmed": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["draft", "confirmed", "uploaded", "cancelled"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "storyId", "mode", "timezone", "privacyStatus", "confirmed", "status", "createdAt", "updatedAt"]
+    },
+    "YouTubeUpload": {
+      "title": "YouTubeUpload",
+      "description": "Audit log of YouTube Data API v3 upload attempts and confirmed publishing results.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "channelId": { "type": "string", "maxLength": 128 },
+        "channelHandle": { "type": "string", "maxLength": 100 },
+        "youtubeVideoId": { "type": "string", "maxLength": 64 },
+        "youtubeUrl": { "type": "string", "maxLength": 300 },
+        "uploadStatus": { "type": "string", "enum": ["uploading", "uploaded", "scheduled", "published", "failed"] },
+        "processingStatus": { "type": "string", "maxLength": 64 },
+        "privacyStatus": { "type": "string", "enum": ["private", "unlisted", "public"] },
+        "scheduledPublishAtUtc": { "type": "string", "maxLength": 64 },
+        "thumbnailUploaded": { "type": "boolean" },
+        "errorMessage": { "type": "string", "maxLength": 2000 },
+        "retryCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "storyId", "idempotencyKey", "channelId", "channelHandle", "uploadStatus", "processingStatus", "privacyStatus", "thumbnailUploaded", "retryCount", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private creator profile document keyed by Firebase Auth UID."
+    },
+    "/youtube_channels/{channelDocId}": {
+      "schema": { "$ref": "#/entities/YouTubeChannel" },
+      "description": "Connected YouTube channel metadata scoped to ownerId."
+    },
+    "/oauth_tokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/OAuthToken" },
+      "description": "Locked collection — tokens are encrypted on the backend only; zero client access."
+    },
+    "/characters/{characterId}": {
+      "schema": { "$ref": "#/entities/CharacterRef" },
+      "description": "Locked original J & JK references and optional supporting character profiles."
+    },
+    "/stories/{storyId}": {
+      "schema": { "$ref": "#/entities/Story" },
+      "description": "Creator story briefs and production workflow states."
+    },
+    "/scripts/{scriptId}": {
+      "schema": { "$ref": "#/entities/Script" },
+      "description": "Generated and edited scripts gated by user approval."
+    },
+    "/scenes/{sceneId}": {
+      "schema": { "$ref": "#/entities/Scene" },
+      "description": "Ordered scene cards and AI video prompts for approved scripts."
+    },
+    "/scene_videos/{videoId}": {
+      "schema": { "$ref": "#/entities/SceneVideo" },
+      "description": "Uploaded manual scene video clip metadata inspected by FFprobe."
+    },
+    "/final_videos/{finalVideoId}": {
+      "schema": { "$ref": "#/entities/FinalVideo" },
+      "description": "Rendered FFmpeg final video output metadata."
+    },
+    "/metadata/{metadataId}": {
+      "schema": { "$ref": "#/entities/YouTubeMetadata" },
+      "description": "Generated and editable YouTube SEO metadata per story."
+    },
+    "/thumbnails/{thumbnailId}": {
+      "schema": { "$ref": "#/entities/Thumbnail" },
+      "description": "Uploaded or generated 16:9 thumbnail metadata per story."
+    },
+    "/publishing_schedule/{scheduleId}": {
+      "schema": { "$ref": "#/entities/PublishingSchedule" },
+      "description": "Publishing schedule and privacy confirmation per story."
+    },
+    "/youtube_uploads/{uploadId}": {
+      "schema": { "$ref": "#/entities/YouTubeUpload" },
+      "description": "YouTube Data API v3 upload audit and status records per story."
+    }
+  }
+}
