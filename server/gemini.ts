@@ -7,9 +7,17 @@ import {
   callAnthropicJson,
   callOpenAIJson,
   callOpenAiTts,
+  clearProviderCooldown,
+  formatProviderFallbackNotice,
+  getProviderCooldownReason,
+  isProviderFallbackableError,
+  markProviderCooldown,
   parseLooseJson,
   type AIProvider,
 } from './providers.ts';
+
+export const MAX_FLOW_CLIP_SECONDS = 10;
+export const MAX_EPISODE_CLIPS = 60;
 
 const MANDATORY_PROMPT_HEADER = [
   "Refer the Uploaded image, don't change the character face  appearences",
@@ -159,6 +167,8 @@ export interface GeneratedScriptResult {
   realFacts: string;
   estimatedDurationSec: number;
   scriptModel: AIProvider;
+  fallbackFrom?: AIProvider;
+  fallbackNotice?: string;
 }
 
 function normalizeScriptNewlines(raw: string): string {
@@ -168,23 +178,31 @@ function normalizeScriptNewlines(raw: string): string {
     .trim();
 }
 
-const SCREENPLAY_FORMAT_RULE = `CRITICAL FORMATTING FOR "fullScript" (NO "|" PIPE DIVIDERS EVER!):
-Separate EVERY scene with a blank line and put EVERY element on its OWN line using this exact readable screenplay template:
+const SCREENPLAY_FORMAT_RULE = `CRITICAL FORMATTING FOR "fullScript" (NO "|" PIPE DIVIDERS EVER — EVERY SCENE STRICTLY <= ${MAX_FLOW_CLIP_SECONDS} SECONDS!):
+Write MORE individual, self-contained scenes so EVERY single scene lasts between 4 and ${MAX_FLOW_CLIP_SECONDS} seconds (NEVER > ${MAX_FLOW_CLIP_SECONDS}s per scene). Separate EVERY scene with a blank line and put EVERY element on its OWN line using this exact readable screenplay template:
 
-[00:00 - 00:25] SCENE 1 — Setting & Scene Title (Cold Open / Continuation)
-ACTION: Camera angle, landmark visuals, and character movements.
-FACT: One real, verified educational/history/geography fact about this place (when applicable).
-J (Smile): Crisp spoken dialogue line.
-JK (Laughing): Crisp spoken reply.
+[00:00 - 00:08] SCENE 1 — Setting & Scene Title (Cold Open / Continuation)
+ACTION: Single clear camera angle, landmark visuals, and matching character movement for this 8s clip.
+FACT: One short verified fact when applicable (omit if no fact in this beat).
+J (Smile): One short, snappy spoken line that fits cleanly inside this scene.
+JK (Laughing): Quick witty reply (keep total spoken words for the whole scene short enough for <= 10s!).
 SFX: Ambient sound or cartoon reaction cue.
 
-[00:25 - 00:52] SCENE 2 — Next Landmark or Moment (Exploration / Vlog Beat)
+[00:08 - 00:17] SCENE 2 — Next Moment or Camera Beat (Exploration / Vlog Beat)
 ACTION: ...
 J (Talking): ...
 JK (Normal): ...
 SFX: ...
 
-Do NOT mash multiple scenes onto one line. Do NOT use "|" pipe symbols between scenes. Every speaker line MUST start on a fresh line as "J (Expression):", "JK (Expression):", or "Narrator:".`;
+Do NOT mash multiple scenes onto one line. Do NOT use "|" pipe symbols between scenes. NEVER write a scene window longer than ${MAX_FLOW_CLIP_SECONDS} seconds (e.g., never [00:00 - 00:25]). Every speaker line MUST start on a fresh line as "J (Expression):", "JK (Expression):", or "Narrator:".`;
+
+export function calculateRecommendedSceneCount(targetDurationSec: number): number {
+  const targetSec = Math.min(360, Math.max(10, Math.round(targetDurationSec)));
+  const isLongForm = targetSec > 45;
+  const avgSec = isLongForm ? 8.5 : 7;
+  const minRequired = Math.ceil(targetSec / MAX_FLOW_CLIP_SECONDS);
+  return Math.min(MAX_EPISODE_CLIPS - 5, Math.max(minRequired, Math.round(targetSec / avgSec)));
+}
 
 export async function generateStoryScript(input: ScriptGenerationInput): Promise<GeneratedScriptResult> {
   const provider: AIProvider = input.provider || 'gemini';
@@ -198,13 +216,9 @@ export async function generateStoryScript(input: ScriptGenerationInput): Promise
   // Spoken words target (excluding stage directions, timestamps, and SFX)
   const wps = input.language === 'Tamil' ? (isLongForm ? 1.65 : 1.8) : (isLongForm ? 2.0 : 2.2);
   const targetWords = Math.round(targetSec * wps);
-  const recommendedScenes = isLongForm
-    ? Math.min(14, Math.max(8, Math.round(targetSec / 25)))
-    : targetSec <= 18
-      ? 3
-      : targetSec <= 28
-        ? 4
-        : 6;
+  const maxWordsPerScene = input.language === 'Tamil' ? 16 : 20;
+  const minSceneSec = isLongForm ? 6 : 4;
+  const recommendedScenes = calculateRecommendedSceneCount(targetSec);
 
   const epNum = input.episodeNumber && input.episodeNumber >= 1 ? Math.round(input.episodeNumber) : 1;
   const location = (input.location || '').trim() || 'India — Tamil Nadu (Chennai & Mahabalipuram)';
@@ -247,15 +261,18 @@ J & JK kick off their around-the-world animated adventure right at their startin
 
   const endingRule = isWorldTravel
     ? `ENDING BRIDGE & CONTINUITY HOOK:
-End the episode with (a) a big comedy punchline about ${location}, (b) a natural @Johnson-Nara CTA, and (c) a concrete travel cliffhanger / transition where J & JK pack up, check a ticket/map/sign, or accidentally trigger their departure toward their NEXT world destination${plannedNext ? ` (${plannedNext})` : ' (suggest a logical nearby next stop on their world journey)'} so Episode ${epNum + 1} picks up right there!`
+End the episode with (a) a big comedy punchline about ${location}, (b) a natural J & JK (@J-and-JK) CTA, and (c) a concrete travel cliffhanger / transition where J & JK pack up, check a ticket/map/sign, or accidentally trigger their departure toward their NEXT world destination${plannedNext ? ` (${plannedNext})` : ' (suggest a logical nearby next stop on their world journey)'} so Episode ${epNum + 1} picks up right there!`
     : `Include a brief endingCliffhanger note and suggested nextDestination so the next episode can continue directly from where J & JK leave off.`;
 
-  const systemInstruction = `You are the head cartoon comedy & animated travel documentary writer for "J & JK Creators" (YouTube channel @Johnson-Nara).
+  const systemInstruction = `You are the head cartoon comedy & animated travel documentary writer for "J & JK" (YouTube channel @J-and-JK).
 Apply high-retention YouTube storytelling discipline:
 - Immediate visual + spoken hook in the first 3–5 seconds using a named hook formula (e.g., Continuation Callback, Instant Chaos, Bold Claim, Pattern Interrupt, Mystery Landmark).
-- Structure into ~${recommendedScenes} contiguous timed scenes totaling EXACTLY ${targetSec} seconds (${targetMinsLabel}).
-- Aim for approximately ${targetWords} TOTAL SPOKEN WORDS across dialogue lines (excluding ACTION/FACT/SFX/headers) so voice pacing lands right around ${targetMinsLabel}.
+- Structure into ~${recommendedScenes} separate, contiguous, self-contained timed scenes totaling ~${targetSec} seconds (${targetMinsLabel}).
+- STRICT GOOGLE FLOW 10-SECOND SCENE RULE: Each individual SCENE in "fullScript" MUST be ${minSceneSec} to ${MAX_FLOW_CLIP_SECONDS} seconds long (NEVER exceed ${MAX_FLOW_CLIP_SECONDS} seconds in a single scene timestamp window!). Add MORE numbered scenes instead of making any scene longer than ${MAX_FLOW_CLIP_SECONDS}s so every scene matches 1-to-1 with one Google Flow video clip (perfect audio/lip-sync & character continuity without post-splitting).
+- Per-scene dialogue budget: keep each scene to 1–2 crisp spoken lines (max ~${maxWordsPerScene} spoken words per scene) so voice audio matches the exact character action in that <=${MAX_FLOW_CLIP_SECONDS}s clip.
+- Aim for approximately ${targetWords} TOTAL SPOKEN WORDS across the entire episode so voice pacing lands right around ${targetMinsLabel}.
 - Never redesign characters J or JK. Use their locked cartoon expressions (Smile, Laughing, Angry, Sad, Cry, Abnormal/Shocked, Normal, Walking, Talking, Running).
+- Keep ACTION/SFX cues concise (1 crisp line per scene) so all ~${recommendedScenes} scenes are complete and lively.
 ${categoryRule}
 ${continuityRule}
 ${endingRule}
@@ -270,14 +287,14 @@ ${SCREENPLAY_FORMAT_RULE}`;
   "introduction": string (2-3 sentence setup explaining where J & JK are and how it links to the prior episode),
   "fullScript": string (complete newline-separated screenplay covering 00:00 to ${Math.floor(targetSec / 60)
     .toString()
-    .padStart(2, '0')}:${(targetSec % 60).toString().padStart(2, '0')} across ~${recommendedScenes} scenes, NO "|" separators!),
+    .padStart(2, '0')}:${(targetSec % 60).toString().padStart(2, '0')} across ~${recommendedScenes} standalone scenes of ${minSceneSec}-${MAX_FLOW_CLIP_SECONDS}s EACH — NEVER > ${MAX_FLOW_CLIP_SECONDS}s per scene, NO "|" separators!),
   "comedyBeats": string (numbered newline-separated list: "1. ...\\n2. ...\\n3. ..."),
   "visualActions": string (numbered newline-separated list of key facial reactions, props, and camera beats),
   "realFacts": string (numbered newline-separated list of the real verified facts included in this episode),
   "endingPunchline": string (final funny twist/punchline dialogue and reaction),
   "endingCliffhanger": string (2-3 sentences describing the EXACT final scene/ending state so Episode ${epNum + 1} continues directly from here),
   "nextDestination": string (the single next place J & JK head toward in Episode ${epNum + 1}, e.g. "India — Kerala Backwaters"),
-  "callToAction": string (short natural CTA for @Johnson-Nara asking viewers to subscribe & vote/guess the next stop),
+  "callToAction": string (short natural CTA for J & JK / @J-and-JK asking viewers to subscribe & vote/guess the next stop),
   "estimatedDurationSec": number (realistic duration in seconds, close to ${targetSec})
 }
 
@@ -300,30 +317,64 @@ Character references (preserve strictly):
 ${LOCKED_CHARACTER_SPECS.J}
 ${LOCKED_CHARACTER_SPECS.JK}`;
 
-  let parsed: Partial<GeneratedScriptResult>;
+  let parsed: Partial<GeneratedScriptResult> | null = null;
+  let actualProvider: AIProvider = provider;
+  let fallbackFrom: AIProvider | undefined;
+  let fallbackNotice: string | undefined;
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
 
-  if (provider === 'openai') {
-    parsed = await callOpenAIJson<Partial<GeneratedScriptResult>>({
-      systemInstruction,
-      prompt,
-      maxTokens: isLongForm ? 6000 : 2800,
-      label: 'script',
-    });
-  } else if (provider === 'anthropic') {
-    parsed = await callAnthropicJson<Partial<GeneratedScriptResult>>({
-      systemInstruction,
-      prompt,
-      maxTokens: isLongForm ? 6000 : 2800,
-      label: 'script',
-    });
-  } else {
+  if (provider === 'openai' || provider === 'anthropic') {
+    const cooldownReason = getProviderCooldownReason(provider);
+    if (cooldownReason && hasGemini) {
+      actualProvider = 'gemini';
+      fallbackFrom = provider;
+      fallbackNotice = formatProviderFallbackNotice(provider, cooldownReason, 'generated script');
+    } else {
+      try {
+        parsed =
+          provider === 'openai'
+            ? await callOpenAIJson<Partial<GeneratedScriptResult>>({
+                systemInstruction,
+                prompt,
+                maxTokens: isLongForm ? 10000 : 3200,
+                label: 'script',
+              })
+            : await callAnthropicJson<Partial<GeneratedScriptResult>>({
+                systemInstruction,
+                prompt,
+                maxTokens: isLongForm ? 8192 : 3200,
+                label: 'script',
+              });
+        clearProviderCooldown(provider);
+      } catch (err) {
+        markProviderCooldown(provider, err);
+        if (hasGemini && isProviderFallbackableError(err)) {
+          actualProvider = 'gemini';
+          fallbackFrom = provider;
+          fallbackNotice = formatProviderFallbackNotice(provider, err, 'generated script');
+          console.warn(`[generateStoryScript] ${fallbackNotice}`);
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
+
+  if (!parsed) {
+    const styleNote =
+      fallbackFrom === 'anthropic'
+        ? '\n\nStyle cue: Lean into natural, razor-sharp character banter and witty deadpan timing.'
+        : fallbackFrom === 'openai'
+          ? '\n\nStyle cue: Lean into tight, snappy beat structure and crisp comedic setups/payoffs.'
+          : '';
     const ai = getAiClient();
     const response = await withRetry(() =>
       ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: prompt,
         config: {
-          systemInstruction,
+          systemInstruction: `${systemInstruction}${styleNote}`,
+          maxOutputTokens: isLongForm ? 32768 : 12288,
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -385,7 +436,8 @@ ${LOCKED_CHARACTER_SPECS.JK}`;
       600,
       Math.max(8, Math.round(Number(parsed.estimatedDurationSec) || targetSec)),
     ),
-    scriptModel: provider,
+    scriptModel: actualProvider,
+    ...(fallbackFrom ? { fallbackFrom, fallbackNotice } : {}),
   };
 }
 
@@ -421,18 +473,20 @@ export interface PolishedDialogueResult {
   callToAction: string;
   polishedBy: AIProvider;
   polishSummary: string;
+  fallbackFrom?: AIProvider;
+  fallbackNotice?: string;
 }
 
 export async function polishScriptDialogue(
   input: PolishDialogueInput,
 ): Promise<PolishedDialogueResult> {
-  const provider: AIProvider = input.provider || 'anthropic';
+  const provider: AIProvider = input.provider || 'gemini';
   const targetSec = Math.min(360, Math.max(10, Math.round(input.targetDurationSec)));
 
-  const systemInstruction = `You are a master animation comedy dialogue doctor polishing a script for "J & JK Creators" (@Johnson-Nara).
+  const systemInstruction = `You are a master animation comedy dialogue doctor polishing a script for YouTube channel "J & JK" (@J-and-JK).
 Your job:
 1. Sharpen J and JK's spoken dialogue so it sounds effortlessly funny, witty, rhythmic, and alive for voice acting (J: ${input.voiceJ}, JK: ${input.voiceJK}).
-2. Preserve EVERY real educational/travel fact, every scene timestamp window, and the target runtime (~${targetSec}s).
+2. Preserve EVERY real educational/travel fact, every scene timestamp window, and the target runtime (~${targetSec}s). Keep EVERY single scene strictly <= ${MAX_FLOW_CLIP_SECONDS} seconds (never merge scenes into > ${MAX_FLOW_CLIP_SECONDS}s blocks, and keep each scene's dialogue concise enough to speak naturally inside its <= ${MAX_FLOW_CLIP_SECONDS}s clip!). If any draft scene is longer than ${MAX_FLOW_CLIP_SECONDS}s, rewrite it as consecutive standalone <= ${MAX_FLOW_CLIP_SECONDS}s scenes with matched action & dialogue.
 3. Preserve strict continuity with the previous episode ending and keep the ending cliffhanger bridging cleanly to the next stop.
 4. Keep exact locked character personalities: J = playful, overconfident, expressive; JK = sharp, witty, observant, deadpan timing.
 5. ${
@@ -470,29 +524,64 @@ Ending Punchline: ${input.draft.endingPunchline}
 Ending Cliffhanger: ${input.draft.endingCliffhanger || ''}
 Call To Action: ${input.draft.callToAction}`;
 
-  let parsed: Partial<PolishedDialogueResult>;
-  if (provider === 'anthropic') {
-    parsed = await callAnthropicJson<Partial<PolishedDialogueResult>>({
-      systemInstruction,
-      prompt,
-      maxTokens: targetSec >= 90 ? 6000 : 2800,
-      label: 'dialogue polish',
-    });
-  } else if (provider === 'openai') {
-    parsed = await callOpenAIJson<Partial<PolishedDialogueResult>>({
-      systemInstruction,
-      prompt,
-      maxTokens: targetSec >= 90 ? 6000 : 2800,
-      label: 'dialogue polish',
-    });
-  } else {
+  let parsed: Partial<PolishedDialogueResult> | null = null;
+  let actualProvider: AIProvider = provider;
+  let fallbackFrom: AIProvider | undefined;
+  let fallbackNotice: string | undefined;
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
+
+  if (provider === 'anthropic' || provider === 'openai') {
+    const cooldownReason = getProviderCooldownReason(provider);
+    if (cooldownReason && hasGemini) {
+      actualProvider = 'gemini';
+      fallbackFrom = provider;
+      fallbackNotice = formatProviderFallbackNotice(provider, cooldownReason, 'polished dialogue');
+    } else {
+      try {
+        parsed =
+          provider === 'anthropic'
+            ? await callAnthropicJson<Partial<PolishedDialogueResult>>({
+                systemInstruction,
+                prompt,
+                maxTokens: targetSec >= 90 ? 8192 : 3200,
+                label: 'dialogue polish',
+              })
+            : await callOpenAIJson<Partial<PolishedDialogueResult>>({
+                systemInstruction,
+                prompt,
+                maxTokens: targetSec >= 90 ? 10000 : 3200,
+                label: 'dialogue polish',
+              });
+        clearProviderCooldown(provider);
+      } catch (err) {
+        markProviderCooldown(provider, err);
+        if (hasGemini && isProviderFallbackableError(err)) {
+          actualProvider = 'gemini';
+          fallbackFrom = provider;
+          fallbackNotice = formatProviderFallbackNotice(provider, err, 'polished dialogue');
+          console.warn(`[polishScriptDialogue] ${fallbackNotice}`);
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
+
+  if (!parsed) {
+    const styleNote =
+      fallbackFrom === 'anthropic'
+        ? '\n\nStyle cue: Prioritize natural conversational banter, playful character chemistry, and razor-sharp deadpan reactions.'
+        : fallbackFrom === 'openai'
+          ? '\n\nStyle cue: Prioritize brisk comedic pacing, punchy one-liners, and crisp setup-to-punchline delivery.'
+          : '';
     const ai = getAiClient();
     const response = await withRetry(() =>
       ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: prompt,
         config: {
-          systemInstruction,
+          systemInstruction: `${systemInstruction}${styleNote}`,
+          maxOutputTokens: targetSec >= 90 ? 32768 : 12288,
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -537,10 +626,11 @@ Call To Action: ${input.draft.callToAction}`;
       .trim()
       .slice(0, 1500),
     callToAction: String(parsed.callToAction || input.draft.callToAction).trim().slice(0, 1000),
-    polishedBy: provider,
+    polishedBy: actualProvider,
     polishSummary: String(parsed.polishSummary || 'Polished dialogue rhythm and comedic timing.')
       .trim()
       .slice(0, 240),
+    ...(fallbackFrom ? { fallbackFrom, fallbackNotice } : {}),
   };
 }
 
@@ -582,9 +672,81 @@ export interface GeneratedSceneItem {
   videoPrompt: string;
 }
 
-export function enforceMandatoryPromptHeader(rawPrompt: string, characters: string[], language: 'English' | 'Tamil', voiceJ: string, voiceJK: string): string {
-  const normalized = rawPrompt.trim();
-  const hasHeader = normalized.toLowerCase().includes("refer the uploaded image");
+export function sanitizePromptClipDuration(rawPrompt: string, clipDurationSec: number): string {
+  const safeSec = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(clipDurationSec || 8)));
+  let text = String(rawPrompt || '').trim();
+  if (!text) return '';
+
+  // Replace minute-based clip/video duration requests (e.g., "2-minute clip", "1.5 min video")
+  text = text.replace(
+    /\b\d+(?:\.\d+)?\s*(?:-|\s)?(?:minutes?|mins?)\s+(clip|video|shot|scene|generation|animation|take|segment)\b/gi,
+    `${safeSec}-second $1`,
+  );
+
+  // Replace explicit labeled clip durations > 10s (e.g., "Clip duration: 20 seconds", "Duration: 18s")
+  text = text.replace(
+    /\b(clip\s+duration|video\s+duration|shot\s+duration|scene\s+duration|generation\s+duration|duration|length|runtime)(\s*(?::|=|of|is)?\s*)(\d+(?:\.\d+)?)(\s*(?:-|\s)?)(seconds?|secs?|s)\b/gi,
+    (match, label: string, sep: string, numStr: string, gap: string, unit: string) => {
+      if (Number(numStr) <= MAX_FLOW_CLIP_SECONDS) return match;
+      const outUnit = /^s$/i.test(unit) ? 's' : safeSec === 1 ? 'second' : 'seconds';
+      return `${label}${sep}${safeSec}${/^s$/i.test(unit) ? '' : gap || ' '}${outUnit}`;
+    },
+  );
+
+  // Replace numeric durations > 10s directly attached to clip/video nouns (e.g., "15s clip", "20 seconds video")
+  text = text.replace(
+    /\b(\d+(?:\.\d+)?)\s*(?:-|\s)?(seconds?|secs?|s)\s+(clip|video|shot|scene|generation|animation|take|segment|loop|long|duration|runtime)\b/gi,
+    (match, numStr: string, _unit: string, noun: string) => {
+      if (Number(numStr) <= MAX_FLOW_CLIP_SECONDS) return match;
+      return `${safeSec}-second ${noun}`;
+    },
+  );
+
+  // Replace hyphenated compound durations > 10s (e.g., "15-second", "25-sec")
+  text = text.replace(/\b(\d+(?:\.\d+)?)\s*-\s*(second|sec)\b/gi, (match, numStr: string, unit: string) => {
+    if (Number(numStr) <= MAX_FLOW_CLIP_SECONDS) return match;
+    return `${safeSec}-${unit.toLowerCase()}`;
+  });
+
+  // Replace explicit duration ranges like "12-18 seconds" or "10 to 20s"
+  text = text.replace(
+    /\b(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)\s*(seconds?|secs?|s)\b/gi,
+    (match, startStr: string, endStr: string, unit: string) => {
+      if (Number(startStr) <= MAX_FLOW_CLIP_SECONDS && Number(endStr) <= MAX_FLOW_CLIP_SECONDS) {
+        return match;
+      }
+      const outUnit = /^s$/i.test(unit) ? 's' : 'seconds';
+      return `${safeSec}${outUnit === 's' ? '' : ' '}${outUnit}`;
+    },
+  );
+
+  // Replace duration directives > 10s (e.g., "generate for 18 seconds", "lasting 24 seconds", "up to 30 seconds", "max 40s")
+  text = text.replace(
+    /\b(max(?:imum)?|up to|approximately|approx\.?|generate(?:\s+for)?|lasting|lasts|runs?(?:\s+for)?|total(?:\s+of)?|span(?:ning)?|over)\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|s)\b/gi,
+    (match, prefix: string, numStr: string, unit: string) => {
+      if (Number(numStr) <= MAX_FLOW_CLIP_SECONDS) return match;
+      const outUnit = /^s$/i.test(unit) ? 's' : safeSec === 1 ? 'second' : 'seconds';
+      return `${prefix} ${safeSec}${outUnit === 's' ? '' : ' '}${outUnit}`;
+    },
+  );
+
+  return text;
+}
+
+export function enforceMandatoryPromptHeader(
+  rawPrompt: string,
+  characters: string[],
+  language: 'English' | 'Tamil',
+  voiceJ: string,
+  voiceJK: string,
+  durationSec?: number,
+): string {
+  const safeSec = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(durationSec || 8)));
+  const normalized = sanitizePromptClipDuration(rawPrompt, safeSec);
+  const hasHeader = normalized.toLowerCase().includes('refer the uploaded image');
+  const durationLine = `Clip duration: ${safeSec} seconds (Google Flow max ${MAX_FLOW_CLIP_SECONDS}s per generated clip).`;
+  const hasDurationRuleLine = /google flow max 10s per generated clip/i.test(normalized);
+
   const voiceLine =
     language === 'English'
       ? `Voice consistency: J uses ${voiceJ} voice; JK uses ${voiceJK} voice.`
@@ -599,11 +761,18 @@ export function enforceMandatoryPromptHeader(rawPrompt: string, characters: stri
   }
 
   if (hasHeader) {
-    return normalized;
+    if (hasDurationRuleLine || durationSec === undefined) {
+      return normalized;
+    }
+    const lines = normalized.split('\n');
+    const insertIdx = Math.min(4, lines.length);
+    lines.splice(insertIdx, 0, durationLine);
+    return lines.join('\n');
   }
 
   return [
     MANDATORY_PROMPT_HEADER,
+    durationLine,
     '',
     charBlock.length > 0 ? `Character Lock:\n${charBlock.join('\n')}` : '',
     voiceLine,
@@ -616,30 +785,24 @@ export function enforceMandatoryPromptHeader(rawPrompt: string, characters: stri
 
 export async function generateScenePrompts(input: ScenePromptInput): Promise<GeneratedSceneItem[]> {
   const ai = getAiClient();
-  const totalSec = Math.min(360, Math.max(12, Math.round(input.targetDurationSec)));
+  const totalSec = Math.min(360, Math.max(10, Math.round(input.targetDurationSec)));
   const isLongForm = totalSec > 45;
-  const recommendedScenes = isLongForm
-    ? Math.min(18, Math.max(6, Math.round(totalSec / 22)))
-    : totalSec <= 18
-      ? 3
-      : totalSec <= 28
-        ? 4
-        : totalSec <= 35
-          ? 5
-          : 6;
-  const minClipSec = isLongForm ? 12 : 4;
-  const maxClipSec = isLongForm ? 35 : 10;
+  const minClipSec = isLongForm ? 6 : 4;
+  const maxClipSec = MAX_FLOW_CLIP_SECONDS;
+  const recommendedScenes = calculateRecommendedSceneCount(totalSec);
 
-  const systemInstruction = `You are a senior 2D cartoon animation director creating precise scene-by-scene AI video generation prompts for "J & JK Creators".
-CRITICAL RULES:
-1. Divide the APPROVED script into ${recommendedScenes} contiguous scenes whose durations sum to approximately ${totalSec} seconds. Keep EACH individual scene clip between ${minClipSec} and ${maxClipSec} seconds (strictly <= 40 seconds per clip so each clip can be generated cleanly in external AI video tools).
-2. Preserve 100% character consistency for J and JK. NEVER alter their face, hair, clothing, colors, accessories, or body proportions.
-3. Every scene's "videoPrompt" MUST begin with these EXACT 4 lines verbatim:
+  const systemInstruction = `You are a senior 2D cartoon animation director creating precise Google Flow video generation prompts for "J & JK Creators".
+CRITICAL GOOGLE FLOW PRODUCTION RULES:
+1. HARD 10-SECOND LIMIT PER SCENE CLIP: Google Flow generates a MAXIMUM of ${MAX_FLOW_CLIP_SECONDS} seconds per clip. Every single item in your JSON array MUST be ONE complete, self-contained Google Flow scene with durationSec strictly between ${minClipSec} and ${maxClipSec} seconds (NEVER > ${MAX_FLOW_CLIP_SECONDS}).
+2. NEVER write a single "videoPrompt" requesting more than ${MAX_FLOW_CLIP_SECONDS} seconds (no "12s", "15 seconds", "20-second clip", "30s scene", etc.).
+3. 1-TO-1 MATCH WITH SCRIPT SCENES (AUDIO + CHARACTER SYNC): Convert each scene from the approved script into its own complete <=${MAX_FLOW_CLIP_SECONDS}s prompt where the character pose, expression, lip-sync, and short spoken dialogue belong together naturally. If a legacy script happens to have a scene longer than ${MAX_FLOW_CLIP_SECONDS}s, author fresh, separate, standalone <=${MAX_FLOW_CLIP_SECONDS}s scenes (each with its own clear action and matching short dialogue — never mid-sentence cuts!) so you reach ~${recommendedScenes} total scenes covering ~${totalSec}s.
+4. Preserve 100% character consistency for J and JK. NEVER alter their face, hair, clothing, colors, accessories, or body proportions.
+5. Every scene's "videoPrompt" MUST begin with these EXACT 4 lines verbatim:
 ${MANDATORY_PROMPT_HEADER}
-4. After those 4 mandatory lines, each "videoPrompt" must specify: 16:9 clean 2D flat-shaded cartoon animation style, exact character lock for whichever of J/JK appears, setting/background, camera framing & movement, step-by-step character pose/expression matching the script, exact spoken dialogue with lip-sync cues & voice preset, and sound effects/lighting.
-5. Keep dialogue concise enough to fit naturally inside each scene's durationSec (${input.language === 'Tamil' ? 'Tamil script dialogue' : 'English dialogue'}).`;
+6. Immediately after those 4 lines, write: "Clip duration: <durationSec> seconds (Google Flow max 10s per generated clip)." followed by concise, production-ready details (16:9 clean 2D flat-shaded cartoon animation style, exact character lock for whichever of J/JK appears, setting/background, camera framing & movement, step-by-step character pose/expression matching the spoken dialogue, exact spoken dialogue for ONLY this <=10s scene with lip-sync & voice preset, and sound effects/lighting). Keep each "videoPrompt" crisp (~400–800 chars) so all scenes stay complete.
+7. Keep each scene's spoken dialogue short enough to speak naturally inside its <=${MAX_FLOW_CLIP_SECONDS}s durationSec (${input.language === 'Tamil' ? 'natural Tamil script dialogue' : 'natural English dialogue'}).`;
 
-  const prompt = `Approved Script to break into ${recommendedScenes} timed scenes (total ~${totalSec}s, max 40s per individual clip):
+  const prompt = `Approved Script to convert into ~${recommendedScenes} standalone Google Flow scene prompts (total ~${totalSec}s; STRICT MAXIMUM ${MAX_FLOW_CLIP_SECONDS} SECONDS PER SCENE — add more standalone scenes instead of any scene > ${MAX_FLOW_CLIP_SECONDS}s):
 Title: ${input.approvedScript.title}
 Category: ${input.category}
 Language: ${input.language}
@@ -648,7 +811,7 @@ Voice Presets: J = ${input.voiceJ}, JK = ${input.voiceJK}
 Opening Hook: ${input.approvedScript.openingHook}
 Introduction: ${input.approvedScript.introduction}
 Full Script:
-${input.approvedScript.fullScript.slice(0, 18000)}
+${input.approvedScript.fullScript.slice(0, 32000)}
 Comedy Beats: ${input.approvedScript.comedyBeats}
 Visual Actions: ${input.approvedScript.visualActions}
 Ending Punchline: ${input.approvedScript.endingPunchline}
@@ -664,6 +827,7 @@ ${LOCKED_CHARACTER_SPECS.JK}`;
       contents: prompt,
       config: {
         systemInstruction,
+        maxOutputTokens: isLongForm ? 32768 : 12288,
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         responseMimeType: 'application/json',
         responseSchema: {
@@ -726,8 +890,11 @@ ${LOCKED_CHARACTER_SPECS.JK}`;
   });
 
   let cursor = 0;
-  return uniqueParsed.slice(0, 40).map((scene, idx) => {
-    const durationSec = Math.min(40, Math.max(3, Math.round(Number(scene.durationSec) || (isLongForm ? 20 : 6))));
+  return uniqueParsed.slice(0, MAX_EPISODE_CLIPS).map((scene, idx) => {
+    const durationSec = Math.min(
+      MAX_FLOW_CLIP_SECONDS,
+      Math.max(2, Math.round(Number(scene.durationSec) || (isLongForm ? 8 : 6))),
+    );
     const startSec = cursor;
     const endSec = cursor + durationSec;
     cursor = endSec;
@@ -738,6 +905,7 @@ ${LOCKED_CHARACTER_SPECS.JK}`;
       input.language,
       input.voiceJ,
       input.voiceJK,
+      durationSec,
     );
     return {
       sceneNumber: idx + 1,
@@ -941,6 +1109,9 @@ export interface GeneratedStoryIdeaResult {
   idea: string;
   location?: string;
   nextDestination?: string;
+  generatedBy?: AIProvider;
+  fallbackFrom?: AIProvider;
+  fallbackNotice?: string;
 }
 
 export async function generateStoryIdea(
@@ -973,7 +1144,7 @@ export async function generateStoryIdea(
       ? 'Write the title in natural, catchy Tamil (optional short English hook word only if natural for Tamil YouTube creators) and write the story idea clearly in natural conversational Tamil script so the script generator can expand it directly.'
       : 'Write both title and story idea in crisp, natural, punchy English.';
 
-  const systemInstruction = `You are the head story developer for the 2D cartoon channel "J & JK Creators" (@Johnson-Nara).
+  const systemInstruction = `You are the head story developer for the 2D cartoon YouTube channel "J & JK" (@J-and-JK).
 Characters (preserve personalities & original locked appearances):
 - J (Boy): Playful, overconfident, enthusiastic vlogger, gets swept into funny travel mishaps.
 - JK (Girl): Sharp, witty, observant fact-checker, deadpan comedic timing, always sees the twist coming.
@@ -1009,22 +1180,50 @@ ${input.topicHint?.trim() ? `- Optional Topic Hint: ${input.topicHint.trim()}` :
 ${avoidList.length > 0 ? `- Avoid repeating these existing titles: ${avoidList.join(' | ')}` : ''}
 - Freshness seed: ${Date.now()}-${Math.floor(Math.random() * 10000)}`;
 
-  let parsed: Partial<GeneratedStoryIdeaResult>;
-  if (provider === 'openai') {
-    parsed = await callOpenAIJson<Partial<GeneratedStoryIdeaResult>>({
-      systemInstruction,
-      prompt,
-      maxTokens: 900,
-      label: 'story idea',
-    });
-  } else if (provider === 'anthropic') {
-    parsed = await callAnthropicJson<Partial<GeneratedStoryIdeaResult>>({
-      systemInstruction,
-      prompt,
-      maxTokens: 900,
-      label: 'story idea',
-    });
-  } else {
+  let parsed: Partial<GeneratedStoryIdeaResult> | null = null;
+  let actualProvider: AIProvider = provider;
+  let fallbackFrom: AIProvider | undefined;
+  let fallbackNotice: string | undefined;
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
+
+  if (provider === 'openai' || provider === 'anthropic') {
+    const cooldownReason = getProviderCooldownReason(provider);
+    if (cooldownReason && hasGemini) {
+      actualProvider = 'gemini';
+      fallbackFrom = provider;
+      fallbackNotice = formatProviderFallbackNotice(provider, cooldownReason, 'generated story idea');
+    } else {
+      try {
+        parsed =
+          provider === 'openai'
+            ? await callOpenAIJson<Partial<GeneratedStoryIdeaResult>>({
+                systemInstruction,
+                prompt,
+                maxTokens: 900,
+                label: 'story idea',
+              })
+            : await callAnthropicJson<Partial<GeneratedStoryIdeaResult>>({
+                systemInstruction,
+                prompt,
+                maxTokens: 900,
+                label: 'story idea',
+              });
+        clearProviderCooldown(provider);
+      } catch (err) {
+        markProviderCooldown(provider, err);
+        if (hasGemini && isProviderFallbackableError(err)) {
+          actualProvider = 'gemini';
+          fallbackFrom = provider;
+          fallbackNotice = formatProviderFallbackNotice(provider, err, 'generated story idea');
+          console.warn(`[generateStoryIdea] ${fallbackNotice}`);
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
+
+  if (!parsed) {
     const ai = getAiClient();
     const response = await withRetry(() =>
       ai.models.generateContent({
@@ -1061,6 +1260,8 @@ ${avoidList.length > 0 ? `- Avoid repeating these existing titles: ${avoidList.j
     idea,
     location: String(parsed.location || location).trim().slice(0, 160),
     nextDestination: String(parsed.nextDestination || '').trim().slice(0, 160),
+    generatedBy: actualProvider,
+    ...(fallbackFrom ? { fallbackFrom, fallbackNotice } : {}),
   };
 }
 
@@ -1424,14 +1625,15 @@ export async function synthesizeVoicePreview(params: {
     }
   }
 
-  // Fallback to OpenAI TTS if configured on server when Gemini TTS quota is exhausted
-  if (process.env.OPENAI_API_KEY?.trim()) {
+  // Fallback to OpenAI TTS if configured on server and not in billing cooldown
+  if (process.env.OPENAI_API_KEY?.trim() && !getProviderCooldownReason('openai')) {
     try {
       const openaiAudio = await callOpenAiTts({
         text: cleanText,
         voiceName: cleanVoice,
         style: cleanStyle,
       });
+      clearProviderCooldown('openai');
       const entry: Omit<TtsSynthesisResult, 'cached'> = {
         buffer: openaiAudio.buffer,
         mimeType: openaiAudio.mimeType,
@@ -1444,6 +1646,7 @@ export async function synthesizeVoicePreview(params: {
       setCachedTts(cacheKey, entry);
       return { ...entry, cached: false };
     } catch (openaiErr) {
+      markProviderCooldown('openai', openaiErr);
       if (!quotaHitMessage) lastError = openaiErr;
       else {
         const oMsg = openaiErr instanceof Error ? openaiErr.message : String(openaiErr);

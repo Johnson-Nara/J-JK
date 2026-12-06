@@ -7,19 +7,16 @@ import type {
   YouTubeStatusResponse,
 } from '@/types/studio';
 
-async function getAuthHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
-  const user = auth.currentUser;
-  if (!user) {
-    throw new Error('Please sign in with Google first.');
-  }
-  const idToken = await user.getIdToken();
-  return {
-    Authorization: `Bearer ${idToken}`,
-    ...extra,
-  };
-}
+// Auth headers are attached per attempt inside apiFetchJsonWithRetry (with automatic 401 refresh).
 
-function describeNonJsonResponse(status: number, contentType: string, text: string): {
+type RequestContext = 'request' | 'upload';
+
+function describeNonJsonResponse(
+  status: number,
+  contentType: string,
+  text: string,
+  context: RequestContext = 'request',
+): {
   retryable: boolean;
   message: string;
 } {
@@ -32,7 +29,10 @@ function describeNonJsonResponse(status: number, contentType: string, text: stri
     if (lower.includes('warm') || lower.includes('starting') || lower.includes('loading') || status >= 502) {
       return {
         retryable: true,
-        message: 'Studio server was waking up during the upload. Please try again in a moment.',
+        message:
+          context === 'upload'
+            ? 'Studio server restarted briefly during the upload. Please try again in a moment.'
+            : 'Studio server restarted briefly. Please wait a few seconds and try again.',
       };
     }
     if (lower.includes('forbidden') || lower.includes('access denied') || status === 403) {
@@ -62,24 +62,161 @@ function describeNonJsonResponse(status: number, contentType: string, text: stri
   };
 }
 
-async function parseJsonOrThrow<T>(res: Response): Promise<T> {
-  const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  const text = await res.text();
-  let parsed: unknown = {};
-  try {
-    parsed = text ? JSON.parse(text) : {};
-  } catch {
-    const info = describeNonJsonResponse(res.status, contentType, text);
-    throw new Error(info.message);
+class ApiHttpError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
   }
-  if (!res.ok) {
-    const errMsg =
-      typeof parsed === 'object' && parsed !== null && 'error' in parsed
-        ? String((parsed as { error: unknown }).error)
-        : `Request failed with HTTP ${res.status}`;
-    throw new Error(errMsg);
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForServerWarm(timeoutMs = 16_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch('/api/health', { credentials: 'same-origin', cache: 'no-store' });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && ct.includes('application/json')) {
+        const data = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+        if (data?.ok) return true;
+      }
+    } catch {
+      // Ignore transient wakeup/network errors while polling
+    }
+    await sleepMs(1100);
   }
-  return parsed as T;
+  return false;
+}
+
+async function apiFetchJsonWithRetry<T>(
+  url: string,
+  buildInit: (token: string) => RequestInit,
+  options?: {
+    maxAttempts?: number;
+    context?: RequestContext;
+    warmTimeoutMs?: number;
+    requireAuth?: boolean;
+  },
+): Promise<T> {
+  const maxAttempts = options?.maxAttempts ?? 4;
+  const context = options?.context ?? 'request';
+  const warmTimeoutMs = options?.warmTimeoutMs ?? 16_000;
+  const needsAuth = options?.requireAuth !== false;
+
+  let token = '';
+  let refreshedToken = false;
+  if (needsAuth) {
+    const user = auth.currentUser;
+    if (!user) throw new Error('Please sign in with Google first.');
+    token = await user.getIdToken();
+  }
+
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        ...buildInit(token),
+      });
+
+      if (needsAuth && res.status === 401 && !refreshedToken && auth.currentUser) {
+        refreshedToken = true;
+        token = await auth.currentUser.getIdToken(true);
+        continue;
+      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const text = await res.text();
+      let parsed: unknown = null;
+      try {
+        parsed = text ? JSON.parse(text) : {};
+      } catch {
+        const info = describeNonJsonResponse(res.status, contentType, text, context);
+        lastError = new ApiHttpError(info.message, res.status);
+        if (info.retryable && attempt < maxAttempts) {
+          await sleepMs(600 * attempt);
+          await waitForServerWarm(warmTimeoutMs);
+          continue;
+        }
+        throw lastError;
+      }
+
+      if (res.ok) {
+        return parsed as T;
+      }
+
+      const serverMsg =
+        typeof parsed === 'object' && parsed !== null && 'error' in parsed
+          ? String((parsed as { error: unknown }).error)
+          : context === 'upload'
+            ? `Upload failed (HTTP ${res.status})`
+            : `Request failed with HTTP ${res.status}`;
+      lastError = new ApiHttpError(serverMsg, res.status);
+
+      if (res.status >= 502 && res.status <= 504 && attempt < maxAttempts) {
+        await sleepMs(600 * attempt);
+        await waitForServerWarm(warmTimeoutMs);
+        continue;
+      }
+      throw lastError;
+    } catch (err) {
+      if (err instanceof ApiHttpError) {
+        throw err;
+      }
+      lastError =
+        err instanceof Error
+          ? err
+          : new Error(
+              context === 'upload'
+                ? 'Network error while uploading file.'
+                : 'Network error while contacting the server.',
+            );
+      const isNetworkErr =
+        err instanceof TypeError || /network|failed to fetch|load failed/i.test(lastError.message);
+      if (isNetworkErr && attempt < maxAttempts) {
+        await sleepMs(600 * attempt);
+        await waitForServerWarm(warmTimeoutMs);
+        continue;
+      }
+      throw lastError;
+    }
+  }
+
+  throw lastError || new Error(context === 'upload' ? 'Upload failed.' : 'Request failed.');
+}
+
+async function authedJsonPost<T>(url: string, body: unknown, maxAttempts = 3): Promise<T> {
+  const serialized = JSON.stringify(body);
+  return apiFetchJsonWithRetry<T>(
+    url,
+    (token) => ({
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: serialized,
+    }),
+    { maxAttempts, context: 'request' },
+  );
+}
+
+async function authedGet<T>(url: string, maxAttempts = 3): Promise<T> {
+  return apiFetchJsonWithRetry<T>(
+    url,
+    (token) => ({
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    }),
+    { maxAttempts, context: 'request' },
+  );
 }
 
 export interface ServerHealth {
@@ -91,21 +228,21 @@ export interface ServerHealth {
 }
 
 export async function fetchServerHealth(): Promise<ServerHealth> {
-  const res = await fetch('/api/health');
-  return parseJsonOrThrow<ServerHealth>(res);
+  return apiFetchJsonWithRetry<ServerHealth>(
+    '/api/health',
+    () => ({ method: 'GET' }),
+    { maxAttempts: 4, requireAuth: false, warmTimeoutMs: 12_000 },
+  );
 }
 
 export async function signMediaUrls(
   items: Array<{ folder: 'scenes' | 'audio' | 'thumbnails' | 'renders'; filename: string }>,
 ): Promise<Record<string, { url: string; exists: boolean }>> {
   if (items.length === 0) return {};
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch('/api/media/sign', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ items }),
-  });
-  const data = await parseJsonOrThrow<{ urls: Record<string, { url: string; exists: boolean }> }>(res);
+  const data = await authedJsonPost<{ urls: Record<string, { url: string; exists: boolean }> }>(
+    '/api/media/sign',
+    { items },
+  );
   return data.urls;
 }
 
@@ -113,12 +250,14 @@ export async function deleteMediaFile(
   folder: 'scenes' | 'audio' | 'thumbnails' | 'renders',
   filename: string,
 ): Promise<void> {
-  const headers = await getAuthHeaders();
-  const res = await fetch(`/api/media/${encodeURIComponent(folder)}/${encodeURIComponent(filename)}`, {
-    method: 'DELETE',
-    headers,
-  });
-  await parseJsonOrThrow<{ deleted: boolean }>(res);
+  await apiFetchJsonWithRetry<{ deleted: boolean }>(
+    `/api/media/${encodeURIComponent(folder)}/${encodeURIComponent(filename)}`,
+    (token) => ({
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    }),
+    { maxAttempts: 3, context: 'request' },
+  );
 }
 
 // ---------- Gemini AI Calls ----------
@@ -138,21 +277,20 @@ export interface GenerateStoryIdeaPayload {
   previousEpisodeEnding?: string;
 }
 
+export interface GeneratedStoryIdeaDTO {
+  title: string;
+  idea: string;
+  location?: string;
+  nextDestination?: string;
+  generatedBy?: AIProvider;
+  fallbackFrom?: AIProvider;
+  fallbackNotice?: string;
+}
+
 export async function apiGenerateStoryIdea(
   payload: GenerateStoryIdeaPayload,
-): Promise<{ title: string; idea: string; location?: string; nextDestination?: string }> {
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch('/api/ai/idea', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  return parseJsonOrThrow<{
-    title: string;
-    idea: string;
-    location?: string;
-    nextDestination?: string;
-  }>(res);
+): Promise<GeneratedStoryIdeaDTO> {
+  return authedJsonPost<GeneratedStoryIdeaDTO>('/api/ai/idea', payload);
 }
 
 export interface GenerateScriptPayload {
@@ -188,16 +326,12 @@ export interface GeneratedScriptDTO {
   callToAction: string;
   estimatedDurationSec: number;
   scriptModel?: AIProvider;
+  fallbackFrom?: AIProvider;
+  fallbackNotice?: string;
 }
 
 export async function apiGenerateScript(payload: GenerateScriptPayload): Promise<GeneratedScriptDTO> {
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch('/api/ai/script', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  return parseJsonOrThrow<GeneratedScriptDTO>(res);
+  return authedJsonPost<GeneratedScriptDTO>('/api/ai/script', payload);
 }
 
 export interface PolishScriptPayload {
@@ -232,16 +366,12 @@ export interface PolishedScriptDTO {
   callToAction: string;
   polishedBy: AIProvider;
   polishSummary: string;
+  fallbackFrom?: AIProvider;
+  fallbackNotice?: string;
 }
 
 export async function apiPolishScript(payload: PolishScriptPayload): Promise<PolishedScriptDTO> {
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch('/api/ai/polish', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  return parseJsonOrThrow<PolishedScriptDTO>(res);
+  return authedJsonPost<PolishedScriptDTO>('/api/ai/polish', payload);
 }
 
 export interface GeneratedSceneDTO {
@@ -281,13 +411,7 @@ export async function apiGenerateScenes(payload: {
     callToAction: string;
   };
 }): Promise<GeneratedSceneDTO[]> {
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch('/api/ai/scenes', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  const data = await parseJsonOrThrow<{ scenes: GeneratedSceneDTO[] }>(res);
+  const data = await authedJsonPost<{ scenes: GeneratedSceneDTO[] }>('/api/ai/scenes', payload);
   return data.scenes;
 }
 
@@ -321,13 +445,7 @@ export async function apiGenerateMetadata(payload: {
   location?: string;
   episodeNumber?: number;
 }): Promise<GeneratedMetadataDTO> {
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch('/api/ai/metadata', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  return parseJsonOrThrow<GeneratedMetadataDTO>(res);
+  return authedJsonPost<GeneratedMetadataDTO>('/api/ai/metadata', payload);
 }
 
 let activeAudioElement: HTMLAudioElement | null = null;
@@ -370,20 +488,14 @@ export async function apiSynthesizeVoicePreview(payload: {
   voiceName: string;
   style?: string;
 }): Promise<SynthesizedVoicePreviewResult> {
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch('/api/ai/tts', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ ...payload, format: 'base64' }),
-  });
-  const data = await parseJsonOrThrow<{
+  const data = await authedJsonPost<{
     audioBase64: string;
     mimeType?: string;
     provider?: 'gemini' | 'openai';
     model?: string;
     cached?: boolean;
     fallbackReason?: string;
-  }>(res);
+  }>('/api/ai/tts', { ...payload, format: 'base64' });
   if (!data.audioBase64) {
     throw new Error('Server returned an empty audio preview.');
   }
@@ -579,13 +691,7 @@ export async function apiSynthesizeVoiceTrack(payload: {
   voiceName: string;
   style?: string;
 }): Promise<{ filename: string; url: string; durationSec: number; sizeBytes: number }> {
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch('/api/ai/tts', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ ...payload, saveAsTrack: true }),
-  });
-  return parseJsonOrThrow(res);
+  return authedJsonPost('/api/ai/tts', { ...payload, saveAsTrack: true });
 }
 
 // ---------- Media Uploads ----------
@@ -603,181 +709,120 @@ export interface UploadedSceneVideoDTO {
   url: string;
 }
 
-const SCENE_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks stay safely below 32 MB proxy cap
+const SCENE_UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB chunks upload reliably over proxy & mobile links
 const SCENE_UPLOAD_MAX_BYTES = 250 * 1024 * 1024; // 250 MB max
-
-async function sleepMs(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitForServerWarm(): Promise<void> {
-  try {
-    const res = await fetch('/api/health', { credentials: 'same-origin', cache: 'no-store' });
-    const ct = (res.headers.get('content-type') || '').toLowerCase();
-    if (res.ok && ct.includes('application/json')) return;
-  } catch {
-    // Ignore transient wakeup errors
-  }
-}
 
 async function uploadFetchJsonWithRetry<T>(
   url: string,
   buildInit: (token: string) => RequestInit,
-  maxAttempts = 3,
+  maxAttempts = 5,
 ): Promise<T> {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Please sign in with Google first.');
-  let token = await user.getIdToken();
-  let refreshedToken = false;
-  let lastError: Error | null = null;
-
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      const res = await fetch(url, {
-        credentials: 'same-origin',
-        cache: 'no-store',
-        ...buildInit(token),
-      });
-
-      if (res.status === 401 && !refreshedToken) {
-        refreshedToken = true;
-        token = await user.getIdToken(true);
-        continue;
-      }
-
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      const text = await res.text();
-      let parsed: unknown = null;
-      try {
-        parsed = text ? JSON.parse(text) : {};
-      } catch {
-        const info = describeNonJsonResponse(res.status, contentType, text);
-        lastError = new Error(info.message);
-        if (info.retryable && attempt < maxAttempts) {
-          await sleepMs(1200 * attempt);
-          await waitForServerWarm();
-          continue;
-        }
-        throw lastError;
-      }
-
-      if (res.ok) {
-        return parsed as T;
-      }
-
-      const serverMsg =
-        typeof parsed === 'object' && parsed !== null && 'error' in parsed
-          ? String((parsed as { error: unknown }).error)
-          : `Upload failed (HTTP ${res.status})`;
-      lastError = new Error(serverMsg);
-
-      if (res.status >= 502 && res.status <= 504 && attempt < maxAttempts) {
-        await sleepMs(1200 * attempt);
-        await waitForServerWarm();
-        continue;
-      }
-      throw lastError;
-    } catch (err) {
-      lastError = err instanceof Error ? err : new Error('Network error while uploading video.');
-      const isNetworkErr =
-        err instanceof TypeError || /network|failed to fetch|load failed/i.test(lastError.message);
-      if (isNetworkErr && attempt < maxAttempts) {
-        await sleepMs(1200 * attempt);
-        await waitForServerWarm();
-        continue;
-      }
-      throw lastError;
-    }
-  }
-
-  throw lastError || new Error('Scene video upload failed.');
+  return apiFetchJsonWithRetry<T>(url, buildInit, {
+    maxAttempts,
+    context: 'upload',
+    warmTimeoutMs: 20_000,
+  });
 }
 
 async function uploadSceneVideoChunked(
   file: File,
   onProgress?: (pct: number) => void,
 ): Promise<UploadedSceneVideoDTO> {
-  onProgress?.(4);
-  const initRes = await uploadFetchJsonWithRetry<{
-    uploadId: string;
-    chunkSize: number;
-    totalChunks: number;
-  }>('/api/uploads/scene/init', (token) => ({
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      originalName: file.name || 'scene.mp4',
-      mimeType: file.type || 'video/mp4',
-      totalSize: file.size,
-      chunkSize: SCENE_UPLOAD_CHUNK_BYTES,
-    }),
-  }));
+  const maxSessionAttempts = 2;
 
-  const { uploadId, chunkSize, totalChunks } = initRes;
-  onProgress?.(8);
+  for (let sessionAttempt = 1; sessionAttempt <= maxSessionAttempts; sessionAttempt++) {
+    onProgress?.(4);
+    const initRes = await uploadFetchJsonWithRetry<{
+      uploadId: string;
+      chunkSize: number;
+      totalChunks: number;
+    }>('/api/uploads/scene/init', (token) => ({
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        originalName: file.name || 'scene.mp4',
+        mimeType: file.type || 'video/mp4',
+        totalSize: file.size,
+        chunkSize: SCENE_UPLOAD_CHUNK_BYTES,
+      }),
+    }));
 
-  try {
-    for (let idx = 0; idx < totalChunks; idx++) {
-      const start = idx * chunkSize;
-      const end = Math.min(file.size, start + chunkSize);
-      const slice = file.slice(start, end);
-      const buf = await slice.arrayBuffer();
+    const { uploadId, chunkSize, totalChunks } = initRes;
+    onProgress?.(8);
 
-      const qs = new URLSearchParams({
-        uploadId,
-        chunkIndex: String(idx),
-      }).toString();
+    try {
+      for (let idx = 0; idx < totalChunks; idx++) {
+        const start = idx * chunkSize;
+        const end = Math.min(file.size, start + chunkSize);
+        const slice = file.slice(start, end);
+        const buf = await slice.arrayBuffer();
 
-      await uploadFetchJsonWithRetry<{ ok: boolean; receivedCount: number; totalChunks: number }>(
-        `/api/uploads/scene/chunk?${qs}`,
+        const qs = new URLSearchParams({
+          uploadId,
+          chunkIndex: String(idx),
+        }).toString();
+
+        await uploadFetchJsonWithRetry<{ ok: boolean; receivedCount: number; totalChunks: number }>(
+          `/api/uploads/scene/chunk?${qs}`,
+          (token) => ({
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/octet-stream',
+            },
+            body: buf,
+          }),
+        );
+
+        const pct = Math.min(92, Math.round(8 + ((idx + 1) / totalChunks) * 84));
+        onProgress?.(pct);
+      }
+
+      onProgress?.(95);
+      const completed = await uploadFetchJsonWithRetry<UploadedSceneVideoDTO>(
+        '/api/uploads/scene/complete',
         (token) => ({
           method: 'POST',
           headers: {
             Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/octet-stream',
+            'Content-Type': 'application/json',
           },
-          body: buf,
+          body: JSON.stringify({ uploadId }),
         }),
       );
-
-      const pct = Math.min(92, Math.round(8 + ((idx + 1) / totalChunks) * 84));
-      onProgress?.(pct);
+      onProgress?.(100);
+      return completed;
+    } catch (err) {
+      // Best-effort abort so abandoned partial chunks are cleaned up promptly
+      const user = auth.currentUser;
+      if (user) {
+        user
+          .getIdToken()
+          .then((token) =>
+            fetch(`/api/uploads/scene/${encodeURIComponent(uploadId)}`, {
+              method: 'DELETE',
+              credentials: 'same-origin',
+              headers: { Authorization: `Bearer ${token}` },
+            }),
+          )
+          .catch(() => {});
+      }
+      // If the ephemeral container recycled mid-upload (404 session expired), restart once cleanly
+      const sessionExpired =
+        (err instanceof ApiHttpError && err.status === 404) ||
+        (err instanceof Error && /upload session expired/i.test(err.message));
+      if (sessionExpired && sessionAttempt < maxSessionAttempts) {
+        await waitForServerWarm(16_000);
+        continue;
+      }
+      throw err;
     }
-
-    onProgress?.(95);
-    const completed = await uploadFetchJsonWithRetry<UploadedSceneVideoDTO>(
-      '/api/uploads/scene/complete',
-      (token) => ({
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ uploadId }),
-      }),
-    );
-    onProgress?.(100);
-    return completed;
-  } catch (err) {
-    // Best-effort abort so abandoned partial chunks are cleaned up promptly
-    const user = auth.currentUser;
-    if (user) {
-      user
-        .getIdToken()
-        .then((token) =>
-          fetch(`/api/uploads/scene/${encodeURIComponent(uploadId)}`, {
-            method: 'DELETE',
-            credentials: 'same-origin',
-            headers: { Authorization: `Bearer ${token}` },
-          }),
-        )
-        .catch(() => {});
-    }
-    throw err;
   }
+
+  throw new Error('Scene video upload failed. Please try again.');
 }
 
 export async function apiUploadSceneVideo(
@@ -791,8 +836,8 @@ export async function apiUploadSceneVideo(
     throw new Error('Video file exceeds the 250 MB per-scene limit.');
   }
 
-  // Always use chunked uploads for clips above 4 MB so we stay safely under proxy 32 MB limits
-  // and provide reliable per-chunk progress and automatic retry on server wake-up.
+  // Use chunked uploads for clips above 2 MB for reliable proxy/mobile transfer,
+  // per-chunk progress updates, and automatic retry on server wake-up.
   if (file.size > SCENE_UPLOAD_CHUNK_BYTES) {
     return uploadSceneVideoChunked(file, onProgress);
   }
@@ -816,7 +861,7 @@ export async function apiUploadSceneVideo(
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
     // If multipart form upload was blocked by a proxy size/content-type quirk, retry via raw chunked upload
-    if (/size limit|html instead of json|waking up/i.test(msg)) {
+    if (/size limit|html instead of json|waking up|restarted briefly/i.test(msg)) {
       return uploadSceneVideoChunked(file, onProgress);
     }
     throw err;
@@ -831,15 +876,15 @@ export async function apiUploadAudio(file: File): Promise<{
   durationSec: number;
   url: string;
 }> {
-  const headers = await getAuthHeaders();
-  const form = new FormData();
-  form.append('audio', file);
-  const res = await fetch('/api/uploads/audio', {
-    method: 'POST',
-    headers,
-    body: form,
+  return uploadFetchJsonWithRetry('/api/uploads/audio', (token) => {
+    const form = new FormData();
+    form.append('audio', file);
+    return {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+    };
   });
-  return parseJsonOrThrow(res);
 }
 
 export async function apiUploadThumbnail(file: File): Promise<{
@@ -852,15 +897,15 @@ export async function apiUploadThumbnail(file: File): Promise<{
   exceedsYouTube2Mb: boolean;
   url: string;
 }> {
-  const headers = await getAuthHeaders();
-  const form = new FormData();
-  form.append('thumbnail', file);
-  const res = await fetch('/api/uploads/thumbnail', {
-    method: 'POST',
-    headers,
-    body: form,
+  return uploadFetchJsonWithRetry('/api/uploads/thumbnail', (token) => {
+    const form = new FormData();
+    form.append('thumbnail', file);
+    return {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+    };
   });
-  return parseJsonOrThrow(res);
 }
 
 // ---------- FFmpeg Rendering ----------
@@ -905,46 +950,37 @@ export async function apiStartRender(payload: {
   narrationVolume: number;
   normalizeAudio: boolean;
 }): Promise<RenderJobDTO> {
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch('/api/video/render', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  return parseJsonOrThrow<RenderJobDTO>(res);
+  return authedJsonPost<RenderJobDTO>('/api/video/render', payload);
 }
 
 export async function apiGetRenderJob(jobId: string): Promise<RenderJobDTO> {
-  const headers = await getAuthHeaders();
-  const res = await fetch(`/api/video/render/${encodeURIComponent(jobId)}`, { headers });
-  return parseJsonOrThrow<RenderJobDTO>(res);
+  return authedGet<RenderJobDTO>(`/api/video/render/${encodeURIComponent(jobId)}`);
 }
 
 // ---------- YouTube OAuth & Data API v3 ----------
 
 export async function apiGetYouTubeStatus(expectedHandle: string): Promise<YouTubeStatusResponse> {
-  const headers = await getAuthHeaders();
-  const res = await fetch(
+  return authedGet<YouTubeStatusResponse>(
     `/api/youtube/status?expectedHandle=${encodeURIComponent(expectedHandle)}`,
-    { headers, credentials: 'same-origin', cache: 'no-store' },
   );
-  return parseJsonOrThrow<YouTubeStatusResponse>(res);
 }
 
 export async function apiGetYouTubeAuthUrl(expectedHandle: string): Promise<string> {
-  const headers = await getAuthHeaders();
-  const res = await fetch(
+  const data = await authedGet<{ url: string }>(
     `/api/youtube/auth-url?expectedHandle=${encodeURIComponent(expectedHandle)}`,
-    { headers },
   );
-  const data = await parseJsonOrThrow<{ url: string }>(res);
   return data.url;
 }
 
 export async function apiDisconnectYouTube(): Promise<void> {
-  const headers = await getAuthHeaders();
-  const res = await fetch('/api/youtube/disconnect', { method: 'POST', headers });
-  await parseJsonOrThrow(res);
+  await apiFetchJsonWithRetry(
+    '/api/youtube/disconnect',
+    (token) => ({
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    }),
+    { maxAttempts: 3, context: 'request' },
+  );
 }
 
 export interface YouTubeUploadJobDTO {
@@ -980,25 +1016,22 @@ export async function apiStartYouTubeUpload(payload: {
   privacyStatus: 'private' | 'unlisted' | 'public';
   scheduledAtUtc?: string;
 }): Promise<YouTubeUploadJobDTO> {
-  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch('/api/youtube/upload', {
-    method: 'POST',
-    headers,
-    credentials: 'same-origin',
-    cache: 'no-store',
-    body: JSON.stringify(payload),
-  });
-  return parseJsonOrThrow<YouTubeUploadJobDTO>(res);
+  return apiFetchJsonWithRetry<YouTubeUploadJobDTO>(
+    '/api/youtube/upload',
+    (token) => ({
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    }),
+    { maxAttempts: 4, context: 'upload', warmTimeoutMs: 20_000 },
+  );
 }
 
 export async function apiGetYouTubeUploadJob(jobId: string): Promise<YouTubeUploadJobDTO> {
-  const headers = await getAuthHeaders();
-  const res = await fetch(`/api/youtube/upload/${encodeURIComponent(jobId)}`, {
-    headers,
-    credentials: 'same-origin',
-    cache: 'no-store',
-  });
-  return parseJsonOrThrow<YouTubeUploadJobDTO>(res);
+  return authedGet<YouTubeUploadJobDTO>(`/api/youtube/upload/${encodeURIComponent(jobId)}`);
 }
 
 export async function apiCheckYouTubeVideoStatus(videoId: string): Promise<{
@@ -1009,7 +1042,58 @@ export async function apiCheckYouTubeVideoStatus(videoId: string): Promise<{
   processingStatus: string;
   failureReason?: string;
 }> {
-  const headers = await getAuthHeaders();
-  const res = await fetch(`/api/youtube/video-status/${encodeURIComponent(videoId)}`, { headers });
-  return parseJsonOrThrow(res);
+  return authedGet(`/api/youtube/video-status/${encodeURIComponent(videoId)}`);
+}
+
+// ---------- Standalone YouTube Shorts (<=20s, isolated from episode continuity) ----------
+
+export interface GeneratedShortScriptDTO {
+  title: string;
+  hook: string;
+  fullScript: string;
+  punchline: string;
+  estimatedDurationSec: number;
+  seoTitle: string;
+  description: string;
+  tags: string[];
+  hashtags: string[];
+  clips: Array<{
+    clipNumber: number;
+    title: string;
+    startSec: number;
+    endSec: number;
+    durationSec: number;
+    speaker: string;
+    voicePreset: string;
+    dialogue: string;
+    visualAction: string;
+    videoPrompt: string;
+  }>;
+}
+
+export async function apiGenerateShortScript(payload: {
+  topic?: string;
+  vibe?: string;
+  language: StoryLanguage;
+  targetDurationSec: number;
+  voiceJ: string;
+  voiceJK: string;
+  channelHandle?: string;
+}): Promise<GeneratedShortScriptDTO> {
+  return authedJsonPost<GeneratedShortScriptDTO>('/api/ai/short-script', payload);
+}
+
+export async function apiPromoteShortRender(payload: {
+  shortId: string;
+  sceneFilename: string;
+}): Promise<{
+  filename: string;
+  url: string;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  sizeBytes: number;
+}> {
+  return authedJsonPost('/api/shorts/promote-render', payload);
 }

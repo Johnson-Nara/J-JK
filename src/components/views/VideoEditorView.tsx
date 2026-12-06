@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  CheckCheck,
   CheckCircle2,
   Download,
   Film,
@@ -30,6 +31,20 @@ import { planSceneDeduplication } from '@/lib/sceneDedup';
 import { formatBytes, formatSeconds } from '@/lib/utils';
 import type { StoryWorkspaceBundle } from '@/types/studio';
 
+function snapFpsPreset(raw?: number): 24 | 30 | 60 {
+  if (!raw || !Number.isFinite(raw)) return 30;
+  if (raw <= 26) return 24;
+  if (raw >= 45) return 60;
+  return 30;
+}
+
+interface AudioTrackState {
+  filename: string;
+  name: string;
+  duration: number;
+  url?: string;
+}
+
 interface VideoEditorViewProps {
   workspace: StoryWorkspaceBundle | null;
   mediaUrls: Record<string, { url: string; exists: boolean }>;
@@ -37,8 +52,13 @@ interface VideoEditorViewProps {
   renderProgress: number;
   renderStage: string;
   renderError: string | null;
+  uploadingSceneId?: string | null;
+  uploadProgress?: number;
   deduplicatingScenes?: boolean;
   onDeduplicateScenes?: () => Promise<void>;
+  onUploadSceneVideo?: (sceneId: string, file: File) => Promise<void>;
+  onBatchUploadSceneVideos?: (files: FileList) => Promise<void>;
+  onApproveAllSceneVideos?: () => Promise<void>;
   onUpdateClipControls: (
     sceneId: string,
     updates: { trimStartSec?: number; trimEndSec?: number; volume?: number },
@@ -57,6 +77,7 @@ interface VideoEditorViewProps {
     narrationFilename?: string;
     narrationVolume: number;
     normalizeAudio: boolean;
+    allowPartial?: boolean;
   }) => Promise<void>;
   onOpenApprovalModal: () => void;
   onGoToScenes: () => void;
@@ -70,8 +91,13 @@ export function VideoEditorView({
   renderProgress,
   renderStage,
   renderError,
+  uploadingSceneId = null,
+  uploadProgress = 0,
   deduplicatingScenes = false,
   onDeduplicateScenes,
+  onUploadSceneVideo,
+  onBatchUploadSceneVideos,
+  onApproveAllSceneVideos,
   onUpdateClipControls,
   onStartRender,
   onOpenApprovalModal,
@@ -81,7 +107,7 @@ export function VideoEditorView({
   const [resolutionPreset, setResolutionPreset] = useState<'1920x1080' | '1280x720' | '1080x1920'>(
     workspace?.finalVideo?.resolutionPreset || '1920x1080',
   );
-  const [fps, setFps] = useState<number>(workspace?.finalVideo?.fps || 30);
+  const [fps, setFps] = useState<24 | 30 | 60>(() => snapFpsPreset(workspace?.finalVideo?.fps));
   const [transition, setTransition] = useState<'none' | 'fade' | 'dissolve' | 'wipeleft'>(
     workspace?.finalVideo?.transition || 'fade',
   );
@@ -90,12 +116,7 @@ export function VideoEditorView({
     workspace?.finalVideo?.normalizeAudio ?? true,
   );
 
-  const [bgmTrack, setBgmTrack] = useState<{
-    filename: string;
-    name: string;
-    duration: number;
-    url?: string;
-  } | null>(
+  const [bgmTrack, setBgmTrack] = useState<AudioTrackState | null>(
     workspace?.finalVideo?.bgmFilename
       ? {
           filename: workspace.finalVideo.bgmFilename,
@@ -107,12 +128,7 @@ export function VideoEditorView({
   );
   const [bgmVolume, setBgmVolume] = useState<number>(workspace?.finalVideo?.bgmVolume ?? 0.2);
 
-  const [sfxTrack, setSfxTrack] = useState<{
-    filename: string;
-    name: string;
-    duration: number;
-    url?: string;
-  } | null>(
+  const [sfxTrack, setSfxTrack] = useState<AudioTrackState | null>(
     workspace?.finalVideo?.sfxFilename
       ? {
           filename: workspace.finalVideo.sfxFilename,
@@ -124,15 +140,55 @@ export function VideoEditorView({
   );
   const [sfxVolume, setSfxVolume] = useState<number>(workspace?.finalVideo?.sfxVolume ?? 0.65);
 
-  const [narrationTrack, setNarrationTrack] = useState<{
-    filename: string;
-    name: string;
-    duration: number;
-    url?: string;
-  } | null>(null);
+  const [narrationTrack, setNarrationTrack] = useState<AudioTrackState | null>(null);
   const [narrationVolume, setNarrationVolume] = useState<number>(1.0);
   const [uploadingAudioType, setUploadingAudioType] = useState<'bgm' | 'sfx' | 'narration' | null>(null);
   const [generatingNarration, setGeneratingNarration] = useState(false);
+  const [approvingAll, setApprovingAll] = useState(false);
+  const [videoReloadNonce, setVideoReloadNonce] = useState(0);
+  const [videoLoadError, setVideoLoadError] = useState(false);
+
+  const activeStoryId = workspace?.story.id ?? '';
+  const finalMediaUrl = workspace?.finalVideo?.filename
+    ? mediaUrls[`renders/${workspace.finalVideo.filename}`]?.url
+    : undefined;
+
+  useEffect(() => {
+    setVideoLoadError(false);
+  }, [finalMediaUrl, activeStoryId]);
+
+  // Sync editor specifications and audio references when switching stories
+  useEffect(() => {
+    const fv = workspace?.finalVideo;
+    setResolutionPreset(fv?.resolutionPreset || '1920x1080');
+    setFps(snapFpsPreset(fv?.fps));
+    setTransition(fv?.transition || 'fade');
+    setNormalizeAudio(fv?.normalizeAudio ?? true);
+    setBgmVolume(fv?.bgmVolume ?? 0.2);
+    setSfxVolume(fv?.sfxVolume ?? 0.65);
+    setBgmTrack(
+      fv?.bgmFilename
+        ? {
+            filename: fv.bgmFilename,
+            name: fv.bgmOriginalName || fv.bgmFilename,
+            duration: 0,
+            url: mediaUrls[`audio/${fv.bgmFilename}`]?.url,
+          }
+        : null,
+    );
+    setSfxTrack(
+      fv?.sfxFilename
+        ? {
+            filename: fv.sfxFilename,
+            name: fv.sfxOriginalName || fv.sfxFilename,
+            duration: 0,
+            url: mediaUrls[`audio/${fv.sfxFilename}`]?.url,
+          }
+        : null,
+    );
+    setNarrationTrack(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeStoryId]);
 
   if (!workspace) {
     return (
@@ -150,25 +206,48 @@ export function VideoEditorView({
 
   const { story, scenes, sceneVideos, finalVideo } = workspace;
 
-  const missingScenes = scenes.filter((sc) => {
+  const liveUploadedScenes = scenes.filter((sc) => {
     const vid = sceneVideos[sc.id];
-    if (!vid) return true;
+    if (!vid?.filename) return false;
     const entry = mediaUrls[`scenes/${vid.filename}`];
-    return entry ? !entry.exists : false;
+    return entry ? entry.exists : true;
   });
-  const unapprovedScenes = scenes.filter((sc) => sceneVideos[sc.id] && !sceneVideos[sc.id].approved);
-  const canRender = scenes.length > 0 && missingScenes.length === 0 && unapprovedScenes.length === 0;
 
-  // Calculate trimmed output duration estimate
-  const rawClipSum = scenes.reduce((sum, sc) => {
+  const expiredOnDiskScenes = scenes.filter((sc) => {
+    const vid = sceneVideos[sc.id];
+    if (!vid?.filename) return false;
+    const entry = mediaUrls[`scenes/${vid.filename}`];
+    return Boolean(entry && !entry.exists);
+  });
+
+  const neverUploadedScenes = scenes.filter((sc) => !sceneVideos[sc.id]);
+  const missingScenes = scenes.filter((sc) => !liveUploadedScenes.some((ls) => ls.id === sc.id));
+  const unapprovedLiveScenes = liveUploadedScenes.filter((sc) => !sceneVideos[sc.id]?.approved);
+
+  // Unlock rendering whenever at least one uploaded scene clip exists on the server.
+  // Users can still approve individual clips or review & click final APPROVE after rendering.
+  const canRender = liveUploadedScenes.length > 0;
+  const isPartialRender = canRender && missingScenes.length > 0;
+  const isUploadingAny = Boolean(uploadingSceneId);
+
+  const bgmMedia = bgmTrack ? mediaUrls[`audio/${bgmTrack.filename}`] : undefined;
+  const bgmExpired = Boolean(bgmTrack && bgmMedia && !bgmMedia.exists);
+  const bgmPlayUrl = bgmTrack ? (bgmMedia?.exists ? bgmMedia.url : bgmTrack.url) : undefined;
+
+  const sfxMedia = sfxTrack ? mediaUrls[`audio/${sfxTrack.filename}`] : undefined;
+  const sfxExpired = Boolean(sfxTrack && sfxMedia && !sfxMedia.exists);
+  const sfxPlayUrl = sfxTrack ? (sfxMedia?.exists ? sfxMedia.url : sfxTrack.url) : undefined;
+
+  // Calculate trimmed output duration estimate for the live clips that will actually be merged
+  const rawClipSum = liveUploadedScenes.reduce((sum, sc) => {
     const vid = sceneVideos[sc.id];
     if (!vid) return sum;
     const end = vid.trimEndSec > vid.trimStartSec ? vid.trimEndSec : vid.durationSec;
     return sum + Math.max(0.25, end - vid.trimStartSec);
   }, 0);
   const overlapLoss =
-    transition !== 'none' && scenes.length > 1
-      ? Math.max(0, (scenes.length - 1) * transitionDurationSec)
+    transition !== 'none' && liveUploadedScenes.length > 1
+      ? Math.max(0, (liveUploadedScenes.length - 1) * transitionDurationSec)
       : 0;
   const estimatedOutputDuration = Math.max(0, Math.round((rawClipSum - overlapLoss) * 10) / 10);
   const maxAllowedDuration = Math.max(story.targetDurationSec + 15, story.targetDurationSec <= 40 ? 42 : 360);
@@ -232,9 +311,23 @@ export function VideoEditorView({
     }
   };
 
+  const handleApproveAllClick = async () => {
+    if (!onApproveAllSceneVideos) return;
+    setApprovingAll(true);
+    try {
+      await onApproveAllSceneVideos();
+    } finally {
+      setApprovingAll(false);
+    }
+  };
+
   const handleRenderClick = async () => {
     if (!canRender) {
-      toast.error('Upload and approve a video clip for every scene before rendering.');
+      toast.error(
+        expiredOnDiskScenes.length > 0
+          ? 'Your uploaded scene videos cleared after a server restart. Please re-upload your clips first.'
+          : 'Upload at least one scene video before rendering.',
+      );
       return;
     }
     await onStartRender({
@@ -242,16 +335,26 @@ export function VideoEditorView({
       fps,
       transition,
       transitionDurationSec,
-      bgmFilename: bgmTrack?.filename,
-      bgmOriginalName: bgmTrack?.name,
+      bgmFilename: bgmExpired ? undefined : bgmTrack?.filename,
+      bgmOriginalName: bgmExpired ? undefined : bgmTrack?.name,
       bgmVolume,
-      sfxFilename: sfxTrack?.filename,
-      sfxOriginalName: sfxTrack?.name,
+      sfxFilename: sfxExpired ? undefined : sfxTrack?.filename,
+      sfxOriginalName: sfxExpired ? undefined : sfxTrack?.name,
       sfxVolume,
       narrationFilename: narrationTrack?.filename,
       narrationVolume,
       normalizeAudio,
+      allowPartial: isPartialRender,
     });
+  };
+
+  const formatSceneNumbers = (list: typeof scenes) => {
+    if (list.length <= 12) return list.map((s) => `#${s.sceneNumber}`).join(', ');
+    const shown = list
+      .slice(0, 10)
+      .map((s) => `#${s.sceneNumber}`)
+      .join(', ');
+    return `${shown} (+${list.length - 10} more)`;
   };
 
   return (
@@ -266,7 +369,7 @@ export function VideoEditorView({
             <span className="font-medium text-foreground">{story.title}</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums">
-              {scenes.length - missingScenes.length}/{scenes.length} clips ready
+              {liveUploadedScenes.length}/{scenes.length} clips ready
             </span>
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums">Target {story.targetDurationSec}s</span>
@@ -276,6 +379,25 @@ export function VideoEditorView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onBatchUploadSceneVideos && scenes.length > 0 && (
+            <label className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-border bg-white px-3 text-xs font-medium text-foreground hover:bg-muted/60 transition-colors cursor-pointer">
+              <Upload className="h-3.5 w-3.5 text-primary" />
+              {isUploadingAny ? `Uploading (${uploadProgress}%)...` : 'Batch Upload Clips'}
+              <input
+                type="file"
+                accept="video/*,.mp4,.mov,.webm,.mkv"
+                multiple
+                disabled={isUploadingAny || rendering}
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    void onBatchUploadSceneVideos(e.target.files);
+                  }
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          )}
           <Button variant="outline" size="sm" onClick={onGoToScenes}>
             Back to Scenes
           </Button>
@@ -288,33 +410,96 @@ export function VideoEditorView({
         </div>
       </div>
 
-      {/* Missing Scene Blocker Warning */}
-      {!canRender && (
+      {/* Scene Availability Banner */}
+      {scenes.length === 0 ? (
+        <Card className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-amber-50/60 border-amber-200">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" />
+            <div className="text-xs space-y-1">
+              <p className="font-semibold text-amber-950 text-sm">No scenes available yet</p>
+              <p className="text-amber-900">
+                Approve your script and generate scene prompts first, then upload your Google Flow video clips.
+              </p>
+            </div>
+          </div>
+          <Button variant="outline" size="sm" onClick={onGoToScenes} className="shrink-0">
+            Go to Script &amp; Scenes
+          </Button>
+        </Card>
+      ) : missingScenes.length > 0 ? (
         <Card className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-amber-50/60 border-amber-200">
           <div className="flex items-start gap-3">
             <AlertTriangle className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" />
             <div className="text-xs space-y-1">
               <p className="font-semibold text-amber-950 text-sm">
-                Final rendering is locked until all scenes have an approved video clip
+                {liveUploadedScenes.length === 0
+                  ? expiredOnDiskScenes.length > 0
+                    ? 'Previously uploaded scene files expired after a server restart'
+                    : 'Upload scene videos to create your final MP4'
+                  : `${liveUploadedScenes.length} of ${scenes.length} scene clips ready — you can render now or upload the rest`}
               </p>
-              <p className="text-amber-900">
-                {scenes.length === 0
-                  ? 'Approve your script and generate scene prompts first.'
-                  : missingScenes.length > 0
-                    ? `Missing uploaded video for scene${missingScenes.length > 1 ? 's' : ''}: ${missingScenes
-                        .map((s) => `#${s.sceneNumber}`)
-                        .join(', ')}.`
-                    : `Please mark uploaded clip${unapprovedScenes.length > 1 ? 's' : ''} as approved: ${unapprovedScenes
-                        .map((s) => `#${s.sceneNumber}`)
-                        .join(', ')}.`}
-              </p>
+              {expiredOnDiskScenes.length > 0 && (
+                <p className="text-amber-900">
+                  Needs re-upload ({expiredOnDiskScenes.length}): {formatSceneNumbers(expiredOnDiskScenes)}.
+                  Local preview storage clears when the server goes idle.
+                </p>
+              )}
+              {neverUploadedScenes.length > 0 && (
+                <p className="text-amber-900">
+                  Not uploaded yet ({neverUploadedScenes.length}): {formatSceneNumbers(neverUploadedScenes)}.
+                </p>
+              )}
             </div>
           </div>
-          <Button variant="outline" size="sm" onClick={onGoToScenes} className="shrink-0">
-            Upload Missing Scenes
-          </Button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onBatchUploadSceneVideos && (
+              <label className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground hover:bg-primary/90 transition-colors cursor-pointer">
+                <Upload className="h-3.5 w-3.5" />
+                {expiredOnDiskScenes.length > 0 ? 'Re-upload Clips' : 'Upload Clips'}
+                <input
+                  type="file"
+                  accept="video/*,.mp4,.mov,.webm,.mkv"
+                  multiple
+                  disabled={isUploadingAny || rendering}
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files && e.target.files.length > 0) {
+                      void onBatchUploadSceneVideos(e.target.files);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            )}
+            <Button variant="outline" size="sm" onClick={onGoToScenes}>
+              Open Scenes
+            </Button>
+          </div>
         </Card>
-      )}
+      ) : unapprovedLiveScenes.length > 0 ? (
+        <Card className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#F6F5FF] border-[#DDD8FE]">
+          <div className="flex items-start gap-3">
+            <CheckCircle2 className="h-4.5 w-4.5 text-primary shrink-0 mt-0.5" />
+            <p className="text-xs text-foreground">
+              All <span className="font-mono font-semibold">{scenes.length}</span> scene videos are uploaded
+              and ready to merge ({unapprovedLiveScenes.length} not yet ticked approved — you can render
+              right away or mark all approved in one click).
+            </p>
+          </div>
+          {onApproveAllSceneVideos && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void handleApproveAllClick()}
+              disabled={approvingAll || rendering}
+              className="shrink-0"
+            >
+              <CheckCheck className="h-3.5 w-3.5" />
+              {approvingAll ? 'Approving...' : 'Approve All Clips'}
+            </Button>
+          )}
+        </Card>
+      ) : null}
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* Left: Final Preview & Render Action */}
@@ -351,14 +536,42 @@ export function VideoEditorView({
               )}
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="aspect-video w-full overflow-hidden rounded-lg border border-border bg-[#0F1117] flex items-center justify-center">
+              <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-border bg-[#0F1117] flex items-center justify-center">
                 {hasLiveFinalVideo && finalMedia?.url ? (
-                  <video
-                    key={finalMedia.url}
-                    src={finalMedia.url}
-                    controls
-                    className="h-full w-full object-contain"
-                  />
+                  <>
+                    <video
+                      key={`${finalMedia.url}_${videoReloadNonce}`}
+                      src={finalMedia.url}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      onLoadedMetadata={() => setVideoLoadError(false)}
+                      onError={() => setVideoLoadError(true)}
+                      className="h-full w-full object-contain"
+                    />
+                    {videoLoadError && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#0F1117]/90 px-6 text-center">
+                        <p className="text-sm font-medium text-white">
+                          Video stream paused or interrupted
+                        </p>
+                        <p className="text-xs text-slate-300 max-w-sm">
+                          Click Reload Preview to reconnect streaming, or use Download MP4 below.
+                        </p>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setVideoLoadError(false);
+                            setVideoReloadNonce((n) => n + 1);
+                          }}
+                          className="bg-white text-foreground hover:bg-slate-100"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          Reload Preview
+                        </Button>
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <div className="text-center px-6 text-slate-300 space-y-2">
                     <Film className="h-8 w-8 mx-auto text-slate-400" />
@@ -378,12 +591,12 @@ export function VideoEditorView({
               {/* Rendering Progress */}
               {rendering && (
                 <div className="space-y-2 rounded-lg border border-border bg-[#FAFAFC] p-4">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-foreground flex items-center gap-2">
-                      <RefreshCw className="h-3.5 w-3.5 animate-spin text-primary" />
-                      {renderStage || 'Rendering with FFmpeg...'}
+                  <div className="flex items-center justify-between text-xs gap-2">
+                    <span className="font-medium text-foreground flex items-center gap-2 min-w-0 truncate">
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin text-primary shrink-0" />
+                      <span className="truncate">{renderStage || 'Rendering with FFmpeg...'}</span>
                     </span>
-                    <span className="font-mono tabular-nums font-semibold text-primary">
+                    <span className="font-mono tabular-nums font-semibold text-primary shrink-0">
                       {renderProgress}%
                     </span>
                   </div>
@@ -397,7 +610,7 @@ export function VideoEditorView({
                   className="rounded-lg border border-red-200 bg-red-50 p-4 text-xs text-red-900 space-y-1"
                   role="alert"
                 >
-                  <p className="font-semibold">FFmpeg Render Error</p>
+                  <p className="font-semibold">Video Render Notice</p>
                   <pre className="font-mono text-[11px] whitespace-pre-wrap break-words">
                     {renderError || finalVideo?.errorMessage}
                   </pre>
@@ -441,6 +654,10 @@ export function VideoEditorView({
                   <span className="text-red-700 font-medium">
                     Exceeds target ({formatSeconds(story.targetDurationSec)}) — trim clips below
                   </span>
+                ) : isPartialRender ? (
+                  <span className="text-amber-700 font-medium">
+                    Merging {liveUploadedScenes.length} of {scenes.length} clips
+                  </span>
                 ) : durationDelta > (story.targetDurationSec > 60 ? 20 : 6) && estimatedOutputDuration > 0 ? (
                   <span className="text-amber-700 font-medium">
                     Differs from target by {durationDelta.toFixed(1)}s
@@ -454,13 +671,15 @@ export function VideoEditorView({
                 <Button
                   size="lg"
                   onClick={() => void handleRenderClick()}
-                  disabled={!canRender || rendering}
+                  disabled={!canRender || rendering || isUploadingAny}
                   className="flex-1 min-w-[260px]"
                 >
                   <Film className="h-4 w-4" />
                   {rendering
                     ? `Rendering (${renderProgress}%)...`
-                    : 'CREATE VIDEO FROM UPLOADED SCENE VIDEOS'}
+                    : isPartialRender
+                      ? `CREATE VIDEO FROM ${liveUploadedScenes.length}/${scenes.length} UPLOADED SCENES`
+                      : 'CREATE VIDEO FROM UPLOADED SCENE VIDEOS'}
                 </Button>
                 {hasLiveFinalVideo && (
                   <Button
@@ -477,14 +696,14 @@ export function VideoEditorView({
             </CardContent>
           </Card>
 
-          {/* Ordered Scene Timeline: Per-Scene Trim & Volume */}
+          {/* Ordered Scene Timeline: Per-Scene Trim, Volume & Quick Re-upload */}
           <Card>
             <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <CardTitle>Scene Timeline — Trimming &amp; Clip Volume</CardTitle>
                 <CardDescription>
-                  Scenes are merged in exact numeric order. Adjust start/end trim points or clip audio
-                  gain before rendering.
+                  Scenes are merged in exact numeric order. Adjust start/end trim points, clip audio
+                  gain, or upload missing clips right here before rendering.
                 </CardDescription>
               </div>
               {(() => {
@@ -515,6 +734,9 @@ export function VideoEditorView({
                 <div className="divide-y divide-border border-t border-border">
                   {scenes.map((sc) => {
                     const vid = sceneVideos[sc.id];
+                    const mediaEntry = vid ? mediaUrls[`scenes/${vid.filename}`] : undefined;
+                    const isExpired = Boolean(vid && mediaEntry && !mediaEntry.exists);
+                    const isUploadingThis = uploadingSceneId === sc.id;
                     return (
                       <div key={sc.id} className="px-6 py-4 space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -526,23 +748,53 @@ export function VideoEditorView({
                               {sc.title}
                             </span>
                           </div>
-                          {vid ? (
-                            <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                              {vid.width}×{vid.height} · {vid.durationSec.toFixed(1)}s source
-                              {!vid.hasAudio ? ' · silent' : ''}
-                            </span>
-                          ) : (
-                            <StatusText label="Missing Video" tone="amber" />
-                          )}
+                          <div className="flex items-center gap-3 shrink-0">
+                            {vid && !isExpired ? (
+                              <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                                {vid.width}×{vid.height} · {vid.durationSec.toFixed(1)}s source
+                                {!vid.hasAudio ? ' · silent' : ''}
+                              </span>
+                            ) : isExpired ? (
+                              <StatusText label="Re-upload Needed" tone="amber" />
+                            ) : (
+                              <StatusText label="Missing Video" tone="amber" />
+                            )}
+                            {onUploadSceneVideo && (
+                              <label className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline cursor-pointer">
+                                <Upload className="h-3 w-3" />
+                                {isUploadingThis
+                                  ? `${uploadProgress}%`
+                                  : isExpired
+                                    ? 'Re-upload'
+                                    : vid
+                                      ? 'Replace'
+                                      : 'Upload'}
+                                <input
+                                  type="file"
+                                  accept="video/*,.mp4,.mov,.webm,.mkv"
+                                  disabled={isUploadingAny || rendering}
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (f) void onUploadSceneVideo(sc.id, f);
+                                    e.target.value = '';
+                                  }}
+                                />
+                              </label>
+                            )}
+                          </div>
                         </div>
 
-                        {vid && (
+                        {isUploadingThis && <Progress value={uploadProgress} />}
+
+                        {vid && !isExpired && (
                           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
                             <div className="space-y-1">
                               <Label className="text-[11px] text-muted-foreground">
                                 Trim start (sec)
                               </Label>
                               <Input
+                                key={`${vid.filename}_s_${vid.trimStartSec}`}
                                 type="number"
                                 step={0.1}
                                 min={0}
@@ -565,6 +817,7 @@ export function VideoEditorView({
                                 Trim end (sec)
                               </Label>
                               <Input
+                                key={`${vid.filename}_e_${vid.trimEndSec || vid.durationSec}`}
                                 type="number"
                                 step={0.1}
                                 min={0.3}
@@ -648,7 +901,10 @@ export function VideoEditorView({
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <Label>Frame rate</Label>
-                  <Select value={String(fps)} onValueChange={(v) => setFps(Number(v))}>
+                  <Select
+                    value={String(fps)}
+                    onValueChange={(v) => setFps(snapFpsPreset(Number(v)))}
+                  >
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
@@ -755,8 +1011,14 @@ export function VideoEditorView({
                 {bgmTrack ? (
                   <div className="space-y-2">
                     <p className="text-xs text-muted-foreground truncate">{bgmTrack.name}</p>
-                    {bgmTrack.url && (
-                      <audio src={bgmTrack.url} controls preload="metadata" className="h-8 w-full" />
+                    {bgmExpired ? (
+                      <p className="text-[11px] text-amber-700">
+                        Previous audio file expired after a server restart — remove and re-upload to include it.
+                      </p>
+                    ) : (
+                      bgmPlayUrl && (
+                        <audio src={bgmPlayUrl} controls preload="metadata" className="h-8 w-full" />
+                      )
                     )}
                     <div className="flex items-center justify-between text-[11px] text-muted-foreground">
                       <span>Music level (auto-looped to video length)</span>
@@ -815,8 +1077,14 @@ export function VideoEditorView({
                 {sfxTrack ? (
                   <div className="space-y-2">
                     <p className="text-xs text-muted-foreground truncate">{sfxTrack.name}</p>
-                    {sfxTrack.url && (
-                      <audio src={sfxTrack.url} controls preload="metadata" className="h-8 w-full" />
+                    {sfxExpired ? (
+                      <p className="text-[11px] text-amber-700">
+                        Previous SFX file expired after a server restart — remove and re-upload to include it.
+                      </p>
+                    ) : (
+                      sfxPlayUrl && (
+                        <audio src={sfxPlayUrl} controls preload="metadata" className="h-8 w-full" />
+                      )
                     )}
                     <div className="flex items-center justify-between text-[11px] text-muted-foreground">
                       <span>SFX level</span>

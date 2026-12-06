@@ -9,6 +9,7 @@ import {
   LogOut,
   Menu,
   Settings,
+  Smartphone,
   Tags,
   X,
 } from 'lucide-react';
@@ -30,11 +31,13 @@ import { MetadataView } from '@/components/views/MetadataView';
 import { ScheduleView } from '@/components/views/ScheduleView';
 import { HistoryView } from '@/components/views/HistoryView';
 import { SettingsView } from '@/components/views/SettingsView';
+import { YouTubeShortsView } from '@/components/views/YouTubeShortsView';
 import { ApprovalModal } from '@/components/views/ApprovalModal';
 import { auth, signInWithGoogleAccount, signOutGoogleAccount } from '@/lib/firebase';
 import {
   addSingleScene,
   approveFinalVideoDoc,
+  approveSceneVideosBatch,
   createStory,
   createYouTubeUploadRecord,
   deleteSceneDoc,
@@ -87,10 +90,13 @@ import {
   signMediaUrls,
   type YouTubeUploadJobDTO,
 } from '@/lib/api';
+import { sanitizeClientFlowPrompt } from '@/lib/flowClipRules';
 import { planSceneDeduplication } from '@/lib/sceneDedup';
 import {
   DEFAULT_TARGET_HANDLE,
   MANDATORY_PROMPT_HEADER,
+  MAX_EPISODE_CLIPS,
+  MAX_FLOW_CLIP_SECONDS,
   type AIProvider,
   type CharacterDoc,
   type FinalVideoDoc,
@@ -112,6 +118,7 @@ import {
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'studio', label: 'Studio', icon: LayoutDashboard },
+  { id: 'shorts', label: 'YouTube Shorts', icon: Smartphone },
   { id: 'script-scenes', label: 'Script & Scenes', icon: FileText },
   { id: 'video-editor', label: 'Video Editor', icon: Film },
   { id: 'metadata', label: 'YouTube Metadata', icon: Tags },
@@ -367,12 +374,11 @@ export function App() {
     [],
   );
 
-  const openWorkspaceForStory = useCallback(
-    async (uid: string, story: StoryDoc): Promise<StoryWorkspaceBundle> => {
-      setActiveStoryId(story.id);
-      const bundle = await loadStoryWorkspace(uid, story);
-      setWorkspace(bundle);
+  const workspaceRef = useRef<StoryWorkspaceBundle | null>(null);
+  workspaceRef.current = workspace;
 
+  const refreshWorkspaceMediaUrls = useCallback(
+    async (bundle: StoryWorkspaceBundle): Promise<Record<string, { url: string; exists: boolean }>> => {
       const toSign: Array<{ folder: 'scenes' | 'audio' | 'thumbnails' | 'renders'; filename: string }> = [];
       for (const sv of Object.values(bundle.sceneVideos)) {
         if (sv.filename) toSign.push({ folder: 'scenes', filename: sv.filename });
@@ -380,18 +386,42 @@ export function App() {
       if (bundle.finalVideo?.filename) {
         toSign.push({ folder: 'renders', filename: bundle.finalVideo.filename });
       }
+      if (bundle.finalVideo?.bgmFilename) {
+        toSign.push({ folder: 'audio', filename: bundle.finalVideo.bgmFilename });
+      }
+      if (bundle.finalVideo?.sfxFilename) {
+        toSign.push({ folder: 'audio', filename: bundle.finalVideo.sfxFilename });
+      }
       if (bundle.thumbnail?.filename) {
         toSign.push({ folder: 'thumbnails', filename: bundle.thumbnail.filename });
       }
-      let signedMap: Record<string, { url: string; exists: boolean }> = {};
-      if (toSign.length > 0) {
-        try {
-          signedMap = await signMediaUrls(toSign);
-          setMediaUrls((prev) => ({ ...prev, ...signedMap }));
-        } catch {
-          // Non-fatal; views show local file expiration notice if unsigned
-        }
+      if (toSign.length === 0) return {};
+      try {
+        const signedMap = await signMediaUrls(toSign);
+        setMediaUrls((prev) => ({ ...prev, ...signedMap }));
+        return signedMap;
+      } catch {
+        return {};
       }
+    },
+    [],
+  );
+
+  // Re-verify files on disk when switching to Video Editor (detects container restarts early)
+  useEffect(() => {
+    if (nav !== 'video-editor') return;
+    const current = workspaceRef.current;
+    if (!current || !user) return;
+    void refreshWorkspaceMediaUrls(current);
+  }, [nav, activeStoryId, user, refreshWorkspaceMediaUrls]);
+
+  const openWorkspaceForStory = useCallback(
+    async (uid: string, story: StoryDoc): Promise<StoryWorkspaceBundle> => {
+      setActiveStoryId(story.id);
+      const bundle = await loadStoryWorkspace(uid, story);
+      setWorkspace(bundle);
+
+      const signedMap = await refreshWorkspaceMediaUrls(bundle);
 
       // Automatically remove exact duplicate scene copies while preserving uploaded videos
       if (bundle.story.status !== 'published' && bundle.scenes.length > 1) {
@@ -409,7 +439,7 @@ export function App() {
 
       return bundle;
     },
-    [executeSceneDeduplication],
+    [executeSceneDeduplication, refreshWorkspaceMediaUrls],
   );
 
   // Firebase Auth listener
@@ -619,6 +649,9 @@ export function App() {
         prev && prev.story.id === story.id ? { ...prev, script: saved } : prev,
       );
       toast.success('Script generated. Review, polish dialogue if desired, and approve.');
+      if (generated.fallbackNotice) {
+        toast.warning(generated.fallbackNotice);
+      }
     } catch (err) {
       toast.error(extractErrorMessage(err, 'Script generation failed.'));
     } finally {
@@ -680,6 +713,9 @@ export function App() {
         prev && prev.story.id === workspace.story.id ? { ...prev, script: saved } : prev,
       );
       toast.success(res.polishSummary || 'Final dialogue polished.');
+      if (res.fallbackNotice) {
+        toast.warning(res.fallbackNotice);
+      }
     } catch (err) {
       toast.error(extractErrorMessage(err, 'Dialogue polish failed.'));
     } finally {
@@ -904,9 +940,13 @@ export function App() {
 
   async function handleAddScene() {
     if (!user || !workspace) return;
+    if (workspace.scenes.length >= MAX_EPISODE_CLIPS) {
+      toast.error(`Maximum of ${MAX_EPISODE_CLIPS} clips per episode reached.`);
+      return;
+    }
     const last = workspace.scenes[workspace.scenes.length - 1];
     const startSec = last ? last.endSec : 0;
-    const durationSec = 5;
+    const durationSec = 6;
     const nextIdx = workspace.scenes.length;
     const created = await addSingleScene(user.uid, workspace.story.id, {
       orderIndex: nextIdx,
@@ -921,23 +961,38 @@ export function App() {
       dialogue: '',
       actions: '',
       cameraDirection: 'Medium two-shot, clean eye-level cartoon framing',
-      background: 'Bright clean modern living room matching prior scene lighting',
-      soundEffects: 'Subtle room tone',
-      videoPrompt: `${MANDATORY_PROMPT_HEADER}\n\nScene ${nextIdx + 1}: Keep J (orange palm-tree sweatshirt, blue shorts) and JK (peach hoodie, sunglasses on head, black shorts, mint Crocs) visually identical to the attached original sheets.`,
+      background: 'Bright clean modern setting matching prior clip lighting',
+      soundEffects: 'Subtle ambient room tone',
+      videoPrompt: `${MANDATORY_PROMPT_HEADER}\nClip duration: ${durationSec} seconds (Google Flow max ${MAX_FLOW_CLIP_SECONDS}s per generated clip).\n\nClip ${nextIdx + 1}: Keep J (orange palm-tree sweatshirt, blue shorts) and JK (peach hoodie, sunglasses on head, black shorts, mint Crocs) visually identical to the attached original sheets.`,
       status: 'pending_upload',
     });
     const nextScenes = [...workspace.scenes, created];
     await updateStoryProgress(workspace.story.id, { sceneCount: nextScenes.length });
     patchStoryInState(workspace.story.id, { sceneCount: nextScenes.length });
     setWorkspace((prev) => (prev ? { ...prev, scenes: nextScenes } : prev));
-    toast.success(`Added Scene ${created.sceneNumber}.`);
+    toast.success(`Added Scene ${created.sceneNumber} (${durationSec}s, max ${MAX_FLOW_CLIP_SECONDS}s).`);
   }
 
   async function handleUpdateScene(sceneId: string, updates: Partial<SceneDoc>) {
     if (!workspace) return;
-    await updateSceneFields(sceneId, updates);
-    const updatedList = workspace.scenes.map((s) => (s.id === sceneId ? { ...s, ...updates } : s));
-    if (updates.durationSec !== undefined) {
+    const current = workspace.scenes.find((s) => s.id === sceneId);
+    const nextDuration =
+      updates.durationSec !== undefined
+        ? Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(updates.durationSec)))
+        : current
+          ? Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(current.durationSec)))
+          : 6;
+    const cleanUpdates: Partial<SceneDoc> = {
+      ...updates,
+      ...(updates.durationSec !== undefined ? { durationSec: nextDuration } : {}),
+      ...(updates.videoPrompt !== undefined
+        ? { videoPrompt: sanitizeClientFlowPrompt(updates.videoPrompt, nextDuration) }
+        : {}),
+    };
+
+    await updateSceneFields(sceneId, cleanUpdates);
+    const updatedList = workspace.scenes.map((s) => (s.id === sceneId ? { ...s, ...cleanUpdates } : s));
+    if (cleanUpdates.durationSec !== undefined) {
       await persistSceneOrder(updatedList);
       let cursor = 0;
       const retimed = updatedList.map((sc, idx) => {
@@ -950,7 +1005,7 @@ export function App() {
     } else {
       setWorkspace((prev) => (prev ? { ...prev, scenes: updatedList } : prev));
     }
-    toast.success('Scene updated.');
+    toast.success('Clip prompt updated (max 10s Google Flow rule applied).');
   }
 
   async function handleDeleteScene(sceneId: string) {
@@ -1086,7 +1141,12 @@ export function App() {
   async function handleBatchUploadSceneVideos(files: FileList) {
     if (!workspace) return;
     const list = Array.from(files);
-    const pending = workspace.scenes.filter((s) => !workspace.sceneVideos[s.id]);
+    const pending = workspace.scenes.filter((s) => {
+      const sv = workspace.sceneVideos[s.id];
+      if (!sv) return true;
+      const entry = mediaUrls[`scenes/${sv.filename}`];
+      return entry ? !entry.exists : false;
+    });
     const targets = pending.length > 0 ? pending : workspace.scenes;
     const count = Math.min(list.length, targets.length);
     for (let i = 0; i < count; i++) {
@@ -1138,6 +1198,48 @@ export function App() {
     });
   }
 
+  async function handleApproveAllSceneVideos() {
+    if (!workspace) return;
+    const toApprove = workspace.scenes
+      .map((s) => {
+        const sv = workspace.sceneVideos[s.id];
+        if (!sv || sv.approved) return null;
+        const entry = mediaUrls[`scenes/${sv.filename}`];
+        if (entry && !entry.exists) return null;
+        return { sceneId: s.id, videoDocId: sv.id };
+      })
+      .filter((x): x is { sceneId: string; videoDocId: string } => x !== null);
+
+    if (toApprove.length === 0) {
+      toast.info('All uploaded scene clips are already approved.');
+      return;
+    }
+
+    try {
+      await approveSceneVideosBatch(toApprove);
+      const approvedIds = new Set(toApprove.map((x) => x.sceneId));
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        const nextVideos = { ...prev.sceneVideos };
+        for (const sid of approvedIds) {
+          if (nextVideos[sid]) {
+            nextVideos[sid] = { ...nextVideos[sid], approved: true };
+          }
+        }
+        return {
+          ...prev,
+          scenes: prev.scenes.map((s) =>
+            approvedIds.has(s.id) ? { ...s, status: 'approved' as const } : s,
+          ),
+          sceneVideos: nextVideos,
+        };
+      });
+      toast.success(`Approved ${toApprove.length} uploaded scene clip${toApprove.length === 1 ? '' : 's'}.`);
+    } catch (err) {
+      toast.error(extractErrorMessage(err, 'Could not approve all scene clips.'));
+    }
+  }
+
   // ---------- Video Editor / FFmpeg Handlers ----------
 
   async function handleUpdateClipControls(
@@ -1170,42 +1272,92 @@ export function App() {
     narrationFilename?: string;
     narrationVolume: number;
     normalizeAudio: boolean;
+    allowPartial?: boolean;
   }) {
     if (!user || !workspace) return;
-    const orderedClips = workspace.scenes
-      .map((s) => workspace.sceneVideos[s.id])
-      .filter(Boolean);
-    if (orderedClips.length !== workspace.scenes.length || orderedClips.length === 0) {
-      toast.error('Upload a video for every scene before rendering.');
-      return;
-    }
 
     const storyId = workspace.story.id;
     const wasPublished = workspace.story.status === 'published';
 
     setRendering(true);
-    setRenderProgress(5);
-    setRenderStage('Starting FFmpeg render job...');
+    setRenderProgress(2);
+    setRenderStage('Checking uploaded scene clips on server...');
     setRenderError(null);
 
     try {
+      // Freshly verify which scene files currently exist on local server storage
+      const freshSigned = await refreshWorkspaceMediaUrls(workspace);
+      const mergedMedia = { ...mediaUrls, ...freshSigned };
+
+      const liveScenes = workspace.scenes.filter((s) => {
+        const sv = workspace.sceneVideos[s.id];
+        if (!sv?.filename) return false;
+        const entry = mergedMedia[`scenes/${sv.filename}`];
+        return entry ? entry.exists : true;
+      });
+      const expiredScenes = workspace.scenes.filter((s) => {
+        const sv = workspace.sceneVideos[s.id];
+        if (!sv?.filename) return false;
+        const entry = mergedMedia[`scenes/${sv.filename}`];
+        return Boolean(entry && !entry.exists);
+      });
+
+      const orderedClips = liveScenes.map((s) => workspace.sceneVideos[s.id]);
+
+      if (orderedClips.length === 0) {
+        setRendering(false);
+        const msg =
+          expiredScenes.length > 0
+            ? `Your ${expiredScenes.length} previously uploaded scene video${expiredScenes.length === 1 ? '' : 's'} cleared after a server restart. Please re-upload your scene clips and render again.`
+            : 'Upload at least one scene video before rendering.';
+        setRenderError(msg);
+        toast.error(msg);
+        return;
+      }
+
+      if (orderedClips.length < workspace.scenes.length && !opts.allowPartial) {
+        setRendering(false);
+        const missingNums = workspace.scenes
+          .filter((s) => !liveScenes.some((ls) => ls.id === s.id))
+          .map((s) => `#${s.sceneNumber}`)
+          .join(', ');
+        const msg =
+          expiredScenes.length > 0
+            ? `Some scene files cleared after a server restart (${missingNums}). Re-upload them below or click the button again to merge the ${orderedClips.length} available clips.`
+            : `Missing uploaded video for scene(s): ${missingNums}.`;
+        setRenderError(msg);
+        toast.error(msg);
+        return;
+      }
+
+      const bgmEntry = opts.bgmFilename ? mergedMedia[`audio/${opts.bgmFilename}`] : undefined;
+      const activeBgmFilename =
+        opts.bgmFilename && (!bgmEntry || bgmEntry.exists) ? opts.bgmFilename : undefined;
+      const sfxEntry = opts.sfxFilename ? mergedMedia[`audio/${opts.sfxFilename}`] : undefined;
+      const activeSfxFilename =
+        opts.sfxFilename && (!sfxEntry || sfxEntry.exists) ? opts.sfxFilename : undefined;
+
+      setRenderProgress(5);
+      setRenderStage(`Starting FFmpeg render for ${orderedClips.length} scene clip${orderedClips.length === 1 ? '' : 's'}...`);
+
       const job = await apiStartRender({
         storyId,
         clips: orderedClips.map((c) => ({
           filename: c.filename,
-          trimStartSec: c.trimStartSec,
-          trimEndSec: c.trimEndSec > c.trimStartSec ? c.trimEndSec : c.durationSec,
-          volume: c.volume,
-          durationSec: c.durationSec,
-          hasAudio: c.hasAudio,
+          trimStartSec: Math.max(0, Number(c.trimStartSec) || 0),
+          trimEndSec:
+            c.trimEndSec > c.trimStartSec ? Number(c.trimEndSec) : Math.max(0, Number(c.durationSec) || 0),
+          volume: Math.min(2, Math.max(0, Number.isFinite(c.volume) ? c.volume : 1)),
+          durationSec: Math.max(0, Number(c.durationSec) || 0),
+          hasAudio: Boolean(c.hasAudio),
         })),
         resolutionPreset: opts.resolutionPreset,
-        fps: opts.fps,
+        fps: Math.min(60, Math.max(15, Math.round(opts.fps || 30))),
         transition: opts.transition,
         transitionDurationSec: opts.transitionDurationSec,
-        bgmFilename: opts.bgmFilename,
+        bgmFilename: activeBgmFilename,
         bgmVolume: opts.bgmVolume,
-        sfxFilename: opts.sfxFilename,
+        sfxFilename: activeSfxFilename,
         sfxVolume: opts.sfxVolume,
         narrationFilename: opts.narrationFilename,
         narrationVolume: opts.narrationVolume,
@@ -1214,10 +1366,17 @@ export function App() {
 
       if (renderPollRef.current) window.clearInterval(renderPollRef.current);
 
+      let pollInFlight = false;
+      let consecutivePollErrors = 0;
+      const MAX_CONSECUTIVE_POLL_ERRORS = 6;
+
       renderPollRef.current = window.setInterval(() => {
+        if (pollInFlight) return;
+        pollInFlight = true;
         void (async () => {
           try {
             const latest = await apiGetRenderJob(job.jobId);
+            consecutivePollErrors = 0;
             setRenderProgress(latest.progress);
             setRenderStage(latest.stage);
 
@@ -1228,45 +1387,64 @@ export function App() {
               setRenderProgress(100);
               setRenderStage('Render complete');
 
-              const savedFinal = await saveFinalVideo(user.uid, storyId, {
-                filename: latest.output.filename,
-                durationSec: latest.output.durationSec,
-                width: latest.output.width,
-                height: latest.output.height,
-                fps: latest.output.fps,
-                sizeBytes: latest.output.sizeBytes,
-                resolutionPreset: opts.resolutionPreset,
-                transition: opts.transition,
-                bgmFilename: opts.bgmFilename || '',
-                bgmOriginalName: opts.bgmOriginalName || '',
-                bgmVolume: opts.bgmVolume,
-                sfxFilename: opts.sfxFilename || '',
-                sfxOriginalName: opts.sfxOriginalName || '',
-                sfxVolume: opts.sfxVolume,
-                normalizeAudio: opts.normalizeAudio,
-                status: 'ready',
-                approved: false,
-                approvedAt: '',
-                errorMessage: '',
-              });
-
-              if (!wasPublished) {
-                await updateStoryProgress(storyId, { status: 'video_rendered' });
-                patchStoryInState(storyId, { status: 'video_rendered' });
-              }
-
+              const output = latest.output;
               setMediaUrls((prev) => ({
                 ...prev,
-                [`renders/${latest.output!.filename}`]: {
-                  url: latest.output!.url,
+                [`renders/${output.filename}`]: {
+                  url: output.url,
                   exists: true,
                 },
               }));
-              setFinalVideosByStory((prev) => ({ ...prev, [storyId]: savedFinal }));
-              setWorkspace((prev) =>
-                prev && prev.story.id === storyId ? { ...prev, finalVideo: savedFinal } : prev,
-              );
-              toast.success('Final MP4 rendered! Preview it and click APPROVE when ready.');
+
+              const finalPayload = {
+                filename: output.filename,
+                durationSec: output.durationSec,
+                width: output.width,
+                height: output.height,
+                fps: output.fps,
+                sizeBytes: output.sizeBytes,
+                resolutionPreset: opts.resolutionPreset,
+                transition: opts.transition,
+                bgmFilename: activeBgmFilename || '',
+                bgmOriginalName: activeBgmFilename ? opts.bgmOriginalName || '' : '',
+                bgmVolume: opts.bgmVolume,
+                sfxFilename: activeSfxFilename || '',
+                sfxOriginalName: activeSfxFilename ? opts.sfxOriginalName || '' : '',
+                sfxVolume: opts.sfxVolume,
+                normalizeAudio: opts.normalizeAudio,
+                status: 'ready' as const,
+                approved: false,
+                approvedAt: '',
+                errorMessage: '',
+              };
+
+              try {
+                const savedFinal = await saveFinalVideo(user.uid, storyId, finalPayload);
+                if (!wasPublished) {
+                  await updateStoryProgress(storyId, { status: 'video_rendered' });
+                  patchStoryInState(storyId, { status: 'video_rendered' });
+                }
+                setFinalVideosByStory((prev) => ({ ...prev, [storyId]: savedFinal }));
+                setWorkspace((prev) =>
+                  prev && prev.story.id === storyId ? { ...prev, finalVideo: savedFinal } : prev,
+                );
+                toast.success('Final MP4 rendered! Preview it and click APPROVE when ready.');
+              } catch (saveErr) {
+                const localFinal = {
+                  id: `final_${storyId}`,
+                  ownerId: user.uid,
+                  storyId,
+                  ...finalPayload,
+                  createdAt: null,
+                  updatedAt: null,
+                };
+                setWorkspace((prev) =>
+                  prev && prev.story.id === storyId ? { ...prev, finalVideo: localFinal } : prev,
+                );
+                toast.warning(
+                  `Video rendered and is ready to download, but saving metadata failed: ${extractErrorMessage(saveErr, 'Please retry.')}`,
+                );
+              }
             } else if (latest.status === 'failed') {
               if (renderPollRef.current) window.clearInterval(renderPollRef.current);
               renderPollRef.current = null;
@@ -1276,15 +1454,26 @@ export function App() {
               toast.error(errText);
             }
           } catch (pollErr) {
-            if (renderPollRef.current) window.clearInterval(renderPollRef.current);
-            renderPollRef.current = null;
-            setRendering(false);
+            consecutivePollErrors += 1;
             const msg = extractErrorMessage(pollErr, 'Lost connection while polling render job.');
-            setRenderError(msg);
-            toast.error(msg);
+            const isNotFound = /not found/i.test(msg);
+            if (isNotFound || consecutivePollErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+              if (renderPollRef.current) window.clearInterval(renderPollRef.current);
+              renderPollRef.current = null;
+              setRendering(false);
+              const friendly = isNotFound
+                ? 'Render job was interrupted because the server restarted. Please click render again.'
+                : msg;
+              setRenderError(friendly);
+              toast.error(friendly);
+            } else if (consecutivePollErrors >= 2) {
+              setRenderStage(`Reconnecting to render status (${consecutivePollErrors}/${MAX_CONSECUTIVE_POLL_ERRORS})...`);
+            }
+          } finally {
+            pollInFlight = false;
           }
         })();
-      }, 1000);
+      }, 1200);
     } catch (err) {
       setRendering(false);
       const msg = extractErrorMessage(err, 'Unable to start FFmpeg render.');
@@ -2040,6 +2229,16 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            <Button
+              size="sm"
+              variant={nav === 'shorts' ? 'default' : 'outline'}
+              onClick={() => setNav('shorts')}
+              className="whitespace-nowrap shrink-0"
+            >
+              <Smartphone className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">YouTube Shorts</span>
+              <span className="sm:hidden">Shorts</span>
+            </Button>
             <div className="hidden md:flex items-center gap-2.5 min-w-0">
               {user.photoURL && (
                 <img
@@ -2080,6 +2279,17 @@ export function App() {
               onCreateStory={handleCreateStory}
               onOpenStory={(id, tab) => void handleSelectStory(id, tab)}
               onDeleteStory={handleDeleteDraft}
+            />
+          )}
+
+          {nav === 'shorts' && (
+            <YouTubeShortsView
+              uid={user.uid}
+              profile={profile}
+              characters={characters}
+              targetHandle={targetHandle}
+              ytStatus={ytStatus}
+              onConnectYouTube={handleConnectYouTube}
             />
           )}
 
@@ -2130,8 +2340,13 @@ export function App() {
               renderProgress={renderProgress}
               renderStage={renderStage}
               renderError={renderError}
+              uploadingSceneId={uploadingSceneId}
+              uploadProgress={uploadProgress}
               deduplicatingScenes={deduplicatingScenes}
               onDeduplicateScenes={handleDeduplicateScenes}
+              onUploadSceneVideo={handleUploadSceneVideo}
+              onBatchUploadSceneVideos={handleBatchUploadSceneVideos}
+              onApproveAllSceneVideos={handleApproveAllSceneVideos}
               onUpdateClipControls={handleUpdateClipControls}
               onStartRender={handleStartRender}
               onOpenApprovalModal={() => {

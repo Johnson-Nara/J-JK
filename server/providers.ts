@@ -6,6 +6,74 @@ export interface ProviderStatus {
   anthropic: boolean;
 }
 
+const PROVIDER_COOLDOWN_MS = 10 * 60 * 1000;
+const providerCooldowns = new Map<AIProvider, { until: number; reason: string }>();
+
+export function getProviderDisplayName(provider: AIProvider): string {
+  if (provider === 'openai') return 'ChatGPT';
+  if (provider === 'anthropic') return 'Claude';
+  return 'Gemini';
+}
+
+export function isProviderBillingOrAuthError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /credit balance is too low|no credits remaining|insufficient_quota|exceeded your current quota|purchase credits|add credits|plans\s*&\s*billing|organization\/billing|payment required|HTTP 402|invalid x-api-key|incorrect api key|invalid api key|authentication_error|HTTP 401|not configured/i.test(
+    msg,
+  );
+}
+
+export function isProviderFallbackableError(err: unknown): boolean {
+  if (isProviderBillingOrAuthError(err)) return true;
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /rate limit|too many requests|HTTP 429|overloaded|HTTP 529|HTTP 503|timed out/i.test(msg);
+}
+
+export function markProviderCooldown(provider: AIProvider, err: unknown): void {
+  if (provider === 'gemini') return;
+  if (!isProviderBillingOrAuthError(err)) return;
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const reason = /credit|quota|billing|payment|402/i.test(msg)
+    ? 'no API credits remaining'
+    : /not configured/i.test(msg)
+      ? 'not configured'
+      : 'API key unauthorized';
+  providerCooldowns.set(provider, { until: Date.now() + PROVIDER_COOLDOWN_MS, reason });
+}
+
+export function getProviderCooldownReason(provider: AIProvider): string | null {
+  if (provider === 'gemini') return null;
+  const entry = providerCooldowns.get(provider);
+  if (!entry) return null;
+  if (Date.now() >= entry.until) {
+    providerCooldowns.delete(provider);
+    return null;
+  }
+  return entry.reason;
+}
+
+export function clearProviderCooldown(provider: AIProvider): void {
+  providerCooldowns.delete(provider);
+}
+
+export function formatProviderFallbackNotice(
+  requested: AIProvider,
+  errOrReason: unknown,
+  completedAction: string,
+): string {
+  const name = getProviderDisplayName(requested);
+  const raw = errOrReason instanceof Error ? errOrReason.message : String(errOrReason || '');
+  if (/credit|quota|billing|payment|402/i.test(raw)) {
+    return `${name} has no API credits remaining — ${completedAction} using Gemini instead.`;
+  }
+  if (/not configured/i.test(raw)) {
+    return `${name} is not configured — ${completedAction} using Gemini instead.`;
+  }
+  if (/key|auth|401/i.test(raw)) {
+    return `${name} API key was rejected — ${completedAction} using Gemini instead.`;
+  }
+  return `${name} is temporarily unavailable — ${completedAction} using Gemini instead.`;
+}
+
 export function getProviderStatus(): ProviderStatus {
   return {
     gemini: Boolean(process.env.GEMINI_API_KEY?.trim()),

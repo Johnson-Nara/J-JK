@@ -9,7 +9,7 @@ export const AUDIO_DIR = path.resolve(STORAGE_DIR, 'audio');
 export const THUMBNAILS_DIR = path.resolve(STORAGE_DIR, 'thumbnails');
 export const RENDERS_DIR = path.resolve(STORAGE_DIR, 'renders');
 export const TOKENS_DIR = path.resolve(STORAGE_DIR, 'tokens');
-export const DEFAULT_TARGET_HANDLE = '@Johnson-Nara';
+export const DEFAULT_TARGET_HANDLE = '@J-and-JK';
 
 export function ensureStorageDirs(): void {
   for (const dir of [STORAGE_DIR, SCENES_DIR, AUDIO_DIR, THUMBNAILS_DIR, RENDERS_DIR, TOKENS_DIR]) {

@@ -18,6 +18,8 @@ import type { User } from 'firebase/auth';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
   DEFAULT_TARGET_HANDLE,
+  MAX_EPISODE_CLIPS,
+  MAX_FLOW_CLIP_SECONDS,
   ORIGINAL_CHARACTERS,
   type CharacterDoc,
   type FinalVideoDoc,
@@ -32,6 +34,7 @@ import {
   type ThumbnailDoc,
   type UserProfileDoc,
   type YouTubeChannelDoc,
+  type YouTubeShortDoc,
   type YouTubeUploadDoc,
 } from '@/types/studio';
 
@@ -62,6 +65,32 @@ function detectBrowserTimezone(): string {
 
 // ---------- User Profile & Locked Original Characters ----------
 
+function readLocalFlag(key: string): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeLocalFlag(key: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(key, '1');
+    }
+  } catch {
+    // Ignore storage quota/private mode errors
+  }
+}
+
+function profileDefaultsMigrationKey(uid: string): string {
+  return `jjk_defaults_v2_tamil_aoede_${uid}`;
+}
+
+function jkVoiceMigrationKey(uid: string): string {
+  return `jjk_jk_voice_v2_aoede_${uid}`;
+}
+
 export async function ensureUserProfile(user: User): Promise<UserProfileDoc> {
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
@@ -69,15 +98,36 @@ export async function ensureUserProfile(user: User): Promise<UserProfileDoc> {
     const snap = await getDoc(ref);
     if (snap.exists()) {
       const existing = { id: snap.id, ...(snap.data() as Omit<UserProfileDoc, 'id'>) };
+      const patch: UpdateData<DocumentData> = {};
+      const nextProfile: UserProfileDoc = { ...existing };
+
+      const currentHandleLower = (existing.targetChannelHandle || '').trim().toLowerCase();
       if (
-        existing.targetChannelHandle === '@A-VerseForYou' &&
-        (user.email || '').toLowerCase() === 'sjohnson.nara@gmail.com'
+        (currentHandleLower === '@a-verseforyou' || currentHandleLower === '@johnson-nara') &&
+        !readLocalFlag(`jjk_channel_handle_v3_${user.uid}`)
       ) {
-        await updateDoc(ref, {
-          targetChannelHandle: DEFAULT_TARGET_HANDLE,
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
-        return { ...existing, targetChannelHandle: DEFAULT_TARGET_HANDLE };
+        patch.targetChannelHandle = DEFAULT_TARGET_HANDLE;
+        nextProfile.targetChannelHandle = DEFAULT_TARGET_HANDLE;
+        writeLocalFlag(`jjk_channel_handle_v3_${user.uid}`);
+      }
+
+      const migKey = profileDefaultsMigrationKey(user.uid);
+      if (!readLocalFlag(migKey)) {
+        if (existing.defaultLanguage === 'English') {
+          patch.defaultLanguage = 'Tamil';
+          nextProfile.defaultLanguage = 'Tamil';
+        }
+        if (!existing.tamilVoiceJK || existing.tamilVoiceJK === 'Autonoe (Tamil Expressive)') {
+          patch.tamilVoiceJK = ORIGINAL_CHARACTERS[1].defaultTamilVoice;
+          nextProfile.tamilVoiceJK = ORIGINAL_CHARACTERS[1].defaultTamilVoice;
+        }
+        writeLocalFlag(migKey);
+      }
+
+      if (Object.keys(patch).length > 0) {
+        patch.updatedAt = serverTimestamp();
+        await updateDoc(ref, patch).catch(() => {});
+        return nextProfile;
       }
       return existing;
     }
@@ -86,7 +136,7 @@ export async function ensureUserProfile(user: User): Promise<UserProfileDoc> {
       displayName: clampStr(user.displayName || user.email || 'Creator', 120),
       email: clampStr(user.email || '', 254),
       photoURL: clampStr(user.photoURL || '', 1000),
-      defaultLanguage: 'English' as const,
+      defaultLanguage: 'Tamil' as const,
       defaultTimezone: clampStr(detectBrowserTimezone(), 80),
       targetChannelHandle: DEFAULT_TARGET_HANDLE,
       tamilVoiceJ: ORIGINAL_CHARACTERS[0].defaultTamilVoice,
@@ -95,6 +145,7 @@ export async function ensureUserProfile(user: User): Promise<UserProfileDoc> {
       updatedAt: serverTimestamp(),
     };
     await setDoc(ref, payload);
+    writeLocalFlag(profileDefaultsMigrationKey(user.uid));
     return { id: user.uid, ...payload };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -123,6 +174,9 @@ export async function updateUserProfile(
     if (updates.tamilVoiceJ !== undefined) clean.tamilVoiceJ = clampStr(updates.tamilVoiceJ, 60);
     if (updates.tamilVoiceJK !== undefined) clean.tamilVoiceJK = clampStr(updates.tamilVoiceJK, 60);
     await updateDoc(doc(db, 'users', uid), clean);
+    if (updates.defaultLanguage !== undefined || updates.tamilVoiceJK !== undefined) {
+      writeLocalFlag(profileDefaultsMigrationKey(uid));
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -163,8 +217,34 @@ export async function loadOrSeedOriginalCharacters(uid: string): Promise<Charact
         seeded.push({ id: docId, ...data });
       }
       await batch.commit();
+      writeLocalFlag(jkVoiceMigrationKey(uid));
       return [...seeded, ...existing];
     }
+
+    const voiceMigKey = jkVoiceMigrationKey(uid);
+    if (!readLocalFlag(voiceMigKey)) {
+      const jkChar = existing.find((c) => c.code === 'JK' && c.isLockedOriginal);
+      if (jkChar) {
+        const jkPatch: UpdateData<DocumentData> = {};
+        const nextJK: CharacterDoc = { ...jkChar };
+        if (jkChar.englishVoice === 'Autonoe') {
+          jkPatch.englishVoice = ORIGINAL_CHARACTERS[1].defaultEnglishVoice;
+          nextJK.englishVoice = ORIGINAL_CHARACTERS[1].defaultEnglishVoice;
+        }
+        if (jkChar.tamilVoice === 'Autonoe (Tamil Expressive)') {
+          jkPatch.tamilVoice = ORIGINAL_CHARACTERS[1].defaultTamilVoice;
+          nextJK.tamilVoice = ORIGINAL_CHARACTERS[1].defaultTamilVoice;
+        }
+        if (Object.keys(jkPatch).length > 0) {
+          jkPatch.updatedAt = serverTimestamp();
+          await updateDoc(doc(db, colPath, jkChar.id), jkPatch).catch(() => {});
+          writeLocalFlag(voiceMigKey);
+          return existing.map((c) => (c.id === jkChar.id ? nextJK : c));
+        }
+      }
+      writeLocalFlag(voiceMigKey);
+    }
+
     return existing;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, colPath);
@@ -621,9 +701,9 @@ export async function replaceStoryScenes(
     }
     let cursor = 0;
     const created: SceneDoc[] = [];
-    nextScenes.slice(0, 40).forEach((sc, idx) => {
+    nextScenes.slice(0, MAX_EPISODE_CLIPS).forEach((sc, idx) => {
       const id = makeId('scene');
-      const dur = Math.min(60, Math.max(1, Math.round(Number(sc.durationSec) || 20)));
+      const dur = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(Number(sc.durationSec) || 8)));
       const startSec = cursor;
       const endSec = cursor + dur;
       cursor = endSec;
@@ -688,7 +768,7 @@ export async function addSingleScene(
       title: clampStr(scene.title || `Scene ${scene.sceneNumber}`, 140),
       startSec: Math.max(0, scene.startSec),
       endSec: Math.max(1, scene.endSec),
-      durationSec: Math.min(40, Math.max(1, Math.round(scene.durationSec))),
+      durationSec: Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(scene.durationSec))),
       characters: cleanStrList(scene.characters, 10, 64),
       dialogue: clampStr(scene.dialogue, 2500),
       speaker: clampStr(scene.speaker || '', 80),
@@ -737,7 +817,7 @@ export async function updateSceneFields(
     if (updates.startSec !== undefined) clean.startSec = Math.max(0, updates.startSec);
     if (updates.endSec !== undefined) clean.endSec = Math.max(0, updates.endSec);
     if (updates.durationSec !== undefined) {
-      clean.durationSec = Math.min(40, Math.max(1, Math.round(updates.durationSec)));
+      clean.durationSec = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(updates.durationSec)));
     }
     if (updates.characters !== undefined) clean.characters = cleanStrList(updates.characters, 10, 64);
     if (updates.dialogue !== undefined) clean.dialogue = clampStr(updates.dialogue, 2500);
@@ -862,6 +942,33 @@ export async function updateSceneVideoControls(
   }
 }
 
+export async function approveSceneVideosBatch(
+  items: Array<{ sceneId: string; videoDocId?: string }>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const CHUNK_SIZE = 200; // 2 writes per item -> max 400 writes per batch (<500 Firestore limit)
+  try {
+    for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+      const slice = items.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const item of slice) {
+        const videoDocId = item.videoDocId || `sv_${item.sceneId}`;
+        batch.update(doc(db, 'scene_videos', videoDocId), {
+          approved: true,
+          updatedAt: serverTimestamp(),
+        });
+        batch.update(doc(db, 'scenes', item.sceneId), {
+          status: 'approved',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'scene_videos/batch_approve');
+  }
+}
+
 export async function deleteSceneVideoDoc(sceneId: string): Promise<void> {
   const docId = `sv_${sceneId}`;
   try {
@@ -885,11 +992,11 @@ export async function saveFinalVideo(
     const existingDoc = await findOwnedStoryDoc('final_videos', uid, storyId);
     const fields = {
       filename: clampStr(payload.filename, 260),
-      durationSec: Math.max(0, Number(payload.durationSec) || 0),
-      width: Math.max(0, Math.round(payload.width)),
-      height: Math.max(0, Math.round(payload.height)),
-      fps: Math.max(0, Number(payload.fps) || 30),
-      sizeBytes: Math.max(0, Math.round(payload.sizeBytes)),
+      durationSec: Math.min(600, Math.max(0, Number(payload.durationSec) || 0)),
+      width: Math.min(7680, Math.max(0, Math.round(payload.width))),
+      height: Math.min(4320, Math.max(0, Math.round(payload.height))),
+      fps: Math.min(120, Math.max(0, Number(payload.fps) || 30)),
+      sizeBytes: Math.min(2147483648, Math.max(0, Math.round(payload.sizeBytes))),
       resolutionPreset: payload.resolutionPreset,
       transition: payload.transition,
       bgmFilename: clampStr(payload.bgmFilename || '', 260),
@@ -1174,5 +1281,83 @@ export async function listUserFinalVideos(uid: string): Promise<Record<string, F
     return map;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'final_videos');
+  }
+}
+
+// ---------- Standalone YouTube Shorts ----------
+
+export async function listUserShorts(uid: string): Promise<YouTubeShortDoc[]> {
+  try {
+    const q = query(collection(db, 'youtube_shorts'), where('ownerId', '==', uid), limit(40));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<YouTubeShortDoc, 'id'>) }))
+      .sort((a, b) => toMillis(b.updatedAt ?? b.createdAt) - toMillis(a.updatedAt ?? a.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'youtube_shorts');
+  }
+}
+
+export async function saveYouTubeShort(
+  uid: string,
+  shortId: string | null,
+  payload: Omit<YouTubeShortDoc, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+): Promise<YouTubeShortDoc> {
+  const docId = shortId && /^[a-zA-Z0-9_-]{1,128}$/.test(shortId) ? shortId : makeId('short');
+  const path = `youtube_shorts/${docId}`;
+  const ref = doc(db, 'youtube_shorts', docId);
+  try {
+    const fields = {
+      title: clampStr(payload.title || 'J & JK Quick Short', 140),
+      topic: clampStr(payload.topic || '', 300),
+      vibe: clampStr(payload.vibe || '', 80),
+      language: payload.language === 'English' ? ('English' as const) : ('Tamil' as const),
+      targetDurationSec: Math.min(20, Math.max(5, Math.round(Number(payload.targetDurationSec) || 18))),
+      voiceJ: clampStr(payload.voiceJ || ORIGINAL_CHARACTERS[0].defaultTamilVoice, 100),
+      voiceJK: clampStr(payload.voiceJK || ORIGINAL_CHARACTERS[1].defaultTamilVoice, 100),
+      hook: clampStr(payload.hook || '', 500),
+      fullScript: clampStr(payload.fullScript || '', 5000),
+      punchline: clampStr(payload.punchline || '', 500),
+      clipsJson: clampStr(payload.clipsJson || '[]', 16000),
+      sourceClipsJson: clampStr(payload.sourceClipsJson || '[]', 4000),
+      renderFilename: clampStr(payload.renderFilename || '', 260),
+      renderDurationSec: Math.min(180, Math.max(0, Number(payload.renderDurationSec) || 0)),
+      renderWidth: Math.min(4320, Math.max(0, Math.round(Number(payload.renderWidth) || 0))),
+      renderHeight: Math.min(7680, Math.max(0, Math.round(Number(payload.renderHeight) || 0))),
+      renderFps: Math.min(120, Math.max(0, Number(payload.renderFps) || 0)),
+      renderSizeBytes: Math.min(536870912, Math.max(0, Math.round(Number(payload.renderSizeBytes) || 0))),
+      seoTitle: clampStr(payload.seoTitle || '', 100),
+      description: clampStr(payload.description || '', 5000),
+      tags: (payload.tags || []).slice(0, 30).map((t) => clampStr(String(t), 80)).filter(Boolean),
+      hashtags: (payload.hashtags || []).slice(0, 20).map((h) => clampStr(String(h), 60)).filter(Boolean),
+      privacyStatus: payload.privacyStatus || 'public',
+      publishMode: payload.publishMode || 'now',
+      scheduledAtUtc: clampStr(payload.scheduledAtUtc || '', 64),
+      approved: Boolean(payload.approved),
+      approvedAt: clampStr(payload.approvedAt || '', 64),
+      status: payload.status || 'draft',
+      youtubeVideoId: clampStr(payload.youtubeVideoId || '', 40),
+      youtubeUrl: clampStr(payload.youtubeUrl || '', 200),
+      errorMessage: clampStr(payload.errorMessage || '', 2000),
+      updatedAt: serverTimestamp(),
+    };
+    const existing = shortId ? await getDoc(ref) : null;
+    if (existing && existing.exists()) {
+      await updateDoc(ref, fields);
+      return { id: docId, ownerId: uid, ...fields };
+    }
+    await setDoc(ref, { ownerId: uid, ...fields, createdAt: serverTimestamp() });
+    return { id: docId, ownerId: uid, ...fields };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteYouTubeShortDoc(shortId: string): Promise<void> {
+  const path = `youtube_shorts/${shortId}`;
+  try {
+    await deleteDoc(doc(db, 'youtube_shorts', shortId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

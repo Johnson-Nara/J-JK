@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
 import multer from 'multer';
@@ -45,6 +46,10 @@ import {
   handleYouTubeOAuthCallback,
   startYouTubeResumableUpload,
 } from './server/youtube.ts';
+import {
+  generateShortScript,
+  promoteShortClipToRender,
+} from './server/shorts.ts';
 
 ensureStorageDirs();
 
@@ -64,8 +69,9 @@ const ALLOWED_VIDEO_MIMES = new Set([
 ]);
 const ALLOWED_VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v', '.3gp']);
 const MAX_SCENE_VIDEO_BYTES = 250 * 1024 * 1024; // 250 MB per scene clip
-const MAX_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB safety ceiling per chunk (client sends 4 MB)
-const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024;
+const MAX_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB safety ceiling per chunk (client sends 2 MB)
+const DEFAULT_CHUNK_BYTES = 2 * 1024 * 1024;
+const MAX_TOTAL_CHUNKS = 500;
 const CHUNK_SESSION_TTL_MS = 60 * 60 * 1000; // 1 hour
 const CHUNKS_ROOT_DIR = path.join(SCENES_DIR, '.chunks');
 
@@ -123,10 +129,110 @@ interface ChunkUploadSession {
   createdAt: number;
 }
 
+interface PersistedChunkMeta {
+  uploadId: string;
+  uid: string;
+  originalName: string;
+  mimeType: string;
+  safeExt: string;
+  totalSize: number;
+  chunkSize: number;
+  totalChunks: number;
+  receivedChunks: number[];
+  createdAt: number;
+}
+
 const chunkUploadSessions = new Map<string, ChunkUploadSession>();
 
 function isValidUploadUuid(id: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+}
+
+async function persistChunkSessionMeta(session: ChunkUploadSession): Promise<void> {
+  const metaPath = safeResolve(session.tempDir, 'meta.json');
+  const tmpPath = safeResolve(session.tempDir, 'meta.json.tmp');
+  const payload: PersistedChunkMeta = {
+    uploadId: session.uploadId,
+    uid: session.uid,
+    originalName: session.originalName,
+    mimeType: session.mimeType,
+    safeExt: session.safeExt,
+    totalSize: session.totalSize,
+    chunkSize: session.chunkSize,
+    totalChunks: session.totalChunks,
+    receivedChunks: Array.from(session.receivedChunks).sort((a, b) => a - b),
+    createdAt: session.createdAt,
+  };
+  await fs.promises.writeFile(tmpPath, JSON.stringify(payload), 'utf8');
+  await fs.promises.rename(tmpPath, metaPath);
+}
+
+async function getOrRecoverChunkSession(uploadId: string): Promise<ChunkUploadSession | null> {
+  if (!isValidUploadUuid(uploadId)) return null;
+  const cached = chunkUploadSessions.get(uploadId);
+  if (cached) {
+    if (Date.now() - cached.createdAt > CHUNK_SESSION_TTL_MS) {
+      cleanupChunkSession(uploadId);
+      return null;
+    }
+    return cached;
+  }
+  const tempDir = safeResolve(CHUNKS_ROOT_DIR, uploadId);
+  const metaPath = safeResolve(tempDir, 'meta.json');
+  const partPath = safeResolve(tempDir, 'part.bin');
+  try {
+    if (!fs.existsSync(metaPath) || !fs.existsSync(partPath)) return null;
+    const raw = await fs.promises.readFile(metaPath, 'utf8');
+    const data = JSON.parse(raw) as Partial<PersistedChunkMeta>;
+    if (
+      data.uploadId !== uploadId ||
+      typeof data.uid !== 'string' ||
+      !isSafeId(data.uid) ||
+      typeof data.safeExt !== 'string' ||
+      !ALLOWED_VIDEO_EXTS.has(data.safeExt) ||
+      typeof data.totalSize !== 'number' ||
+      data.totalSize < 1 ||
+      data.totalSize > MAX_SCENE_VIDEO_BYTES ||
+      typeof data.chunkSize !== 'number' ||
+      data.chunkSize < 256 * 1024 ||
+      data.chunkSize > MAX_CHUNK_BYTES ||
+      typeof data.totalChunks !== 'number' ||
+      data.totalChunks < 1 ||
+      data.totalChunks > MAX_TOTAL_CHUNKS ||
+      typeof data.createdAt !== 'number'
+    ) {
+      return null;
+    }
+    if (Date.now() - data.createdAt > CHUNK_SESSION_TTL_MS) {
+      fs.rm(tempDir, { recursive: true, force: true }, () => {});
+      return null;
+    }
+    const received = new Set<number>(
+      Array.isArray(data.receivedChunks)
+        ? data.receivedChunks.filter(
+            (n): n is number => Number.isInteger(n) && n >= 0 && n < data.totalChunks!,
+          )
+        : [],
+    );
+    const recovered: ChunkUploadSession = {
+      uploadId,
+      uid: data.uid,
+      originalName: String(data.originalName || 'scene.mp4').slice(0, 260),
+      mimeType: String(data.mimeType || 'video/mp4').slice(0, 120),
+      safeExt: data.safeExt,
+      totalSize: data.totalSize,
+      chunkSize: data.chunkSize,
+      totalChunks: data.totalChunks,
+      tempDir,
+      partPath,
+      receivedChunks: received,
+      createdAt: data.createdAt,
+    };
+    chunkUploadSessions.set(uploadId, recovered);
+    return recovered;
+  } catch {
+    return null;
+  }
 }
 
 function cleanupChunkSession(uploadId: string): void {
@@ -134,6 +240,11 @@ function cleanupChunkSession(uploadId: string): void {
   if (session) {
     chunkUploadSessions.delete(uploadId);
     fs.rm(session.tempDir, { recursive: true, force: true }, () => {});
+    return;
+  }
+  if (isValidUploadUuid(uploadId)) {
+    const tempDir = safeResolve(CHUNKS_ROOT_DIR, uploadId);
+    fs.rm(tempDir, { recursive: true, force: true }, () => {});
   }
 }
 
@@ -237,6 +348,92 @@ app.post('/api/media/sign', requireAuth, (req: AuthenticatedRequest, res: Respon
   res.json({ urls });
 });
 
+const MEDIA_MIME_BY_EXT: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.3gp': 'video/3gpp',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.aac': 'audio/aac',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+};
+
+// Cap each 206 Partial Content response well below Cloud Run's 32 MiB buffered HTTP/1.1 limit
+// so large merged MP4s (50-500+ MB) play and seek smoothly in <video> elements.
+const MAX_MEDIA_RANGE_BYTES = 4 * 1024 * 1024; // 4 MiB (~6-7s of 1080p30 video per chunk)
+const MAX_BUFFERED_RESPONSE_BYTES = 16 * 1024 * 1024; // Stream larger non-Range responses chunked
+
+function parseSingleByteRange(
+  rangeHeader: string,
+  fileSize: number,
+  maxChunkBytes: number,
+): { start: number; end: number } | 'unsatisfiable' | null {
+  const trimmed = rangeHeader.trim();
+  if (!trimmed.toLowerCase().startsWith('bytes=')) return null;
+  // Take the first range specifier if multiple are listed
+  const firstSpec = trimmed.slice(6).split(',')[0]?.trim() ?? '';
+  const match = /^(\d*)-(\d*)$/.exec(firstSpec);
+  if (!match) return 'unsatisfiable';
+  const [, startStr, endStr] = match;
+  if (startStr === '' && endStr === '') return 'unsatisfiable';
+
+  let start: number;
+  let requestedEnd: number;
+
+  if (startStr === '') {
+    const suffixLen = Number(endStr);
+    if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) return 'unsatisfiable';
+    start = Math.max(0, fileSize - suffixLen);
+    requestedEnd = fileSize - 1;
+  } else {
+    start = Number(startStr);
+    if (!Number.isSafeInteger(start) || start < 0 || start >= fileSize) return 'unsatisfiable';
+    if (endStr === '') {
+      requestedEnd = fileSize - 1;
+    } else {
+      requestedEnd = Number(endStr);
+      if (!Number.isSafeInteger(requestedEnd) || requestedEnd < start) return 'unsatisfiable';
+    }
+  }
+
+  const end = Math.min(requestedEnd, fileSize - 1, start + maxChunkBytes - 1);
+  return { start, end };
+}
+
+function pipeFileStream(filePath: string, res: Response, range?: { start: number; end: number }): void {
+  const stream = range
+    ? fs.createReadStream(filePath, { start: range.start, end: range.end })
+    : fs.createReadStream(filePath);
+
+  const cleanup = () => {
+    if (!stream.destroyed) {
+      stream.destroy();
+    }
+  };
+
+  res.once('close', cleanup);
+  res.once('finish', cleanup);
+
+  stream.on('error', () => {
+    cleanup();
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Unable to stream media file.' });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+
+  stream.pipe(res);
+}
+
 app.get('/api/media/:folder/:filename', (req: Request, res: Response) => {
   const folder = String(req.params.folder || '');
   const filename = String(req.params.filename || '');
@@ -249,7 +446,8 @@ app.get('/api/media/:folder/:filename', (req: Request, res: Response) => {
 
   const verified = verifySignedPayload<{ uid: string; folder: string; filename: string }>(token);
   if (!verified || verified.folder !== folder || verified.filename !== filename || !isSafeId(verified.uid)) {
-    res.status(403).json({ error: 'Media link expired or unauthorized.' });
+    // Use 401 instead of 403 so reverse-proxy error_page 403 interception preserves the JSON body
+    res.status(401).json({ error: 'Media link expired or unauthorized.' });
     return;
   }
 
@@ -260,16 +458,74 @@ app.get('/api/media/:folder/:filename', (req: Request, res: Response) => {
     renders: RENDERS_DIR,
   };
   const filePath = safeResolve(baseMap[folder], verified.uid, filename);
-  if (!fs.existsSync(filePath)) {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+    if (!stat.isFile()) {
+      res.status(404).json({ error: 'Media file not found on local disk.' });
+      return;
+    }
+  } catch {
     res.status(404).json({ error: 'Media file not found on local disk.' });
     return;
   }
 
-  if (req.query.download === '1') {
-    res.download(filePath, filename);
+  const fileSize = stat.size;
+  const ext = path.extname(filename).toLowerCase();
+  const contentType = MEDIA_MIME_BY_EXT[ext] || 'application/octet-stream';
+  const etag = `W/"${fileSize.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.setHeader('ETag', etag);
+  res.setHeader('Last-Modified', stat.mtime.toUTCString());
+
+  const isDownload = req.query.download === '1';
+  if (isDownload) {
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  }
+
+  if (req.method === 'HEAD') {
+    res.setHeader('Content-Length', String(fileSize));
+    res.status(200).end();
     return;
   }
-  res.sendFile(filePath);
+
+  if (fileSize === 0) {
+    res.setHeader('Content-Length', '0');
+    res.status(200).end();
+    return;
+  }
+
+  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+  if (!isDownload && rangeHeader) {
+    const parsedRange = parseSingleByteRange(rangeHeader, fileSize, MAX_MEDIA_RANGE_BYTES);
+    if (parsedRange === 'unsatisfiable') {
+      res.setHeader('Content-Range', `bytes */${fileSize}`);
+      res.status(416).end();
+      return;
+    }
+    if (parsedRange) {
+      const chunkLength = parsedRange.end - parsedRange.start + 1;
+      res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${fileSize}`);
+      res.setHeader('Content-Length', String(chunkLength));
+      res.status(206);
+      pipeFileStream(filePath, res, parsedRange);
+      return;
+    }
+  }
+
+  // For full responses larger than 16 MiB (e.g., Download MP4 or Range-less player request),
+  // omit Content-Length so Node streams via HTTP/1.1 Transfer-Encoding: chunked without
+  // tripping Cloud Run's 32 MiB buffered response limit.
+  if (fileSize <= MAX_BUFFERED_RESPONSE_BYTES) {
+    res.setHeader('Content-Length', String(fileSize));
+  }
+  res.status(200);
+  pipeFileStream(filePath, res);
 });
 
 app.delete('/api/media/:folder/:filename', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -321,7 +577,12 @@ app.post('/api/ai/idea', requireAuth, async (req: AuthenticatedRequest, res: Res
   } catch (err) {
     const msg = formatGeminiError(err, 'Story idea generation failed.');
     console.error('[POST /api/ai/idea]', msg);
-    const status = /not configured/i.test(msg) ? 503 : 502;
+    // Avoid 502/503 here so the preview proxy never replaces this JSON error with warmup.html
+    const status = /429|quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)
+      ? 429
+      : /credit|billing/i.test(msg)
+        ? 402
+        : 500;
     res.status(status).json({ error: msg });
   }
 });
@@ -356,13 +617,17 @@ app.post('/api/ai/script', requireAuth, async (req: AuthenticatedRequest, res: R
   } catch (err) {
     const msg = formatGeminiError(err, 'Script generation failed.');
     console.error('[POST /api/ai/script]', msg);
-    const status = /not configured/i.test(msg) ? 503 : 502;
+    const status = /429|quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)
+      ? 429
+      : /credit|billing/i.test(msg)
+        ? 402
+        : 500;
     res.status(status).json({ error: msg });
   }
 });
 
 const polishSchema = z.object({
-  provider: providerEnum.default('anthropic'),
+  provider: providerEnum.default('gemini'),
   language: z.enum(['English', 'Tamil']),
   targetDurationSec: z.number().min(10).max(360),
   location: z.string().max(160).optional(),
@@ -397,7 +662,11 @@ app.post('/api/ai/polish', requireAuth, async (req: AuthenticatedRequest, res: R
   } catch (err) {
     const msg = formatGeminiError(err, 'Dialogue polishing failed.');
     console.error('[POST /api/ai/polish]', msg);
-    const status = /not configured/i.test(msg) ? 503 : 502;
+    const status = /429|rate limit|RESOURCE_EXHAUSTED/i.test(msg)
+      ? 429
+      : /credit|billing|quota/i.test(msg)
+        ? 402
+        : 500;
     res.status(status).json({ error: msg });
   }
 });
@@ -435,7 +704,11 @@ app.post('/api/ai/scenes', requireAuth, async (req: AuthenticatedRequest, res: R
   } catch (err) {
     const msg = formatGeminiError(err, 'Scene prompt generation failed.');
     console.error('[POST /api/ai/scenes]', msg);
-    const status = /not configured/i.test(msg) ? 503 : 502;
+    const status = /429|quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)
+      ? 429
+      : /credit|billing/i.test(msg)
+        ? 402
+        : 500;
     res.status(status).json({ error: msg });
   }
 });
@@ -466,7 +739,11 @@ app.post('/api/ai/metadata', requireAuth, async (req: AuthenticatedRequest, res:
   } catch (err) {
     const msg = formatGeminiError(err, 'Metadata generation failed.');
     console.error('[POST /api/ai/metadata]', msg);
-    const status = /not configured/i.test(msg) ? 503 : 502;
+    const status = /429|quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)
+      ? 429
+      : /credit|billing/i.test(msg)
+        ? 402
+        : 500;
     res.status(status).json({ error: msg });
   }
 });
@@ -530,7 +807,7 @@ app.post('/api/ai/tts', requireAuth, async (req: AuthenticatedRequest, res: Resp
     const rawMsg = formatGeminiError(err, 'Voice preview synthesis failed.');
     console.error('[POST /api/ai/tts]', rawMsg);
     if (/not configured/i.test(rawMsg)) {
-      res.status(503).json({ error: rawMsg });
+      res.status(500).json({ error: rawMsg });
       return;
     }
     if (/429|quota|rate limit|daily limit|RESOURCE_EXHAUSTED/i.test(rawMsg)) {
@@ -541,7 +818,7 @@ app.post('/api/ai/tts', requireAuth, async (req: AuthenticatedRequest, res: Resp
       });
       return;
     }
-    res.status(502).json({ error: rawMsg });
+    res.status(500).json({ error: rawMsg });
   }
 });
 
@@ -637,7 +914,7 @@ app.post('/api/uploads/scene/init', requireAuth, async (req: AuthenticatedReques
   const safeExt = ALLOWED_VIDEO_EXTS.has(rawExt) ? rawExt : '.mp4';
   const chunkSize = parsed.data.chunkSize ?? DEFAULT_CHUNK_BYTES;
   const totalChunks = Math.ceil(totalSize / chunkSize);
-  if (totalChunks > 200) {
+  if (totalChunks > MAX_TOTAL_CHUNKS) {
     res.status(400).json({ error: 'Video exceeds maximum chunk count.' });
     return;
   }
@@ -651,7 +928,7 @@ app.post('/api/uploads/scene/init', requireAuth, async (req: AuthenticatedReques
     await fh.truncate(totalSize);
     await fh.close();
 
-    chunkUploadSessions.set(uploadId, {
+    const session: ChunkUploadSession = {
       uploadId,
       uid,
       originalName: originalName.slice(0, 260),
@@ -664,7 +941,9 @@ app.post('/api/uploads/scene/init', requireAuth, async (req: AuthenticatedReques
       partPath,
       receivedChunks: new Set<number>(),
       createdAt: Date.now(),
-    });
+    };
+    await persistChunkSessionMeta(session);
+    chunkUploadSessions.set(uploadId, session);
     res.json({ uploadId, chunkSize, totalChunks });
   } catch (err) {
     fs.rm(tempDir, { recursive: true, force: true }, () => {});
@@ -688,7 +967,7 @@ app.post(
       res.status(400).json({ error: 'Invalid upload chunk parameters.' });
       return;
     }
-    const session = chunkUploadSessions.get(uploadId);
+    const session = await getOrRecoverChunkSession(uploadId);
     if (!session || session.uid !== req.authUser!.uid) {
       res.status(404).json({ error: 'Upload session expired or not found. Please retry upload.' });
       return;
@@ -716,6 +995,7 @@ app.post(
       fh = await fs.promises.open(session.partPath, 'r+');
       await fh.write(req.body, 0, req.body.length, offset);
       session.receivedChunks.add(chunkIndex);
+      await persistChunkSessionMeta(session).catch(() => {});
       res.json({
         ok: true,
         chunkIndex,
@@ -744,7 +1024,7 @@ app.post('/api/uploads/scene/complete', requireAuth, async (req: AuthenticatedRe
     return;
   }
   const { uploadId } = parsed.data;
-  const session = chunkUploadSessions.get(uploadId);
+  const session = await getOrRecoverChunkSession(uploadId);
   if (!session || session.uid !== req.authUser!.uid) {
     res.status(404).json({ error: 'Upload session expired or not found. Please retry upload.' });
     return;
@@ -789,10 +1069,10 @@ app.post('/api/uploads/scene/complete', requireAuth, async (req: AuthenticatedRe
   }
 });
 
-app.delete('/api/uploads/scene/:uploadId', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.delete('/api/uploads/scene/:uploadId', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const uploadId = String(req.params.uploadId || '').trim();
   if (isValidUploadUuid(uploadId)) {
-    const session = chunkUploadSessions.get(uploadId);
+    const session = await getOrRecoverChunkSession(uploadId);
     if (session && session.uid === req.authUser!.uid) {
       cleanupChunkSession(uploadId);
     }
@@ -867,17 +1147,17 @@ const renderSchema = z.object({
     .array(
       z.object({
         filename: z.string().min(1).max(200),
-        trimStartSec: z.number().min(0).max(300),
-        trimEndSec: z.number().min(0).max(300),
+        trimStartSec: z.number().min(0).max(600),
+        trimEndSec: z.number().min(0).max(600),
         volume: z.number().min(0).max(2),
-        durationSec: z.number().min(0).max(300),
+        durationSec: z.number().min(0).max(600),
         hasAudio: z.boolean(),
       }),
     )
     .min(1)
-    .max(60),
+    .max(100),
   resolutionPreset: z.enum(['1920x1080', '1280x720', '1080x1920']).default('1920x1080'),
-  fps: z.number().min(24).max(60).default(30),
+  fps: z.number().min(15).max(60).default(30),
   transition: z.enum(['none', 'fade', 'dissolve', 'wipeleft']).default('none'),
   transitionDurationSec: z.number().min(0).max(1).default(0.35),
   bgmFilename: z.string().max(200).optional(),
@@ -907,12 +1187,73 @@ app.post('/api/video/render', requireAuth, (req: AuthenticatedRequest, res: Resp
 });
 
 app.get('/api/video/render/:jobId', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const job = getRenderJob(String(req.params.jobId || ''), req.authUser!.uid);
+  const rawJobId = String(req.params.jobId || '').trim();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawJobId)) {
+    res.status(400).json({ error: 'Invalid render job ID.' });
+    return;
+  }
+  const job = getRenderJob(rawJobId, req.authUser!.uid);
   if (!job) {
     res.status(404).json({ error: 'Render job not found.' });
     return;
   }
   res.json(job);
+});
+
+// ---------- Standalone YouTube Shorts Routes (<=20s, isolated from episode continuity) ----------
+
+const shortScriptSchema = z.object({
+  topic: z.string().max(300).optional(),
+  vibe: z.string().max(80).optional(),
+  language: z.enum(['English', 'Tamil']).default('Tamil'),
+  targetDurationSec: z.number().min(8).max(20).default(18),
+  voiceJ: z.string().min(1).max(100),
+  voiceJK: z.string().min(1).max(100),
+  channelHandle: z.string().max(100).optional(),
+});
+
+app.post('/api/ai/short-script', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = shortScriptSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid Shorts script request.' });
+    return;
+  }
+  try {
+    const result = await generateShortScript({
+      ...parsed.data,
+      channelHandle: parsed.data.channelHandle || DEFAULT_TARGET_HANDLE,
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Failed to generate YouTube Short script.');
+    const isQuota = /quota|rate limit|429|resource_exhausted/i.test(msg);
+    res.status(isQuota ? 429 : 500).json({ error: msg });
+  }
+});
+
+const promoteShortSchema = z.object({
+  shortId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  sceneFilename: z.string().min(1).max(200),
+});
+
+app.post('/api/shorts/promote-render', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = promoteShortSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid Short video request.' });
+    return;
+  }
+  try {
+    const result = await promoteShortClipToRender(
+      req.authUser!.uid,
+      parsed.data.shortId,
+      parsed.data.sceneFilename,
+    );
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Unable to prepare vertical Short video.',
+    });
+  }
 });
 
 // ---------- YouTube OAuth 2.0 & Data API v3 Routes ----------
@@ -935,7 +1276,7 @@ app.get('/api/youtube/auth-url', requireAuth, (req: AuthenticatedRequest, res: R
     const url = buildYouTubeAuthUrl(req.authUser!.uid, expectedHandle);
     res.json({ url });
   } catch (err) {
-    res.status(503).json({
+    res.status(500).json({
       error: err instanceof Error ? err.message : 'YouTube OAuth not configured.',
     });
   }
@@ -1056,7 +1397,7 @@ app.get('/api/youtube/video-status/:videoId', requireAuth, async (req: Authentic
     const status = await checkYouTubeVideoStatus(req.authUser!.uid, String(req.params.videoId || ''));
     res.json(status);
   } catch (err) {
-    res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to check YouTube video status.' });
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to check YouTube video status.' });
   }
 });
 
@@ -1079,7 +1420,10 @@ app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction)
   } else if (errObj?.type === 'entity.too.large') {
     status = 413;
   } else if (typeof errObj?.status === 'number' && errObj.status >= 400 && errObj.status < 600) {
-    status = errObj.status;
+    // Remap 403/502/503/504 so preview nginx proxy_intercept_errors never masks our JSON error body
+    if (errObj.status === 403) status = 401;
+    else if (errObj.status >= 502 && errObj.status <= 504) status = 500;
+    else status = errObj.status;
   } else if (message.startsWith('Unsupported ')) {
     status = 400;
   }
@@ -1088,15 +1432,51 @@ app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction)
 
 // ---------- Vite Dev Middleware / Production Static Serving ----------
 
+function parseCliFlag(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag);
+  if (idx >= 0 && idx + 1 < process.argv.length) {
+    return process.argv[idx + 1];
+  }
+  const prefix = `${flag}=`;
+  const eq = process.argv.find((arg) => arg.startsWith(prefix));
+  return eq ? eq.slice(prefix.length) : undefined;
+}
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
+  const cliPortRaw = parseCliFlag('--port') || process.env.npm_config_port;
+  // In dev, nginx occupies process.env.PORT (8080) and proxies to port 3000, so never inherit 8080.
+  const defaultPort = isProd ? Number(process.env.PORT || 3000) : 3000;
+  const parsedPort = Number(cliPortRaw || defaultPort);
+  let port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
+  const host = parseCliFlag('--host') || process.env.npm_config_host || '0.0.0.0';
+
+  let viteInstance: Awaited<ReturnType<typeof import('vite').createServer>> | null = null;
 
   if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
+    // Initialize Vite asynchronously while Express binds port 3000 immediately so cold starts
+    // never time out health checks; incoming page requests await viteReady seamlessly.
+    const viteReady = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: false,
+          allowedHosts: true,
+        },
+        appType: 'spa',
+      }),
+    );
+
+    viteReady
+      .then((vite) => {
+        viteInstance = vite;
+      })
+      .catch((err) => {
+        console.error('[server] Failed to initialize Vite dev middleware:', err);
+        process.exit(1);
+      });
+
     // Prevent browsers from pinning stale pre-bundled chunk graphs across container restarts
     app.use((req, res, next) => {
       if (req.url.startsWith('/node_modules/.vite/')) {
@@ -1110,7 +1490,16 @@ async function startServer() {
       }
       next();
     });
-    app.use(vite.middlewares);
+
+    app.use((req, res, next) => {
+      if (viteInstance) {
+        viteInstance.middlewares(req, res, next);
+        return;
+      }
+      viteReady
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
+    });
   } else {
     const distDir = path.resolve(ROOT_DIR, 'dist');
     app.use(express.static(distDir));
@@ -1119,10 +1508,71 @@ async function startServer() {
     });
   }
 
-  const port = Number(process.env.PORT || 3000);
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`J & JK Creators server listening on http://0.0.0.0:${port}`);
+  const httpServer = http.createServer(app);
+  // Keep sockets open longer than nginx/Cloud Run idle timeout to prevent 502 keep-alive races
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 300_000;
+
+  let listenAttempts = 0;
+  const maxListenAttempts = 8;
+
+  const tryListen = () => {
+    listenAttempts += 1;
+    httpServer.listen(port, host);
+  };
+
+  httpServer.on('listening', () => {
+    console.log(`J & JK Creators server listening on http://${host}:${port}`);
+  });
+
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      // In nginx-fronted production previews, PORT=8080 may be owned by nginx while upstream is 3000.
+      if (isProd && !cliPortRaw && port === 8080) {
+        console.warn('[server] Port 8080 is occupied by reverse proxy; falling back to port 3000.');
+        port = 3000;
+        listenAttempts = 0;
+        setTimeout(tryListen, 50);
+        return;
+      }
+      if (listenAttempts < maxListenAttempts) {
+        console.warn(
+          `[server] Port ${port} busy during restart (attempt ${listenAttempts}/${maxListenAttempts}), retrying...`,
+        );
+        setTimeout(tryListen, 300);
+        return;
+      }
+    }
+    console.error('[server] HTTP listen error:', err);
+    process.exit(1);
+  });
+
+  tryListen();
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[server] Received ${signal}, shutting down cleanly...`);
+    // Close keep-alive sockets immediately so port 3000 frees in milliseconds during restarts
+    httpServer.closeIdleConnections?.();
+    httpServer.close(() => {
+      const closeVite = viteInstance ? viteInstance.close().catch(() => {}) : Promise.resolve();
+      void closeVite.finally(() => process.exit(0));
+    });
+    httpServer.closeAllConnections?.();
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('[server] Unhandled promise rejection:', reason);
   });
 }
 
-void startServer();
+startServer().catch((err) => {
+  console.error('[server] Fatal startup error:', err);
+  process.exit(1);
+});

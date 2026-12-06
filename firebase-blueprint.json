@@ -298,6 +298,48 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "storyId", "idempotencyKey", "channelId", "channelHandle", "uploadStatus", "processingStatus", "privacyStatus", "thumbnailUploaded", "retryCount", "createdAt", "updatedAt"]
+    },
+    "YouTubeShort": {
+      "title": "YouTubeShort",
+      "description": "Standalone <=20s vertical 9:16 YouTube Short isolated from main episode continuity.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "topic": { "type": "string", "maxLength": 300 },
+        "vibe": { "type": "string", "maxLength": 80 },
+        "language": { "type": "string", "enum": ["English", "Tamil"] },
+        "targetDurationSec": { "type": "number" },
+        "voiceJ": { "type": "string", "maxLength": 100 },
+        "voiceJK": { "type": "string", "maxLength": 100 },
+        "hook": { "type": "string", "maxLength": 500 },
+        "fullScript": { "type": "string", "maxLength": 5000 },
+        "punchline": { "type": "string", "maxLength": 500 },
+        "clipsJson": { "type": "string", "maxLength": 16000 },
+        "sourceClipsJson": { "type": "string", "maxLength": 4000 },
+        "renderFilename": { "type": "string", "maxLength": 260 },
+        "renderDurationSec": { "type": "number" },
+        "renderWidth": { "type": "number" },
+        "renderHeight": { "type": "number" },
+        "renderFps": { "type": "number" },
+        "renderSizeBytes": { "type": "number" },
+        "seoTitle": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 5000 },
+        "tags": { "type": "array" },
+        "hashtags": { "type": "array" },
+        "privacyStatus": { "type": "string", "enum": ["private", "unlisted", "public"] },
+        "publishMode": { "type": "string", "enum": ["now", "schedule"] },
+        "scheduledAtUtc": { "type": "string", "maxLength": 64 },
+        "approved": { "type": "boolean" },
+        "approvedAt": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["draft", "script_ready", "video_ready", "approved", "scheduled", "published", "upload_failed"] },
+        "youtubeVideoId": { "type": "string", "maxLength": 40 },
+        "youtubeUrl": { "type": "string", "maxLength": 200 },
+        "errorMessage": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "language", "targetDurationSec", "voiceJ", "voiceJK", "approved", "status", "privacyStatus", "publishMode", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -352,6 +394,10 @@
     "/youtube_uploads/{uploadId}": {
       "schema": { "$ref": "#/entities/YouTubeUpload" },
       "description": "YouTube Data API v3 upload audit and status records per story."
+    },
+    "/youtube_shorts/{shortId}": {
+      "schema": { "$ref": "#/entities/YouTubeShort" },
+      "description": "Standalone <=20s vertical 9:16 YouTube Shorts kept separate from main episode continuity."
     }
   }
 }

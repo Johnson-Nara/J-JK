@@ -86,7 +86,9 @@ export function SettingsView({
   onRefreshYouTube,
 }: SettingsViewProps) {
   const [displayName, setDisplayName] = useState(profile.displayName);
-  const [defaultLanguage, setDefaultLanguage] = useState<StoryLanguage>(profile.defaultLanguage);
+  const [defaultLanguage, setDefaultLanguage] = useState<StoryLanguage>(
+    profile.defaultLanguage || 'Tamil',
+  );
   const [defaultTimezone, setDefaultTimezone] = useState(profile.defaultTimezone || 'UTC');
   const [targetHandle, setTargetHandle] = useState(
     profile.targetChannelHandle || DEFAULT_TARGET_HANDLE,
@@ -97,7 +99,7 @@ export function SettingsView({
   const charJK = characters.find((c) => c.code === 'JK');
 
   const [englishVoiceJ, setEnglishVoiceJ] = useState(charJ?.englishVoice || 'Fenrir');
-  const [englishVoiceJK, setEnglishVoiceJK] = useState(charJK?.englishVoice || 'Autonoe');
+  const [englishVoiceJK, setEnglishVoiceJK] = useState(charJK?.englishVoice || 'Aoede');
   const [tamilVoiceJ, setTamilVoiceJ] = useState(
     charJ?.tamilVoice || profile.tamilVoiceJ || TAMIL_VOICE_PRESETS_J[0],
   );
@@ -123,7 +125,7 @@ export function SettingsView({
 
   useEffect(() => {
     setDisplayName(profile.displayName);
-    setDefaultLanguage(profile.defaultLanguage);
+    setDefaultLanguage(profile.defaultLanguage || 'Tamil');
     setDefaultTimezone(profile.defaultTimezone || 'UTC');
     setTargetHandle(profile.targetChannelHandle || DEFAULT_TARGET_HANDLE);
   }, [profile]);
@@ -529,8 +531,9 @@ export function SettingsView({
         <CardHeader>
           <CardTitle>Consistent Character Voice Presets</CardTitle>
           <CardDescription>
-            English defaults keep J on Fenrir and JK on Autonoe. Configure Tamil presets used across
-            all scripts, scene prompts, and optional TTS narration tracks.
+            Default voices keep J on Fenrir and JK on Aoede (Tamil: Fenrir Conversational &amp;
+            Aoede Playful). Configure presets used across all scripts, scene prompts, and optional
+            TTS narration tracks.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-5">
@@ -549,6 +552,7 @@ export function SettingsView({
                       {ENGLISH_VOICE_PRESETS_J.map((v) => (
                         <SelectItem key={v} value={v}>
                           {v}
+                          {v === 'Fenrir' ? ' (Default)' : ''}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -579,6 +583,7 @@ export function SettingsView({
                       {TAMIL_VOICE_PRESETS_J.map((v) => (
                         <SelectItem key={v} value={v}>
                           {v}
+                          {v === 'Fenrir (Tamil Conversational)' ? ' (Default)' : ''}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -607,7 +612,7 @@ export function SettingsView({
                   lastVoiceAttempt.J?.text ||
                   "Hey, I'm J! Trust me, this plan is totally going to work."
                 }
-                fallbackLang={lastVoiceAttempt.J?.language || 'English'}
+                fallbackLang={lastVoiceAttempt.J?.language || 'Tamil'}
                 onRetry={
                   lastVoiceAttempt.J
                     ? () =>
@@ -616,7 +621,7 @@ export function SettingsView({
                           lastVoiceAttempt.J!.preset,
                           lastVoiceAttempt.J!.language,
                         )
-                    : () => void previewVoice('J_en', englishVoiceJ, 'English')
+                    : () => void previewVoice('J_ta', tamilVoiceJ, 'Tamil')
                 }
                 onDismiss={() => dismissVoiceSample('J')}
               />
@@ -636,6 +641,7 @@ export function SettingsView({
                       {ENGLISH_VOICE_PRESETS_JK.map((v) => (
                         <SelectItem key={v} value={v}>
                           {v}
+                          {v === 'Aoede' ? ' (Default)' : ''}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -666,6 +672,7 @@ export function SettingsView({
                       {TAMIL_VOICE_PRESETS_JK.map((v) => (
                         <SelectItem key={v} value={v}>
                           {v}
+                          {v === 'Aoede (Tamil Playful)' ? ' (Default)' : ''}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -694,7 +701,7 @@ export function SettingsView({
                   lastVoiceAttempt.JK?.text ||
                   "I'm JK. Every time he says trust me, we end up in trouble."
                 }
-                fallbackLang={lastVoiceAttempt.JK?.language || 'English'}
+                fallbackLang={lastVoiceAttempt.JK?.language || 'Tamil'}
                 onRetry={
                   lastVoiceAttempt.JK
                     ? () =>
@@ -703,7 +710,7 @@ export function SettingsView({
                           lastVoiceAttempt.JK!.preset,
                           lastVoiceAttempt.JK!.language,
                         )
-                    : () => void previewVoice('JK_en', englishVoiceJK, 'English')
+                    : () => void previewVoice('JK_ta', tamilVoiceJK, 'Tamil')
                 }
                 onDismiss={() => dismissVoiceSample('JK')}
               />

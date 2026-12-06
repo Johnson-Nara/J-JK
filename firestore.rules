@@ -788,5 +788,90 @@ service cloud.firestore {
         );
       allow delete: if false;
     }
+
+    // 14. youtube_shorts (Standalone <=20s vertical YouTube Shorts — isolated from main episode continuity)
+    function isValidYouTubeShort(d) {
+      return d.keys().hasAll([
+          'ownerId', 'title', 'language', 'targetDurationSec', 'voiceJ', 'voiceJK',
+          'approved', 'status', 'privacyStatus', 'publishMode', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'ownerId', 'title', 'topic', 'vibe', 'language', 'targetDurationSec',
+          'voiceJ', 'voiceJK', 'hook', 'fullScript', 'punchline',
+          'clipsJson', 'sourceClipsJson',
+          'renderFilename', 'renderDurationSec', 'renderWidth', 'renderHeight',
+          'renderFps', 'renderSizeBytes',
+          'seoTitle', 'description', 'tags', 'hashtags',
+          'privacyStatus', 'publishMode', 'scheduledAtUtc',
+          'approved', 'approvedAt', 'status',
+          'youtubeVideoId', 'youtubeUrl', 'errorMessage',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(d.ownerId) && d.ownerId == request.auth.uid
+        && isStr(d.title, 1, 140)
+        && isOptStr(d, 'topic', 300)
+        && isOptStr(d, 'vibe', 80)
+        && d.language in ['English', 'Tamil']
+        && d.targetDurationSec is number && d.targetDurationSec >= 5 && d.targetDurationSec <= 20
+        && isStr(d.voiceJ, 1, 100)
+        && isStr(d.voiceJK, 1, 100)
+        && isOptStr(d, 'hook', 500)
+        && isOptStr(d, 'fullScript', 5000)
+        && isOptStr(d, 'punchline', 500)
+        && isOptStr(d, 'clipsJson', 16000)
+        && isOptStr(d, 'sourceClipsJson', 4000)
+        && isOptStr(d, 'renderFilename', 260)
+        && (!('renderDurationSec' in d) || (d.renderDurationSec is number && d.renderDurationSec >= 0 && d.renderDurationSec <= 180))
+        && (!('renderWidth' in d) || (d.renderWidth is number && d.renderWidth >= 0 && d.renderWidth <= 4320))
+        && (!('renderHeight' in d) || (d.renderHeight is number && d.renderHeight >= 0 && d.renderHeight <= 7680))
+        && (!('renderFps' in d) || (d.renderFps is number && d.renderFps >= 0 && d.renderFps <= 120))
+        && (!('renderSizeBytes' in d) || (d.renderSizeBytes is number && d.renderSizeBytes >= 0 && d.renderSizeBytes <= 536870912))
+        && isOptStr(d, 'seoTitle', 100)
+        && isOptStr(d, 'description', 5000)
+        && (!('tags' in d) || isBoundedStringList(d.tags, 30, 80))
+        && (!('hashtags' in d) || isBoundedStringList(d.hashtags, 20, 60))
+        && d.privacyStatus in ['private', 'unlisted', 'public']
+        && d.publishMode in ['now', 'schedule']
+        && isOptStr(d, 'scheduledAtUtc', 64)
+        && d.approved is bool
+        && isOptStr(d, 'approvedAt', 64)
+        && d.status in ['draft', 'script_ready', 'video_ready', 'approved', 'scheduled', 'published', 'upload_failed']
+        && isOptStr(d, 'youtubeVideoId', 40)
+        && isOptStr(d, 'youtubeUrl', 200)
+        && isOptStr(d, 'errorMessage', 2000)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    match /youtube_shorts/{shortId} {
+      allow get: if isSignedIn() && isValidId(shortId) && isOwnerField(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified() && isValidId(shortId)
+        && isValidYouTubeShort(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(shortId)
+        && isValidYouTubeShort(incoming())
+        && isOwnerField(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status != 'published'
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'topic', 'vibe', 'language', 'targetDurationSec',
+          'voiceJ', 'voiceJK', 'hook', 'fullScript', 'punchline',
+          'clipsJson', 'sourceClipsJson',
+          'renderFilename', 'renderDurationSec', 'renderWidth', 'renderHeight',
+          'renderFps', 'renderSizeBytes',
+          'seoTitle', 'description', 'tags', 'hashtags',
+          'privacyStatus', 'publishMode', 'scheduledAtUtc',
+          'approved', 'approvedAt', 'status',
+          'youtubeVideoId', 'youtubeUrl', 'errorMessage',
+          'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(shortId)
+        && isOwnerField(existing().ownerId)
+        && existing().status != 'published';
+    }
   }
 }

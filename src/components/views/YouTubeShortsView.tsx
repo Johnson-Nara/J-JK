@@ -1,0 +1,1957 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  ExternalLink,
+  Film,
+  Plus,
+  RefreshCw,
+  Save,
+  Smartphone,
+  Sparkles,
+  Trash2,
+  Upload,
+  Volume2,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Progress } from '@/components/ui/controls';
+import { Input, Textarea } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { StatusText } from '@/components/StatusText';
+import {
+  apiGenerateShortScript,
+  apiGetRenderJob,
+  apiGetYouTubeUploadJob,
+  apiPromoteShortRender,
+  apiStartRender,
+  apiStartYouTubeUpload,
+  apiSynthesizeVoicePreview,
+  apiUploadSceneVideo,
+  deleteMediaFile,
+  signMediaUrls,
+  stopActiveAudioPreview,
+  type YouTubeUploadJobDTO,
+} from '@/lib/api';
+import {
+  deleteYouTubeShortDoc,
+  listUserShorts,
+  saveYouTubeShort,
+} from '@/lib/firestore';
+import { formatBytes } from '@/lib/utils';
+import {
+  ASSET_J_SHEET,
+  ASSET_JK_SHEET,
+  DEFAULT_TARGET_HANDLE,
+  ORIGINAL_CHARACTERS,
+  type CharacterDoc,
+  type ShortClipPrompt,
+  type ShortSourceClip,
+  type StoryLanguage,
+  type UserProfileDoc,
+  type YouTubeShortDoc,
+  type YouTubeShortStatus,
+  type YouTubeStatusResponse,
+} from '@/types/studio';
+
+const SHORT_VIBES = [
+  'Quick Standalone Comedy',
+  'Relatable Daily Gag',
+  'Mind-Blowing Mini Fact',
+  'Bible 15s Thought',
+  'Surprise Twist Loop',
+];
+
+const SHORT_DURATIONS = [10, 15, 18, 20] as const;
+
+function safeParseJson<T>(raw: string | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as T;
+    return Array.isArray(fallback) ? (Array.isArray(parsed) ? parsed : fallback) : parsed;
+  } catch {
+    return fallback;
+  }
+}
+
+function resolveCharacterVoices(
+  language: StoryLanguage,
+  profile: UserProfileDoc,
+  characters: CharacterDoc[],
+): { voiceJ: string; voiceJK: string } {
+  const charJ = characters.find((c) => c.code === 'J');
+  const charJK = characters.find((c) => c.code === 'JK');
+  if (language === 'Tamil') {
+    return {
+      voiceJ:
+        profile.tamilVoiceJ ||
+        charJ?.tamilVoice ||
+        ORIGINAL_CHARACTERS[0].defaultTamilVoice,
+      voiceJK:
+        profile.tamilVoiceJK ||
+        charJK?.tamilVoice ||
+        ORIGINAL_CHARACTERS[1].defaultTamilVoice,
+    };
+  }
+  return {
+    voiceJ: charJ?.englishVoice || ORIGINAL_CHARACTERS[0].defaultEnglishVoice,
+    voiceJK: charJK?.englishVoice || ORIGINAL_CHARACTERS[1].defaultEnglishVoice,
+  };
+}
+
+function getStatusMeta(status: YouTubeShortStatus): {
+  label: string;
+  tone: 'neutral' | 'violet' | 'amber' | 'green' | 'red';
+} {
+  switch (status) {
+    case 'published':
+      return { label: 'Published', tone: 'green' };
+    case 'scheduled':
+      return { label: 'Scheduled', tone: 'green' };
+    case 'approved':
+      return { label: 'Approved for Upload', tone: 'green' };
+    case 'video_ready':
+      return { label: 'Ready for Review', tone: 'violet' };
+    case 'script_ready':
+      return { label: 'Script Ready', tone: 'violet' };
+    case 'upload_failed':
+      return { label: 'Upload Failed', tone: 'red' };
+    default:
+      return { label: 'Draft', tone: 'neutral' };
+  }
+}
+
+function isVerticalRatio(width?: number, height?: number): boolean {
+  return Boolean(width && height && height > width);
+}
+
+interface YouTubeShortsViewProps {
+  uid: string;
+  profile: UserProfileDoc;
+  characters: CharacterDoc[];
+  targetHandle: string;
+  ytStatus: YouTubeStatusResponse | null;
+  onConnectYouTube: () => Promise<void>;
+}
+
+export function YouTubeShortsView({
+  uid,
+  profile,
+  characters,
+  targetHandle,
+  ytStatus,
+  onConnectYouTube,
+}: YouTubeShortsViewProps) {
+  const defaultLang: StoryLanguage = profile.defaultLanguage === 'English' ? 'English' : 'Tamil';
+  const channelHandle = targetHandle || DEFAULT_TARGET_HANDLE;
+
+  const [shorts, setShorts] = useState<YouTubeShortDoc[]>([]);
+  const [loadingList, setLoadingList] = useState(true);
+  const [activeId, setActiveId] = useState<string | null>(null);
+
+  // Editable draft fields (strictly standalone — never writes to stories/episodes!)
+  const [language, setLanguage] = useState<StoryLanguage>(defaultLang);
+  const [targetDurationSec, setTargetDurationSec] = useState<number>(20);
+  const [vibe, setVibe] = useState<string>(SHORT_VIBES[0]);
+  const [topic, setTopic] = useState<string>('');
+  const [title, setTitle] = useState<string>('');
+  const [hook, setHook] = useState<string>('');
+  const [fullScript, setFullScript] = useState<string>('');
+  const [punchline, setPunchline] = useState<string>('');
+  const [clips, setClips] = useState<ShortClipPrompt[]>([]);
+  const [sourceClips, setSourceClips] = useState<ShortSourceClip[]>([]);
+
+  // Prepared vertical MP4 in storage/renders/<uid>
+  const [renderMeta, setRenderMeta] = useState<{
+    filename: string;
+    durationSec: number;
+    width: number;
+    height: number;
+    fps: number;
+    sizeBytes: number;
+  } | null>(null);
+  const [signedUrls, setSignedUrls] = useState<Record<string, { url: string; exists: boolean }>>({});
+
+  // Review, SEO & Approval fields
+  const [seoTitle, setSeoTitle] = useState<string>('');
+  const [description, setDescription] = useState<string>('');
+  const [tagsText, setTagsText] = useState<string>('shorts, youtube shorts, J and JK, cartoon comedy');
+  const [hashtags, setHashtags] = useState<string[]>(['#Shorts', '#JandJK']);
+  const [privacyStatus, setPrivacyStatus] = useState<'private' | 'unlisted' | 'public'>('public');
+  const [publishMode, setPublishMode] = useState<'now' | 'schedule'>('now');
+  const [scheduledLocal, setScheduledLocal] = useState<string>('');
+  const [checkVideo, setCheckVideo] = useState(false);
+  const [checkMetadata, setCheckMetadata] = useState(false);
+  const [approved, setApproved] = useState(false);
+  const [approvedAt, setApprovedAt] = useState('');
+  const [status, setStatus] = useState<YouTubeShortStatus>('draft');
+  const [youtubeVideoId, setYoutubeVideoId] = useState('');
+  const [youtubeUrl, setYoutubeUrl] = useState('');
+  const [errorMessage, setErrorMessage] = useState('');
+
+  // Action states
+  const [generating, setGenerating] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [copiedClip, setCopiedClip] = useState<number | null>(null);
+  const [playingClipAudio, setPlayingClipAudio] = useState<number | null>(null);
+  const [clipAudioUrls, setClipAudioUrls] = useState<Record<number, string>>({});
+
+  const [uploadMode, setUploadMode] = useState<'single' | 'two-clips'>('single');
+  const [uploadingSlot, setUploadingSlot] = useState<number | null>(null);
+  const [uploadPct, setUploadPct] = useState(0);
+  const [mergeTransition, setMergeTransition] = useState<'none' | 'fade' | 'dissolve'>('none');
+  const [preparingVideo, setPreparingVideo] = useState(false);
+  const [preparePct, setPreparePct] = useState(0);
+  const [prepareStage, setPrepareStage] = useState('');
+
+  const [videoReloadNonce, setVideoReloadNonce] = useState(0);
+  const [videoLoadError, setVideoLoadError] = useState(false);
+
+  const [ytUploading, setYtUploading] = useState(false);
+  const [ytUploadJob, setYtUploadJob] = useState<YouTubeUploadJobDTO | null>(null);
+
+  const renderPollRef = useRef<number | null>(null);
+  const ytPollRef = useRef<number | null>(null);
+  const uploadLaunchingRef = useRef(false);
+
+  const { voiceJ, voiceJK } = resolveCharacterVoices(language, profile, characters);
+  const isPublished = status === 'published' && Boolean(youtubeVideoId);
+  const isScheduled = status === 'scheduled' && Boolean(youtubeVideoId);
+  const isLockedPublished = isPublished || isScheduled;
+
+  const hydrateShortMedia = useCallback(async (doc: YouTubeShortDoc | null) => {
+    if (!doc) return;
+    const toSign: Array<{ folder: 'scenes' | 'renders'; filename: string }> = [];
+    const srcs = safeParseJson<ShortSourceClip[]>(doc.sourceClipsJson, []);
+    for (const s of srcs) {
+      if (s.filename) toSign.push({ folder: 'scenes', filename: s.filename });
+    }
+    if (doc.renderFilename) {
+      toSign.push({ folder: 'renders', filename: doc.renderFilename });
+    }
+    if (toSign.length === 0) return;
+    try {
+      const map = await signMediaUrls(toSign);
+      setSignedUrls((prev) => ({ ...prev, ...map }));
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  const loadIntoForm = useCallback(
+    (doc: YouTubeShortDoc) => {
+      setActiveId(doc.id);
+      setLanguage(doc.language === 'English' ? 'English' : 'Tamil');
+      setTargetDurationSec(Math.min(20, Math.max(8, doc.targetDurationSec || 20)));
+      setVibe(doc.vibe || SHORT_VIBES[0]);
+      setTopic(doc.topic || '');
+      setTitle(doc.title || '');
+      setHook(doc.hook || '');
+      setFullScript(doc.fullScript || '');
+      setPunchline(doc.punchline || '');
+      const parsedClips = safeParseJson<ShortClipPrompt[]>(doc.clipsJson, []);
+      setClips(parsedClips);
+      const parsedSources = safeParseJson<ShortSourceClip[]>(doc.sourceClipsJson, []);
+      setSourceClips(parsedSources);
+      setUploadMode(parsedSources.length > 1 || parsedClips.length > 1 ? 'two-clips' : 'single');
+      setRenderMeta(
+        doc.renderFilename
+          ? {
+              filename: doc.renderFilename,
+              durationSec: doc.renderDurationSec || 0,
+              width: doc.renderWidth || 0,
+              height: doc.renderHeight || 0,
+              fps: doc.renderFps || 30,
+              sizeBytes: doc.renderSizeBytes || 0,
+            }
+          : null,
+      );
+      setSeoTitle(doc.seoTitle || doc.title || '');
+      setDescription(doc.description || '');
+      setTagsText((doc.tags || []).join(', '));
+      setHashtags(doc.hashtags?.length ? doc.hashtags : ['#Shorts', '#JandJK']);
+      setPrivacyStatus(doc.privacyStatus || 'public');
+      setPublishMode(doc.publishMode || 'now');
+      if (doc.scheduledAtUtc) {
+        const d = new Date(doc.scheduledAtUtc);
+        if (!Number.isNaN(d.getTime())) {
+          const pad = (n: number) => String(n).padStart(2, '0');
+          setScheduledLocal(
+            `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`,
+          );
+        } else {
+          setScheduledLocal('');
+        }
+      } else {
+        setScheduledLocal('');
+      }
+      setApproved(Boolean(doc.approved));
+      setApprovedAt(doc.approvedAt || '');
+      setCheckVideo(Boolean(doc.approved));
+      setCheckMetadata(Boolean(doc.approved));
+      setStatus(doc.status || 'draft');
+      setYoutubeVideoId(doc.youtubeVideoId || '');
+      setYoutubeUrl(doc.youtubeUrl || '');
+      setErrorMessage(doc.errorMessage || '');
+      setVideoLoadError(false);
+      setYtUploadJob(null);
+      setClipAudioUrls({});
+      void hydrateShortMedia(doc);
+    },
+    [hydrateShortMedia],
+  );
+
+  const resetForNewShort = useCallback(() => {
+    stopActiveAudioPreview();
+    setActiveId(null);
+    setLanguage(defaultLang);
+    setTargetDurationSec(20);
+    setVibe(SHORT_VIBES[0]);
+    setTopic('');
+    setTitle('');
+    setHook('');
+    setFullScript('');
+    setPunchline('');
+    setClips([]);
+    setSourceClips([]);
+    setUploadMode('single');
+    setRenderMeta(null);
+    setSeoTitle('');
+    setDescription('');
+    setTagsText(
+      defaultLang === 'Tamil'
+        ? 'shorts, youtube shorts, J and JK, tamil comedy shorts, 2d cartoon'
+        : 'shorts, youtube shorts, J and JK, funny cartoon shorts, 2d cartoon',
+    );
+    setHashtags(['#Shorts', '#JandJK', defaultLang === 'Tamil' ? '#TamilShorts' : '#ComedyShorts']);
+    setPrivacyStatus('public');
+    setPublishMode('now');
+    setScheduledLocal('');
+    setCheckVideo(false);
+    setCheckMetadata(false);
+    setApproved(false);
+    setApprovedAt('');
+    setStatus('draft');
+    setYoutubeVideoId('');
+    setYoutubeUrl('');
+    setErrorMessage('');
+    setVideoLoadError(false);
+    setYtUploadJob(null);
+    setClipAudioUrls({});
+  }, [defaultLang]);
+
+  useEffect(() => {
+    let mounted = true;
+    setLoadingList(true);
+    void listUserShorts(uid)
+      .then((list) => {
+        if (!mounted) return;
+        setShorts(list);
+        if (list.length > 0) {
+          loadIntoForm(list[0]);
+        }
+      })
+      .catch((err) => {
+        if (mounted) {
+          toast.error(err instanceof Error ? err.message : 'Unable to load saved Shorts.');
+        }
+      })
+      .finally(() => {
+        if (mounted) setLoadingList(false);
+      });
+    return () => {
+      mounted = false;
+      if (renderPollRef.current) window.clearInterval(renderPollRef.current);
+      if (ytPollRef.current) window.clearInterval(ytPollRef.current);
+      stopActiveAudioPreview();
+    };
+  }, [uid, loadIntoForm]);
+
+  const upsertShortInList = (saved: YouTubeShortDoc) => {
+    setShorts((prev) => {
+      const idx = prev.findIndex((s) => s.id === saved.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = saved;
+        return next;
+      }
+      return [saved, ...prev];
+    });
+  };
+
+  const persistCurrentShort = async (
+    overrides: Partial<Omit<YouTubeShortDoc, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>> = {},
+    idOverride?: string | null,
+  ): Promise<YouTubeShortDoc> => {
+    const parsedTags = tagsText
+      .split(',')
+      .map((t) => t.trim().replace(/^#+/, ''))
+      .filter((t) => t.length >= 2)
+      .slice(0, 25);
+
+    const scheduledAtUtc =
+      publishMode === 'schedule' && scheduledLocal
+        ? (() => {
+            const d = new Date(scheduledLocal);
+            return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+          })()
+        : '';
+
+    const payload: Omit<YouTubeShortDoc, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'> = {
+      title: (title || seoTitle || topic || 'J & JK Quick Short').trim().slice(0, 140),
+      topic: topic.trim(),
+      vibe,
+      language,
+      targetDurationSec: Math.min(20, Math.max(8, targetDurationSec)),
+      voiceJ,
+      voiceJK,
+      hook: hook.trim(),
+      fullScript: fullScript.trim(),
+      punchline: punchline.trim(),
+      clipsJson: JSON.stringify(clips),
+      sourceClipsJson: JSON.stringify(sourceClips),
+      renderFilename: renderMeta?.filename || '',
+      renderDurationSec: renderMeta?.durationSec || 0,
+      renderWidth: renderMeta?.width || 0,
+      renderHeight: renderMeta?.height || 0,
+      renderFps: renderMeta?.fps || 30,
+      renderSizeBytes: renderMeta?.sizeBytes || 0,
+      seoTitle: (seoTitle || title || 'J & JK Quick Short #Shorts').trim().slice(0, 100),
+      description: description.trim(),
+      tags: parsedTags,
+      hashtags,
+      privacyStatus,
+      publishMode,
+      scheduledAtUtc,
+      approved,
+      approvedAt,
+      status,
+      youtubeVideoId,
+      youtubeUrl,
+      errorMessage,
+      ...overrides,
+    };
+
+    const targetId = idOverride !== undefined ? idOverride : activeId;
+    const saved = await saveYouTubeShort(uid, targetId, payload);
+    setActiveId(saved.id);
+    upsertShortInList(saved);
+    return saved;
+  };
+
+  const invalidateApproval = () => {
+    if (approved && !isLockedPublished) {
+      setApproved(false);
+      setApprovedAt('');
+      setCheckVideo(false);
+      setCheckMetadata(false);
+      setStatus(renderMeta?.filename ? 'video_ready' : clips.length > 0 ? 'script_ready' : 'draft');
+    }
+  };
+
+  // ---------- Step 1: Generate Standalone Short Script (Max 20s) ----------
+
+  const handleGenerateScript = async () => {
+    if (isLockedPublished) return;
+    setGenerating(true);
+    setErrorMessage('');
+    try {
+      const clampedDur = Math.min(20, Math.max(8, targetDurationSec));
+      const res = await apiGenerateShortScript({
+        topic: topic.trim() || undefined,
+        vibe,
+        language,
+        targetDurationSec: clampedDur,
+        voiceJ,
+        voiceJK,
+        channelHandle,
+      });
+      setTitle(res.title);
+      setHook(res.hook);
+      setFullScript(res.fullScript);
+      setPunchline(res.punchline);
+      setClips(res.clips);
+      setSeoTitle(res.seoTitle);
+      setDescription(res.description);
+      setTagsText(res.tags.join(', '));
+      setHashtags(res.hashtags);
+      setApproved(false);
+      setApprovedAt('');
+      setCheckVideo(false);
+      setCheckMetadata(false);
+      setClipAudioUrls({});
+      setUploadMode(res.clips.length > 1 ? 'two-clips' : 'single');
+      const nextStatus: YouTubeShortStatus = renderMeta?.filename ? 'video_ready' : 'script_ready';
+      setStatus(nextStatus);
+
+      await persistCurrentShort({
+        title: res.title,
+        hook: res.hook,
+        fullScript: res.fullScript,
+        punchline: res.punchline,
+        targetDurationSec: clampedDur,
+        clipsJson: JSON.stringify(res.clips),
+        seoTitle: res.seoTitle,
+        description: res.description,
+        tags: res.tags,
+        hashtags: res.hashtags,
+        approved: false,
+        approvedAt: '',
+        status: nextStatus,
+        errorMessage: '',
+      });
+      toast.success(
+        `Generated ${clampedDur}s standalone Short script (${res.clips.length} vertical 9:16 clip${res.clips.length === 1 ? '' : 's'}). Main episode continuity untouched.`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to generate Short script.');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleSaveDraft = async () => {
+    if (isLockedPublished) return;
+    setSaving(true);
+    try {
+      await persistCurrentShort();
+      toast.success('Short draft saved.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not save Short draft.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCopyPrompt = async (clip: ShortClipPrompt) => {
+    try {
+      await navigator.clipboard.writeText(clip.videoPrompt);
+      setCopiedClip(clip.clipNumber);
+      toast.success(`Clip #${clip.clipNumber} vertical 9:16 prompt copied.`);
+      window.setTimeout(() => {
+        setCopiedClip((curr) => (curr === clip.clipNumber ? null : curr));
+      }, 1800);
+    } catch {
+      toast.error('Copy failed — select the prompt text manually.');
+    }
+  };
+
+  const handlePreviewClipVoice = async (clip: ShortClipPrompt) => {
+    const text = clip.dialogue.trim();
+    if (!text) {
+      toast.info('No spoken dialogue in this clip.');
+      return;
+    }
+    const useJK = clip.speaker.toUpperCase().includes('JK') && !clip.speaker.toUpperCase().startsWith('J:');
+    const baseVoice = (useJK ? voiceJK : voiceJ).split(' ')[0].trim();
+    setPlayingClipAudio(clip.clipNumber);
+    try {
+      const sample = await apiSynthesizeVoicePreview({
+        text,
+        voiceName: baseVoice,
+        style: `Expressive ${language} YouTube Shorts cartoon comedy (${useJK ? 'JK sharp witty' : 'J playful energetic'})`,
+      });
+      setClipAudioUrls((prev) => ({ ...prev, [clip.clipNumber]: sample.dataUrl }));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Voice preview failed.');
+    } finally {
+      setPlayingClipAudio(null);
+    }
+  };
+
+  // ---------- Step 2: Upload Vertical Short Video & Prepare 9:16 MP4 ----------
+
+  const runVerticalRender = async (
+    clipsToRender: ShortSourceClip[],
+    shortDocId: string,
+    trimTo20Sec = false,
+  ) => {
+    if (clipsToRender.length === 0) return;
+    setPreparingVideo(true);
+    setPreparePct(5);
+    setPrepareStage(
+      clipsToRender.length > 1
+        ? `Merging ${clipsToRender.length} clips into 9:16 Short (1080×1920)...`
+        : trimTo20Sec
+          ? 'Trimming to 20s & formatting 9:16 Short (1080×1920)...'
+          : 'Formatting vertical 9:16 Short (1080×1920)...',
+    );
+    setErrorMessage('');
+
+    try {
+      let remainingBudget = trimTo20Sec ? 20 : 180;
+      const mappedClips = clipsToRender
+        .map((c) => {
+          const rawDur = Math.max(0.5, c.durationSec || 1);
+          const allowed = trimTo20Sec ? Math.min(rawDur, remainingBudget) : rawDur;
+          remainingBudget = Math.max(0, remainingBudget - allowed);
+          return {
+            filename: c.filename,
+            trimStartSec: 0,
+            trimEndSec: Math.round(allowed * 100) / 100,
+            volume: 1,
+            durationSec: rawDur,
+            hasAudio: c.hasAudio,
+          };
+        })
+        .filter((c) => c.trimEndSec >= 0.25);
+
+      const job = await apiStartRender({
+        storyId: shortDocId,
+        clips: mappedClips,
+        resolutionPreset: '1080x1920',
+        fps: 30,
+        transition: mappedClips.length > 1 ? mergeTransition : 'none',
+        transitionDurationSec: 0.25,
+        bgmVolume: 0,
+        sfxVolume: 0,
+        narrationVolume: 1,
+        normalizeAudio: true,
+      });
+
+      if (renderPollRef.current) window.clearInterval(renderPollRef.current);
+      let inFlight = false;
+      let errCount = 0;
+
+      renderPollRef.current = window.setInterval(() => {
+        if (inFlight) return;
+        inFlight = true;
+        void (async () => {
+          try {
+            const latest = await apiGetRenderJob(job.jobId);
+            errCount = 0;
+            setPreparePct(latest.progress);
+            setPrepareStage(latest.stage);
+
+            if (latest.status === 'ready' && latest.output) {
+              if (renderPollRef.current) window.clearInterval(renderPollRef.current);
+              renderPollRef.current = null;
+              setPreparingVideo(false);
+              setPreparePct(100);
+              setPrepareStage('9:16 Short ready');
+
+              const out = latest.output;
+              const nextRender = {
+                filename: out.filename,
+                durationSec: out.durationSec,
+                width: out.width,
+                height: out.height,
+                fps: out.fps,
+                sizeBytes: out.sizeBytes,
+              };
+              setRenderMeta(nextRender);
+              setSignedUrls((prev) => ({
+                ...prev,
+                [`renders/${out.filename}`]: { url: out.url, exists: true },
+              }));
+              setApproved(false);
+              setApprovedAt('');
+              setCheckVideo(false);
+              setCheckMetadata(false);
+              setStatus('video_ready');
+              setVideoLoadError(false);
+
+              await persistCurrentShort(
+                {
+                  sourceClipsJson: JSON.stringify(clipsToRender),
+                  renderFilename: out.filename,
+                  renderDurationSec: out.durationSec,
+                  renderWidth: out.width,
+                  renderHeight: out.height,
+                  renderFps: out.fps,
+                  renderSizeBytes: out.sizeBytes,
+                  approved: false,
+                  approvedAt: '',
+                  status: 'video_ready',
+                },
+                shortDocId,
+              );
+              toast.success(
+                `Vertical Short ready (${out.width}×${out.height}, ${out.durationSec.toFixed(1)}s). Review & approve to upload.`,
+              );
+            } else if (latest.status === 'failed') {
+              if (renderPollRef.current) window.clearInterval(renderPollRef.current);
+              renderPollRef.current = null;
+              setPreparingVideo(false);
+              const msg = latest.error || 'Failed to prepare 9:16 Short video.';
+              setErrorMessage(msg);
+              toast.error(msg);
+            }
+          } catch (pollErr) {
+            errCount += 1;
+            if (errCount >= 6) {
+              if (renderPollRef.current) window.clearInterval(renderPollRef.current);
+              renderPollRef.current = null;
+              setPreparingVideo(false);
+              toast.error(pollErr instanceof Error ? pollErr.message : 'Lost render status connection.');
+            }
+          } finally {
+            inFlight = false;
+          }
+        })();
+      }, 1100);
+    } catch (err) {
+      setPreparingVideo(false);
+      toast.error(err instanceof Error ? err.message : 'Could not start 9:16 Short formatting.');
+    }
+  };
+
+  const handleUploadSlotVideo = async (slotIndex: number, file: File) => {
+    if (isLockedPublished) return;
+    setUploadingSlot(slotIndex);
+    setUploadPct(5);
+    setErrorMessage('');
+    try {
+      const uploaded = await apiUploadSceneVideo(file, (pct) => setUploadPct(pct));
+      const newClip: ShortSourceClip = {
+        slotIndex,
+        filename: uploaded.filename,
+        originalName: uploaded.originalName,
+        durationSec: uploaded.durationSec,
+        width: uploaded.width,
+        height: uploaded.height,
+        fps: uploaded.fps || 30,
+        hasAudio: uploaded.hasAudio,
+        sizeBytes: uploaded.sizeBytes,
+      };
+
+      const nextSources =
+        uploadMode === 'single'
+          ? [newClip]
+          : [...sourceClips.filter((c) => c.slotIndex !== slotIndex), newClip].sort(
+              (a, b) => a.slotIndex - b.slotIndex,
+            );
+
+      setSourceClips(nextSources);
+      setSignedUrls((prev) => ({
+        ...prev,
+        [`scenes/${uploaded.filename}`]: { url: uploaded.url, exists: true },
+      }));
+      invalidateApproval();
+
+      const savedDoc = await persistCurrentShort({
+        sourceClipsJson: JSON.stringify(nextSources),
+        approved: false,
+        approvedAt: '',
+      });
+
+      const vertical = isVerticalRatio(uploaded.width, uploaded.height);
+      const isMp4 = uploaded.filename.toLowerCase().endsWith('.mp4');
+
+      if (uploadMode === 'single') {
+        if (vertical && isMp4) {
+          // Instant zero-reencode promotion into renders/ so user can review & upload right away
+          const promoted = await apiPromoteShortRender({
+            shortId: savedDoc.id,
+            sceneFilename: uploaded.filename,
+          });
+          setRenderMeta({
+            filename: promoted.filename,
+            durationSec: promoted.durationSec,
+            width: promoted.width,
+            height: promoted.height,
+            fps: promoted.fps,
+            sizeBytes: promoted.sizeBytes,
+          });
+          setSignedUrls((prev) => ({
+            ...prev,
+            [`renders/${promoted.filename}`]: { url: promoted.url, exists: true },
+          }));
+          setStatus('video_ready');
+          setVideoLoadError(false);
+          await persistCurrentShort(
+            {
+              sourceClipsJson: JSON.stringify(nextSources),
+              renderFilename: promoted.filename,
+              renderDurationSec: promoted.durationSec,
+              renderWidth: promoted.width,
+              renderHeight: promoted.height,
+              renderFps: promoted.fps,
+              renderSizeBytes: promoted.sizeBytes,
+              approved: false,
+              approvedAt: '',
+              status: 'video_ready',
+            },
+            savedDoc.id,
+          );
+          if (promoted.durationSec > 20.5) {
+            toast.info(
+              `Uploaded vertical Short (${promoted.durationSec.toFixed(1)}s). Click "Trim to 20s" if you want it capped at 20 seconds.`,
+            );
+          } else {
+            toast.success(
+              `9:16 vertical Short ready (${promoted.width}×${promoted.height}, ${promoted.durationSec.toFixed(1)}s)!`,
+            );
+          }
+        } else {
+          toast.info(
+            vertical
+              ? 'Uploaded vertical clip. Click "Format to 9:16 MP4" to prepare it for YouTube Shorts.'
+              : `Uploaded ${uploaded.width}×${uploaded.height} (non-vertical). Click "Convert to 9:16 (1080×1920)" below.`,
+          );
+        }
+      } else {
+        toast.success(
+          `Clip #${slotIndex + 1} uploaded (${uploaded.width}×${uploaded.height}, ${uploaded.durationSec.toFixed(1)}s).`,
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Short video upload failed.');
+    } finally {
+      setUploadingSlot(null);
+      setUploadPct(0);
+    }
+  };
+
+  const handleRemoveSourceClip = async (slotIndex: number) => {
+    if (isLockedPublished) return;
+    const target = sourceClips.find((c) => c.slotIndex === slotIndex);
+    const next = sourceClips.filter((c) => c.slotIndex !== slotIndex);
+    setSourceClips(next);
+    if (target?.filename) {
+      await deleteMediaFile('scenes', target.filename).catch(() => {});
+    }
+    invalidateApproval();
+    if (activeId) {
+      await persistCurrentShort({
+        sourceClipsJson: JSON.stringify(next),
+        approved: false,
+        approvedAt: '',
+      }).catch(() => {});
+    }
+  };
+
+  const handlePrepareVerticalClick = async (trimTo20 = false) => {
+    if (isLockedPublished || liveSourceClips.length === 0) return;
+    const savedDoc = activeId ? { id: activeId } : await persistCurrentShort();
+    await runVerticalRender(liveSourceClips, savedDoc.id, trimTo20);
+  };
+
+  // ---------- Step 3: Approve Short ----------
+
+  const handleApproveShort = async () => {
+    if (isLockedPublished) return;
+    if (!hasLiveRender || !renderMeta) {
+      toast.error('Upload and prepare your vertical Short video before approving.');
+      return;
+    }
+    if (!seoTitle.trim()) {
+      toast.error('Enter a YouTube Shorts title before approving.');
+      return;
+    }
+    if (!checkVideo || !checkMetadata) {
+      toast.error('Confirm both review checkboxes before approving.');
+      return;
+    }
+    if (publishMode === 'schedule') {
+      const d = scheduledLocal ? new Date(scheduledLocal) : null;
+      if (!d || Number.isNaN(d.getTime()) || d.getTime() <= Date.now() + 60_000) {
+        toast.error('Pick a scheduled publish time at least 1 minute in the future.');
+        return;
+      }
+    }
+    setSaving(true);
+    try {
+      const nowIso = new Date().toISOString();
+      setApproved(true);
+      setApprovedAt(nowIso);
+      setStatus('approved');
+      await persistCurrentShort({
+        approved: true,
+        approvedAt: nowIso,
+        status: 'approved',
+        errorMessage: '',
+      });
+      toast.success('Short approved! Click UPLOAD SHORT TO YOUTUBE when ready.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not save approval.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // ---------- Step 4: Upload Directly to YouTube Shorts ----------
+
+  const handleUploadToYouTube = async () => {
+    if (uploadLaunchingRef.current || ytUploading || isLockedPublished) return;
+    if (!approved || !hasLiveRender || !renderMeta) {
+      toast.error('Approve your prepared 9:16 Short video before uploading.');
+      return;
+    }
+    if (ytStatus?.status !== 'connected' || !ytStatus.channel) {
+      toast.error('Connect your YouTube channel first.');
+      return;
+    }
+
+    let scheduledAtUtc: string | undefined;
+    if (publishMode === 'schedule') {
+      const d = scheduledLocal ? new Date(scheduledLocal) : null;
+      if (!d || Number.isNaN(d.getTime()) || d.getTime() <= Date.now() + 60_000) {
+        toast.error('Scheduled publish time must be at least 1 minute in the future.');
+        return;
+      }
+      scheduledAtUtc = d.toISOString();
+    }
+
+    uploadLaunchingRef.current = true;
+    setYtUploading(true);
+    setErrorMessage('');
+
+    try {
+      const savedDoc = await persistCurrentShort();
+      const shortDocId = savedDoc.id;
+
+      let finalTitle = seoTitle.trim().slice(0, 100);
+      if (!/#shorts\b/i.test(finalTitle) && finalTitle.length <= 92) {
+        finalTitle = `${finalTitle} #Shorts`;
+      }
+      let finalDesc = description.trim();
+      if (!/#shorts\b/i.test(finalDesc)) {
+        finalDesc = `${finalDesc}${finalDesc ? '\n\n' : ''}#Shorts #JandJK`;
+      }
+      const tags = Array.from(
+        new Set([
+          ...tagsText
+            .split(',')
+            .map((t) => t.trim().replace(/^#+/, ''))
+            .filter((t) => t.length >= 2),
+          'shorts',
+          'youtube shorts',
+          'J and JK',
+        ]),
+      ).slice(0, 25);
+
+      const idempotencyKey = `short_${shortDocId}_${renderMeta.filename.slice(-16)}_${Date.now()}`;
+
+      const job = await apiStartYouTubeUpload({
+        storyId: shortDocId,
+        idempotencyKey,
+        videoFilename: renderMeta.filename,
+        title: finalTitle,
+        description: finalDesc,
+        tags,
+        categoryId: '23', // Comedy (matches J & JK)
+        language,
+        mode: publishMode,
+        privacyStatus: publishMode === 'schedule' ? 'private' : privacyStatus,
+        scheduledAtUtc,
+      });
+
+      setYtUploadJob(job);
+      if (ytPollRef.current) window.clearInterval(ytPollRef.current);
+
+      let inFlight = false;
+      let errCount = 0;
+
+      ytPollRef.current = window.setInterval(() => {
+        if (inFlight) return;
+        inFlight = true;
+        void (async () => {
+          try {
+            const latest = await apiGetYouTubeUploadJob(job.jobId);
+            errCount = 0;
+            setYtUploadJob(latest);
+
+            if (
+              (latest.status === 'published' || latest.status === 'scheduled' || latest.status === 'uploaded') &&
+              latest.youtubeVideoId
+            ) {
+              if (ytPollRef.current) window.clearInterval(ytPollRef.current);
+              ytPollRef.current = null;
+              setYtUploading(false);
+              const vidId = latest.youtubeVideoId;
+              const shortUrl = `https://www.youtube.com/shorts/${vidId}`;
+              const nextStatus: YouTubeShortStatus = publishMode === 'schedule' ? 'scheduled' : 'published';
+              setYoutubeVideoId(vidId);
+              setYoutubeUrl(shortUrl);
+              setStatus(nextStatus);
+              await persistCurrentShort(
+                {
+                  seoTitle: finalTitle,
+                  description: finalDesc,
+                  youtubeVideoId: vidId,
+                  youtubeUrl: shortUrl,
+                  status: nextStatus,
+                  errorMessage: '',
+                },
+                shortDocId,
+              );
+              toast.success(
+                publishMode === 'schedule'
+                  ? 'YouTube Short scheduled! Video ID confirmed.'
+                  : 'YouTube Short uploaded & published! Video ID confirmed.',
+              );
+            } else if (latest.status === 'failed') {
+              if (ytPollRef.current) window.clearInterval(ytPollRef.current);
+              ytPollRef.current = null;
+              setYtUploading(false);
+              const msg = latest.error || 'YouTube Short upload failed.';
+              setErrorMessage(msg);
+              setStatus('upload_failed');
+              await persistCurrentShort(
+                { status: 'upload_failed', errorMessage: msg },
+                shortDocId,
+              ).catch(() => {});
+              toast.error(msg);
+            }
+          } catch (pollErr) {
+            errCount += 1;
+            if (errCount >= 6) {
+              if (ytPollRef.current) window.clearInterval(ytPollRef.current);
+              ytPollRef.current = null;
+              setYtUploading(false);
+              const msg = pollErr instanceof Error ? pollErr.message : 'Lost connection while polling upload.';
+              setErrorMessage(msg);
+              toast.error(msg);
+            }
+          } finally {
+            inFlight = false;
+          }
+        })();
+      }, 1400);
+    } catch (err) {
+      setYtUploading(false);
+      const msg = err instanceof Error ? err.message : 'Unable to start YouTube Short upload.';
+      setErrorMessage(msg);
+      toast.error(msg);
+    } finally {
+      uploadLaunchingRef.current = false;
+    }
+  };
+
+  const handleDeleteShort = async (doc: YouTubeShortDoc) => {
+    if (doc.status === 'published') return;
+    try {
+      await deleteYouTubeShortDoc(doc.id);
+      if (doc.renderFilename) {
+        await deleteMediaFile('renders', doc.renderFilename).catch(() => {});
+      }
+      const next = shorts.filter((s) => s.id !== doc.id);
+      setShorts(next);
+      if (activeId === doc.id) {
+        if (next.length > 0) loadIntoForm(next[0]);
+        else resetForNewShort();
+      }
+      toast.success('Short draft deleted.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to delete Short.');
+    }
+  };
+
+  const liveSourceClips = sourceClips.filter((c) => {
+    const entry = signedUrls[`scenes/${c.filename}`];
+    return entry ? entry.exists : true;
+  });
+  const totalSourceSec = liveSourceClips.reduce((sum, c) => sum + (c.durationSec || 0), 0);
+  const renderSigned = renderMeta?.filename ? signedUrls[`renders/${renderMeta.filename}`] : undefined;
+  const hasLiveRender = Boolean(renderMeta?.filename && renderSigned?.exists && renderSigned?.url);
+  const renderIsVertical = isVerticalRatio(renderMeta?.width, renderMeta?.height);
+  const isYtConnected = ytStatus?.status === 'connected' && Boolean(ytStatus.channel);
+  const statusMeta = getStatusMeta(status);
+
+  const expectedSlots = uploadMode === 'single' ? [0] : [0, 1];
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="font-display text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">
+              <Smartphone className="h-6 w-6 text-primary shrink-0" />
+              YouTube Shorts
+            </h1>
+            <StatusText label={statusMeta.label} tone={statusMeta.tone} />
+          </div>
+          <p className="mt-1 text-xs text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span>Standalone mini-videos (max 20s · 9:16 vertical)</span>
+            <span aria-hidden="true">·</span>
+            <span className="text-emerald-700 font-medium">Does not affect main episode continuity</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono">{channelHandle}</span>
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {!isLockedPublished && (title || fullScript || clips.length > 0) && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void handleSaveDraft()}
+              disabled={saving || generating}
+            >
+              <Save className="h-3.5 w-3.5" />
+              {saving ? 'Saving...' : 'Save Draft'}
+            </Button>
+          )}
+          <Button size="sm" onClick={resetForNewShort}>
+            <Plus className="h-3.5 w-3.5" />
+            New Short
+          </Button>
+        </div>
+      </div>
+
+      {/* Saved Shorts Switcher + Locked Characters & Voices Bar */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <Card className="lg:col-span-7 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex items-center -space-x-2 shrink-0">
+              <img
+                src={ASSET_J_SHEET}
+                alt="J (Boy)"
+                className="h-10 w-10 rounded-full object-cover object-top border-2 border-white bg-[#F6F6F9]"
+              />
+              <img
+                src={ASSET_JK_SHEET}
+                alt="JK (Girl)"
+                className="h-10 w-10 rounded-full object-cover object-top border-2 border-white bg-[#F6F6F9]"
+              />
+            </div>
+            <div className="min-w-0 text-xs">
+              <p className="font-semibold text-foreground">
+                Locked Cast &amp; Same Voices ({language})
+              </p>
+              <p className="text-muted-foreground truncate">
+                <span className="font-medium text-foreground">J:</span> {voiceJ}
+                <span className="mx-1.5" aria-hidden="true">·</span>
+                <span className="font-medium text-foreground">JK:</span> {voiceJK}
+              </p>
+            </div>
+          </div>
+          <span className="font-mono text-[11px] text-primary font-medium shrink-0">
+            9:16 · ≤ 20s
+          </span>
+        </Card>
+
+        <Card className="lg:col-span-5 p-4 flex items-center gap-2">
+          <div className="flex-1 min-w-0">
+            <Label className="text-[11px] text-muted-foreground block mb-1">
+              Saved Shorts ({shorts.length})
+            </Label>
+            {loadingList ? (
+              <p className="text-xs text-muted-foreground py-1.5">Loading Shorts...</p>
+            ) : shorts.length === 0 ? (
+              <p className="text-xs text-muted-foreground py-1.5">No saved Shorts yet — generate one below.</p>
+            ) : (
+              <Select
+                value={activeId || undefined}
+                onValueChange={(id) => {
+                  const found = shorts.find((s) => s.id === id);
+                  if (found) loadIntoForm(found);
+                }}
+              >
+                <SelectTrigger className="h-8 text-xs">
+                  <SelectValue placeholder="New unsaved Short" />
+                </SelectTrigger>
+                <SelectContent>
+                  {shorts.map((s) => (
+                    <SelectItem key={s.id} value={s.id}>
+                      {s.title} ({s.targetDurationSec}s · {getStatusMeta(s.status).label})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+          </div>
+          {activeId && !isPublished && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="mt-4 text-red-600 hover:text-red-700 hover:bg-red-50 px-2"
+              title="Delete Short draft"
+              onClick={() => {
+                const found = shorts.find((s) => s.id === activeId);
+                if (found) void handleDeleteShort(found);
+              }}
+            >
+              <Trash2 className="h-4 w-4" />
+            </Button>
+          )}
+        </Card>
+      </div>
+
+      {/* Main 2-Column Workspace */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        {/* LEFT: Step 1 (Script) + Step 2 (Upload Short Ratio Video) */}
+        <div className="xl:col-span-7 space-y-6">
+          {/* STEP 1: Generate Short Script (Max 20s) */}
+          <Card>
+            <CardHeader>
+              <CardTitle>1. Generate Short Script (Max 20s)</CardTitle>
+              <CardDescription>
+                Creates a standalone vertical mini-script with J &amp; JK using your locked voices and
+                Google Flow prompts (≤10s per clip). Your main episode story stays untouched.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="space-y-1.5">
+                  <Label>Language</Label>
+                  <Select
+                    value={language}
+                    onValueChange={(v) => setLanguage(v as StoryLanguage)}
+                    disabled={isLockedPublished || generating}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="Tamil">Tamil (Default)</SelectItem>
+                      <SelectItem value="English">English</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label>Duration (Max 20s)</Label>
+                  <Select
+                    value={String(targetDurationSec)}
+                    onValueChange={(v) => setTargetDurationSec(Math.min(20, Number(v) || 20))}
+                    disabled={isLockedPublished || generating}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {SHORT_DURATIONS.map((sec) => (
+                        <SelectItem key={sec} value={String(sec)}>
+                          {sec}s {sec <= 10 ? '(1 clip)' : '(2 clips · ≤10s ea)'}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label>Style / Vibe</Label>
+                  <Select
+                    value={vibe}
+                    onValueChange={setVibe}
+                    disabled={isLockedPublished || generating}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {SHORT_VIBES.map((item) => (
+                        <SelectItem key={item} value={item}>
+                          {item}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label>Topic or joke idea (optional)</Label>
+                <Input
+                  value={topic}
+                  onChange={(e) => setTopic(e.target.value)}
+                  disabled={isLockedPublished || generating}
+                  placeholder={
+                    language === 'Tamil'
+                      ? 'Leave blank for a surprise standalone Tamil comedy gag (e.g. phone battery 1%, coffee vs tea)...'
+                      : 'Leave blank for a surprise standalone comedy gag (e.g. 1% battery panic, Wi-Fi down)...'
+                  }
+                />
+              </div>
+
+              <Button
+                onClick={() => void handleGenerateScript()}
+                disabled={generating || isLockedPublished}
+                className="w-full sm:w-auto"
+              >
+                {generating ? (
+                  <RefreshCw className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Sparkles className="h-4 w-4" />
+                )}
+                {generating
+                  ? 'Generating Short Script...'
+                  : clips.length > 0
+                    ? `Regenerate ${targetDurationSec}s Short Script`
+                    : `Generate ${targetDurationSec}s Short Script`}
+              </Button>
+
+              {(fullScript || title) && (
+                <div className="space-y-4 border-t border-border pt-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label className="text-xs">Short Title</Label>
+                      <Input
+                        value={title}
+                        onChange={(e) => setTitle(e.target.value)}
+                        disabled={isLockedPublished}
+                        maxLength={140}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">0–2s Opening Hook</Label>
+                      <Input
+                        value={hook}
+                        onChange={(e) => setHook(e.target.value)}
+                        disabled={isLockedPublished}
+                        maxLength={400}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <Label className="text-xs">Short Script (≤ {targetDurationSec}s)</Label>
+                    <Textarea
+                      value={fullScript}
+                      onChange={(e) => setFullScript(e.target.value)}
+                      disabled={isLockedPublished}
+                      className="min-h-[120px] text-xs font-mono leading-relaxed"
+                    />
+                  </div>
+
+                  {punchline && (
+                    <div className="rounded-lg bg-[#F7F7FA] px-3.5 py-2.5 text-xs">
+                      <span className="font-semibold text-foreground">Punchline / Loop: </span>
+                      <span className="text-muted-foreground">{punchline}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Generated Vertical 9:16 Google Flow Clip Prompts */}
+              {clips.length > 0 && (
+                <div className="space-y-3 border-t border-border pt-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-foreground">
+                      Google Flow Prompts — 9:16 Vertical (≤10s per clip)
+                    </p>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {clips.length} clip{clips.length === 1 ? '' : 's'} ·{' '}
+                      {clips.reduce((s, c) => s + c.durationSec, 0)}s total
+                    </span>
+                  </div>
+
+                  {clips.map((clip) => (
+                    <div
+                      key={clip.clipNumber}
+                      className="rounded-lg border border-border bg-[#FAFAFC] p-3.5 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs">
+                          <span className="font-mono font-semibold text-primary">
+                            Clip #{clip.clipNumber}
+                          </span>
+                          <span className="mx-1.5 text-border">·</span>
+                          <span className="font-medium text-foreground">{clip.title}</span>
+                          <span className="mx-1.5 text-border">·</span>
+                          <span className="font-mono text-muted-foreground tabular-nums">
+                            00:{String(clip.startSec).padStart(2, '0')}–00:
+                            {String(clip.endSec).padStart(2, '0')} ({clip.durationSec}s)
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2.5 text-[11px]"
+                            onClick={() => void handlePreviewClipVoice(clip)}
+                            disabled={playingClipAudio === clip.clipNumber || !clip.dialogue.trim()}
+                          >
+                            <Volume2 className="h-3 w-3" />
+                            {playingClipAudio === clip.clipNumber ? 'Loading...' : 'Voice'}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2.5 text-[11px]"
+                            onClick={() => void handleCopyPrompt(clip)}
+                          >
+                            {copiedClip === clip.clipNumber ? (
+                              <Check className="h-3 w-3 text-emerald-600" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            {copiedClip === clip.clipNumber ? 'Copied' : 'Copy Prompt'}
+                          </Button>
+                        </div>
+                      </div>
+
+                      <p className="text-[11px] text-muted-foreground">
+                        <span className="font-medium text-foreground">{clip.speaker}</span> (
+                        {clip.voicePreset}): {clip.dialogue || 'Visual reaction / action beat'}
+                      </p>
+
+                      {clipAudioUrls[clip.clipNumber] && (
+                        <audio
+                          src={clipAudioUrls[clip.clipNumber]}
+                          controls
+                          autoPlay
+                          className="h-8 w-full"
+                        />
+                      )}
+
+                      <pre className="rounded-md border border-border bg-white p-2.5 text-[11px] font-mono text-foreground/90 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                        {clip.videoPrompt}
+                      </pre>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* STEP 2: Upload Video (9:16 Short Ratio) */}
+          <Card>
+            <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <CardTitle>2. Upload Video (9:16 Short Ratio)</CardTitle>
+                <CardDescription>
+                  Upload one ready vertical Short (1080×1920) or merge 2 Google Flow clips (≤10s each).
+                </CardDescription>
+              </div>
+              <div className="inline-flex rounded-lg border border-border bg-[#F6F6F9] p-0.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={isLockedPublished}
+                  onClick={() => setUploadMode('single')}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                    uploadMode === 'single'
+                      ? 'bg-white text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  Single Video
+                </button>
+                <button
+                  type="button"
+                  disabled={isLockedPublished}
+                  onClick={() => setUploadMode('two-clips')}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                    uploadMode === 'two-clips'
+                      ? 'bg-white text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  2 Clips Merge
+                </button>
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className={`grid gap-3 ${uploadMode === 'two-clips' ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'}`}>
+                {expectedSlots.map((slot) => {
+                  const existing = sourceClips.find((c) => c.slotIndex === slot);
+                  const entry = existing ? signedUrls[`scenes/${existing.filename}`] : undefined;
+                  const expired = Boolean(existing && entry && !entry.exists);
+                  const vertical = existing ? isVerticalRatio(existing.width, existing.height) : false;
+                  const isBusy = uploadingSlot === slot;
+
+                  return (
+                    <div
+                      key={slot}
+                      className="rounded-lg border border-dashed border-border bg-[#FAFAFC] p-4 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-foreground">
+                          {uploadMode === 'single'
+                            ? 'Vertical Short Video (9:16)'
+                            : `Short Clip #${slot + 1} (≤10s)`}
+                        </span>
+                        {existing && !expired && !isLockedPublished && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRemoveSourceClip(slot)}
+                            className="text-[11px] text-red-600 hover:underline cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+
+                      {existing && !expired ? (
+                        <div className="text-xs space-y-1">
+                          <p className="truncate font-medium text-foreground">{existing.originalName}</p>
+                          <p className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                            {existing.width}×{existing.height} · {existing.durationSec.toFixed(1)}s ·{' '}
+                            {formatBytes(existing.sizeBytes)}
+                            {!existing.hasAudio ? ' · silent' : ''}
+                          </p>
+                          {vertical ? (
+                            <StatusText label="9:16 Vertical ratio verified" tone="green" />
+                          ) : (
+                            <StatusText label="Not vertical — click Convert to 9:16" tone="amber" />
+                          )}
+                        </div>
+                      ) : expired ? (
+                        <p className="text-[11px] text-amber-700">
+                          Previous file cleared after server restart — please re-upload.
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-muted-foreground">
+                          MP4, MOV, or WebM · Recommended 1080×1920 (9:16 portrait)
+                        </p>
+                      )}
+
+                      {isBusy && <Progress value={uploadPct} />}
+
+                      {!isLockedPublished && (
+                        <label className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-border bg-white px-3 text-xs font-medium text-primary hover:bg-violet-50 transition-colors cursor-pointer">
+                          <Upload className="h-3.5 w-3.5" />
+                          {isBusy
+                            ? `Uploading ${uploadPct}%...`
+                            : existing && !expired
+                              ? 'Replace Video'
+                              : uploadMode === 'single'
+                                ? 'Upload Short Video'
+                                : `Upload Clip #${slot + 1}`}
+                          <input
+                            type="file"
+                            accept="video/*,.mp4,.mov,.webm,.mkv"
+                            disabled={uploadingSlot !== null || preparingVideo}
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) void handleUploadSlotVideo(slot, f);
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {preparingVideo && (
+                <div className="space-y-2 rounded-lg border border-border bg-[#FAFAFC] p-3.5">
+                  <div className="flex items-center justify-between text-xs gap-2">
+                    <span className="flex items-center gap-2 font-medium text-foreground truncate">
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin text-primary shrink-0" />
+                      <span className="truncate">{prepareStage || 'Preparing 9:16 Short...'}</span>
+                    </span>
+                    <span className="font-mono tabular-nums font-semibold text-primary shrink-0">
+                      {preparePct}%
+                    </span>
+                  </div>
+                  <Progress value={preparePct} />
+                </div>
+              )}
+
+              {liveSourceClips.length > 0 && !isLockedPublished && (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
+                  {uploadMode === 'two-clips' && liveSourceClips.length > 1 && (
+                    <div className="flex items-center gap-2">
+                      <Label className="text-xs whitespace-nowrap">Transition</Label>
+                      <Select
+                        value={mergeTransition}
+                        onValueChange={(v) => setMergeTransition(v as 'none' | 'fade' | 'dissolve')}
+                      >
+                        <SelectTrigger className="h-8 w-[130px] text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="none">Hard Cut</SelectItem>
+                          <SelectItem value="fade">Cross Fade</SelectItem>
+                          <SelectItem value="dissolve">Dissolve</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 ml-auto">
+                    {totalSourceSec > 20.5 && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={preparingVideo || uploadingSlot !== null}
+                        onClick={() => void handlePrepareVerticalClick(true)}
+                      >
+                        <Film className="h-3.5 w-3.5" />
+                        Trim to 20s &amp; Export 9:16
+                      </Button>
+                    )}
+                    {(uploadMode === 'two-clips' ||
+                      !hasLiveRender ||
+                      !isVerticalRatio(liveSourceClips[0]?.width, liveSourceClips[0]?.height)) && (
+                      <Button
+                        size="sm"
+                        disabled={preparingVideo || uploadingSlot !== null}
+                        onClick={() => void handlePrepareVerticalClick(false)}
+                      >
+                        <Film className="h-3.5 w-3.5" />
+                        {liveSourceClips.length > 1
+                          ? `Merge ${liveSourceClips.length} Clips to 9:16 Short`
+                          : 'Convert to 9:16 (1080×1920)'}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+
+        {/* RIGHT: Step 3 (Review & Approval) + Step 4 (Upload Button) */}
+        <div className="xl:col-span-5 space-y-6">
+          {/* STEP 3: Review & Approval */}
+          <Card>
+            <CardHeader>
+              <CardTitle>3. Review &amp; Approval</CardTitle>
+              <CardDescription>
+                Preview your 9:16 vertical Short, check title &amp; visibility, and approve before upload.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {/* 9:16 Vertical Preview Frame */}
+              <div className="relative mx-auto w-full max-w-[260px] aspect-[9/16] overflow-hidden rounded-xl border border-border bg-[#0F1117] flex items-center justify-center">
+                {hasLiveRender && renderSigned?.url ? (
+                  <>
+                    <video
+                      key={`${renderSigned.url}_${videoReloadNonce}`}
+                      src={renderSigned.url}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      onLoadedMetadata={() => setVideoLoadError(false)}
+                      onError={() => setVideoLoadError(true)}
+                      className="h-full w-full object-contain"
+                    />
+                    {videoLoadError && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#0F1117]/90 p-4 text-center">
+                        <p className="text-xs font-medium text-white">Preview interrupted</p>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="bg-white text-foreground hover:bg-slate-100 h-7 text-xs"
+                          onClick={() => {
+                            setVideoLoadError(false);
+                            setVideoReloadNonce((n) => n + 1);
+                          }}
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          Reload
+                        </Button>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="text-center px-5 text-slate-300 space-y-2">
+                    <Smartphone className="h-7 w-7 mx-auto text-slate-400" />
+                    <p className="text-xs font-medium text-white">
+                      {renderMeta?.filename
+                        ? 'Previous file expired — re-upload clip'
+                        : '9:16 Vertical Preview'}
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      Upload a Short video on the left to preview it in portrait ratio.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {renderMeta && hasLiveRender && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] border-y border-border py-2.5">
+                  <span className="font-mono tabular-nums text-foreground">
+                    {renderMeta.durationSec.toFixed(1)}s · {renderMeta.width}×{renderMeta.height} ·{' '}
+                    {formatBytes(renderMeta.sizeBytes)}
+                  </span>
+                  <div className="flex items-center gap-3">
+                    {renderIsVertical ? (
+                      <span className="text-emerald-700 font-medium">9:16 OK</span>
+                    ) : (
+                      <span className="text-amber-700 font-medium">Not 9:16</span>
+                    )}
+                    <a
+                      href={`${renderSigned!.url}&download=1`}
+                      download={`${(title || 'jjk_short').replace(/[^a-zA-Z0-9_-]+/g, '_')}.mp4`}
+                      className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                    >
+                      <Download className="h-3 w-3" />
+                      MP4
+                    </a>
+                  </div>
+                </div>
+              )}
+
+              {renderMeta && hasLiveRender && renderMeta.durationSec > 20.5 && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 flex items-start gap-2">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-700" />
+                  <span>
+                    Video is {renderMeta.durationSec.toFixed(1)}s (target max is 20s). You can click{' '}
+                    <strong>Trim to 20s &amp; Export 9:16</strong> on the left or upload as-is (≤60s).
+                  </span>
+                </div>
+              )}
+
+              {/* Shorts YouTube Metadata */}
+              <div className="space-y-3">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <Label className="text-xs">YouTube Shorts Title</Label>
+                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                      {seoTitle.length}/100
+                    </span>
+                  </div>
+                  <Input
+                    value={seoTitle}
+                    onChange={(e) => {
+                      setSeoTitle(e.target.value);
+                      invalidateApproval();
+                    }}
+                    disabled={isLockedPublished}
+                    maxLength={100}
+                    placeholder="Catchy title... #Shorts"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <Label className="text-xs">Description</Label>
+                  <Textarea
+                    value={description}
+                    onChange={(e) => {
+                      setDescription(e.target.value);
+                      invalidateApproval();
+                    }}
+                    disabled={isLockedPublished}
+                    className="min-h-[76px] text-xs"
+                    placeholder={`Short description for ${channelHandle} #Shorts`}
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <Label className="text-xs">Tags (comma-separated)</Label>
+                  <Input
+                    value={tagsText}
+                    onChange={(e) => {
+                      setTagsText(e.target.value);
+                      invalidateApproval();
+                    }}
+                    disabled={isLockedPublished}
+                    className="text-xs"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label className="text-xs">Visibility</Label>
+                    <Select
+                      value={privacyStatus}
+                      onValueChange={(v) => {
+                        setPrivacyStatus(v as 'private' | 'unlisted' | 'public');
+                        invalidateApproval();
+                      }}
+                      disabled={isLockedPublished || publishMode === 'schedule'}
+                    >
+                      <SelectTrigger className="h-9 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="public">Public</SelectItem>
+                        <SelectItem value="unlisted">Unlisted</SelectItem>
+                        <SelectItem value="private">Private</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <Label className="text-xs">Publish Timing</Label>
+                    <Select
+                      value={publishMode}
+                      onValueChange={(v) => {
+                        setPublishMode(v as 'now' | 'schedule');
+                        invalidateApproval();
+                      }}
+                      disabled={isLockedPublished}
+                    >
+                      <SelectTrigger className="h-9 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="now">Upload Now</SelectItem>
+                        <SelectItem value="schedule">Schedule Later</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+
+                {publishMode === 'schedule' && (
+                  <div className="space-y-1">
+                    <Label className="text-xs">Scheduled Publish Date &amp; Time</Label>
+                    <Input
+                      type="datetime-local"
+                      value={scheduledLocal}
+                      onChange={(e) => {
+                        setScheduledLocal(e.target.value);
+                        invalidateApproval();
+                      }}
+                      disabled={isLockedPublished}
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Manual Review Checkboxes & Approve Button */}
+              {!isLockedPublished && (
+                <div className="space-y-3 border-t border-border pt-3">
+                  <label className="flex items-start gap-2.5 text-xs text-foreground cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={checkVideo}
+                      onChange={(e) => {
+                        setCheckVideo(e.target.checked);
+                        if (!e.target.checked) setApproved(false);
+                      }}
+                      disabled={!hasLiveRender}
+                      className="mt-0.5 h-4 w-4 rounded border-border accent-violet-600"
+                    />
+                    <span>I reviewed the vertical 9:16 video, audio, and J &amp; JK character voices.</span>
+                  </label>
+                  <label className="flex items-start gap-2.5 text-xs text-foreground cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={checkMetadata}
+                      onChange={(e) => {
+                        setCheckMetadata(e.target.checked);
+                        if (!e.target.checked) setApproved(false);
+                      }}
+                      disabled={!hasLiveRender}
+                      className="mt-0.5 h-4 w-4 rounded border-border accent-violet-600"
+                    />
+                    <span>Title, description, tags, and visibility are approved for {channelHandle}.</span>
+                  </label>
+
+                  <Button
+                    variant={approved ? 'outline' : 'solid'}
+                    className="w-full"
+                    disabled={!hasLiveRender || !checkVideo || !checkMetadata || !seoTitle.trim() || saving}
+                    onClick={() => void handleApproveShort()}
+                  >
+                    <CheckCircle2 className="h-4 w-4" />
+                    {approved ? 'Short Approved (Click to Re-save)' : 'APPROVE SHORT'}
+                  </Button>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* STEP 4: Upload Button */}
+          <Card>
+            <CardHeader>
+              <CardTitle>4. Upload to YouTube</CardTitle>
+              <CardDescription>
+                Uploads directly to {channelHandle} via YouTube Data API v3 after approval.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="rounded-lg border border-border bg-[#FAFAFC] p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div>
+                  <p className="font-medium text-foreground">
+                    Channel:{' '}
+                    <span className="font-mono">
+                      {ytStatus?.channel?.title
+                        ? `${ytStatus.channel.title} (${ytStatus.channel.handle})`
+                        : channelHandle}
+                    </span>
+                  </p>
+                  {isYtConnected ? (
+                    <p
+                      className={
+                        ytStatus?.channel?.isTargetVerified
+                          ? 'text-emerald-700 mt-0.5'
+                          : 'text-amber-700 mt-0.5'
+                      }
+                    >
+                      {ytStatus?.channel?.isTargetVerified
+                        ? `Verified match with ${channelHandle}`
+                        : `Connected (${ytStatus?.channel?.handle}) differs from target ${channelHandle}`}
+                    </p>
+                  ) : (
+                    <p className="text-amber-700 mt-0.5">Connect your YouTube channel to upload.</p>
+                  )}
+                </div>
+                {!isYtConnected && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void onConnectYouTube()}
+                    disabled={ytStatus !== null && !ytStatus.oauthConfigured}
+                  >
+                    Connect Channel
+                  </Button>
+                )}
+              </div>
+
+              {ytUploading && ytUploadJob && (
+                <div className="space-y-2 rounded-lg border border-border bg-[#FAFAFC] p-3.5">
+                  <div className="flex items-center justify-between text-xs gap-2">
+                    <span className="flex items-center gap-2 font-medium text-foreground truncate">
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin text-primary shrink-0" />
+                      <span className="truncate">{ytUploadJob.stage || 'Uploading Short...'}</span>
+                    </span>
+                    <span className="font-mono tabular-nums font-semibold text-primary shrink-0">
+                      {ytUploadJob.progress}%
+                    </span>
+                  </div>
+                  <Progress value={ytUploadJob.progress} />
+                </div>
+              )}
+
+              {errorMessage && (
+                <div
+                  className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-900"
+                  role="alert"
+                >
+                  {errorMessage}
+                </div>
+              )}
+
+              {isLockedPublished && youtubeVideoId ? (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 space-y-2 text-xs">
+                  <p className="font-semibold text-emerald-900 flex items-center gap-1.5">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+                    {isScheduled ? 'Short Scheduled on YouTube' : 'Short Uploaded to YouTube'}
+                  </p>
+                  <p className="font-mono text-[11px] text-emerald-800">
+                    Video ID: {youtubeVideoId}
+                  </p>
+                  <a
+                    href={youtubeUrl || `https://www.youtube.com/shorts/${youtubeVideoId}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 font-medium text-emerald-900 underline"
+                  >
+                    Open on YouTube Shorts
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                </div>
+              ) : (
+                <Button
+                  size="lg"
+                  className="w-full"
+                  disabled={!approved || !hasLiveRender || !isYtConnected || ytUploading || preparingVideo}
+                  onClick={() => void handleUploadToYouTube()}
+                >
+                  <Upload className="h-4 w-4" />
+                  {ytUploading
+                    ? `Uploading (${ytUploadJob?.progress ?? 0}%)...`
+                    : publishMode === 'schedule'
+                      ? 'SCHEDULE SHORT ON YOUTUBE'
+                      : 'UPLOAD SHORT TO YOUTUBE'}
+                </Button>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      </div>
+    </div>
+  );
+}

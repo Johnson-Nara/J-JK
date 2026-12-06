@@ -144,7 +144,7 @@ export function StudioView({
   const [title, setTitle] = useState('');
   const [idea, setIdea] = useState('');
   const [category, setCategory] = useState<StoryCategory>('World Explorer Comedy');
-  const [language, setLanguage] = useState<StoryLanguage>(profile.defaultLanguage || 'English');
+  const [language, setLanguage] = useState<StoryLanguage>(profile.defaultLanguage || 'Tamil');
   const [targetAudience, setTargetAudience] = useState(TARGET_AUDIENCES[0]);
   const [targetDurationSec, setTargetDurationSec] = useState<number>(270);
   const [comedyStyle, setComedyStyle] = useState(ALL_IN_ONE_TRAVEL_STYLE);
@@ -259,8 +259,8 @@ export function StudioView({
   const handleLanguageChange = (next: StoryLanguage) => {
     setLanguage(next);
     if (next === 'English') {
-      setVoiceJ('Fenrir');
-      setVoiceJK('Autonoe');
+      setVoiceJ(ORIGINAL_CHARACTERS[0].defaultEnglishVoice);
+      setVoiceJK(ORIGINAL_CHARACTERS[1].defaultEnglishVoice);
     } else {
       setVoiceJ(profile.tamilVoiceJ || TAMIL_VOICE_PRESETS_J[0]);
       setVoiceJK(profile.tamilVoiceJK || TAMIL_VOICE_PRESETS_JK[0]);
@@ -311,8 +311,12 @@ export function StudioView({
         setNextDestination(generated.nextDestination.trim());
       }
       setRecentGeneratedTitles((prev) => [generated.title, ...prev].slice(0, 12));
-      const modelLabel = AI_MODEL_OPTIONS.find((m) => m.id === scriptModel)?.label || 'AI';
+      const usedProvider = generated.generatedBy || scriptModel;
+      const modelLabel = AI_MODEL_OPTIONS.find((m) => m.id === usedProvider)?.label || 'AI';
       toast.success(`Generated Ep ${episodeNumber} concept using ${modelLabel}!`);
+      if (generated.fallbackNotice) {
+        toast.warning(generated.fallbackNotice);
+      }
       return generated;
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unable to generate story idea.';
@@ -1100,7 +1104,10 @@ export function StudioView({
                         (v) => (
                           <SelectItem key={v} value={v}>
                             {v}
-                            {v === 'Fenrir' ? ' (Default)' : ''}
+                            {v === ORIGINAL_CHARACTERS[0].defaultEnglishVoice ||
+                            v === ORIGINAL_CHARACTERS[0].defaultTamilVoice
+                              ? ' (Default)'
+                              : ''}
                           </SelectItem>
                         ),
                       )}
@@ -1140,7 +1147,10 @@ export function StudioView({
                         (v) => (
                           <SelectItem key={v} value={v}>
                             {v}
-                            {v === 'Autonoe' ? ' (Default)' : ''}
+                            {v === ORIGINAL_CHARACTERS[1].defaultEnglishVoice ||
+                            v === ORIGINAL_CHARACTERS[1].defaultTamilVoice
+                              ? ' (Default)'
+                              : ''}
                           </SelectItem>
                         ),
                       )}

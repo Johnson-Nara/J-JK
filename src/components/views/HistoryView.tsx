@@ -479,8 +479,11 @@ export function HistoryView({
           </DialogHeader>
           {previewMedia?.url ? (
             <video
+              key={previewMedia.url}
               src={previewMedia.url}
               controls
+              playsInline
+              preload="metadata"
               className="w-full aspect-video rounded-lg bg-black object-contain"
             />
           ) : (

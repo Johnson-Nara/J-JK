@@ -1,10 +1,13 @@
-export const DEFAULT_TARGET_HANDLE = '@Johnson-Nara';
-export const DEFAULT_TARGET_CHANNEL_URL = 'https://www.youtube.com/@Johnson-Nara';
+export const DEFAULT_TARGET_HANDLE = '@J-and-JK';
+export const DEFAULT_TARGET_CHANNEL_URL = 'https://www.youtube.com/@J-and-JK';
 
 export const ASSET_DUO_SHEET =
   '/assets/aistudio/Gemini_Generated_Image_bvsnbybvsnbybvsn_-_Copy_c441f9ce.png';
 export const ASSET_J_SHEET = '/assets/aistudio/J__2__1e188ffb.png';
 export const ASSET_JK_SHEET = '/assets/aistudio/JK__2__49b9e01b.png';
+
+export const MAX_FLOW_CLIP_SECONDS = 10;
+export const MAX_EPISODE_CLIPS = 60;
 
 export const MANDATORY_PROMPT_HEADER = [
   "Refer the Uploaded image, don't change the character face  appearences",
@@ -15,6 +18,7 @@ export const MANDATORY_PROMPT_HEADER = [
 
 export type NavSection =
   | 'studio'
+  | 'shorts'
   | 'script-scenes'
   | 'video-editor'
   | 'metadata'
@@ -113,8 +117,8 @@ export const ORIGINAL_CHARACTERS: OriginalCharacterSpec[] = [
     name: 'JK (Girl)',
     role: 'Lead Character · Sharp / Witty',
     sheetUrl: ASSET_JK_SHEET,
-    defaultEnglishVoice: 'Autonoe',
-    defaultTamilVoice: 'Autonoe (Tamil Expressive)',
+    defaultEnglishVoice: 'Aoede',
+    defaultTamilVoice: 'Aoede (Tamil Playful)',
     visualTraits:
       'Long wavy dark brown hair, dark sunglasses resting on top of head, open peach/coral zip-up hoodie over black t-shirt, black biker shorts, pastel mint-green Crocs clogs. Preserve original face, proportions, and colors.',
     swatches: [
@@ -189,14 +193,14 @@ export const TAMIL_VOICE_PRESETS_J = [
 ];
 
 export const TAMIL_VOICE_PRESETS_JK = [
+  'Aoede (Tamil Playful)',
   'Autonoe (Tamil Expressive)',
   'Kore (Tamil Cheerful)',
   'Zephyr (Tamil Calm)',
-  'Aoede (Tamil Playful)',
 ];
 
 export const ENGLISH_VOICE_PRESETS_J = ['Fenrir', 'Puck', 'Charon', 'Orus'];
-export const ENGLISH_VOICE_PRESETS_JK = ['Autonoe', 'Kore', 'Zephyr', 'Aoede'];
+export const ENGLISH_VOICE_PRESETS_JK = ['Aoede', 'Autonoe', 'Kore', 'Zephyr'];
 
 export const COMMON_TIMEZONES = [
   'Asia/Kolkata',
@@ -501,4 +505,76 @@ export interface StoryWorkspaceBundle {
   thumbnail: ThumbnailDoc | null;
   schedule: PublishingScheduleDoc | null;
   uploads: YouTubeUploadDoc[];
+}
+
+export interface ShortClipPrompt {
+  clipNumber: number;
+  title: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  speaker: string;
+  voicePreset: string;
+  dialogue: string;
+  visualAction: string;
+  videoPrompt: string;
+}
+
+export interface ShortSourceClip {
+  slotIndex: number;
+  filename: string;
+  originalName: string;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  hasAudio: boolean;
+  sizeBytes: number;
+}
+
+export type YouTubeShortStatus =
+  | 'draft'
+  | 'script_ready'
+  | 'video_ready'
+  | 'approved'
+  | 'scheduled'
+  | 'published'
+  | 'upload_failed';
+
+export interface YouTubeShortDoc {
+  id: string;
+  ownerId: string;
+  title: string;
+  topic?: string;
+  vibe?: string;
+  language: StoryLanguage;
+  targetDurationSec: number;
+  voiceJ: string;
+  voiceJK: string;
+  hook?: string;
+  fullScript?: string;
+  punchline?: string;
+  clipsJson?: string;
+  sourceClipsJson?: string;
+  renderFilename?: string;
+  renderDurationSec?: number;
+  renderWidth?: number;
+  renderHeight?: number;
+  renderFps?: number;
+  renderSizeBytes?: number;
+  seoTitle?: string;
+  description?: string;
+  tags?: string[];
+  hashtags?: string[];
+  privacyStatus: 'private' | 'unlisted' | 'public';
+  publishMode: 'now' | 'schedule';
+  scheduledAtUtc?: string;
+  approved: boolean;
+  approvedAt?: string;
+  status: YouTubeShortStatus;
+  youtubeVideoId?: string;
+  youtubeUrl?: string;
+  errorMessage?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }

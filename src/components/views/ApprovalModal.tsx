@@ -527,8 +527,11 @@ export function ApprovalModal({
                 <div className="aspect-video w-full overflow-hidden rounded-lg border border-border bg-black">
                   {finalMedia?.url && finalMedia.exists ? (
                     <video
+                      key={finalMedia.url}
                       src={finalMedia.url}
                       controls
+                      playsInline
+                      preload="metadata"
                       className="h-full w-full object-contain"
                     />
                   ) : (

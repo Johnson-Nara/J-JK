@@ -44,6 +44,7 @@ import { AudioSamplePlayer, type RenderedAudioSample } from '@/components/AudioS
 import { CharacterLightbox } from '@/components/CharacterLightbox';
 import { NumberedBeatList, ScriptReader } from '@/components/ScriptReader';
 import { apiSynthesizeVoicePreview, unlockAudioContext } from '@/lib/api';
+import { findOverLimitPromptDurations, sanitizeClientFlowPrompt } from '@/lib/flowClipRules';
 import { planSceneDeduplication } from '@/lib/sceneDedup';
 import {
   estimateSpeechSeconds,
@@ -58,6 +59,7 @@ import {
   ASSET_J_SHEET,
   ASSET_JK_SHEET,
   MANDATORY_PROMPT_HEADER,
+  MAX_FLOW_CLIP_SECONDS,
   type AIProvider,
   type ProviderStatusMap,
   type SceneDoc,
@@ -133,7 +135,7 @@ export function ScriptScenesView({
 }: ScriptScenesViewProps) {
   const [editingScript, setEditingScript] = useState(false);
   const [selectedModel, setSelectedModel] = useState<AIProvider>('gemini');
-  const [polishModel, setPolishModel] = useState<AIProvider>('anthropic');
+  const [polishModel, setPolishModel] = useState<AIProvider>('gemini');
   const [polishNote, setPolishNote] = useState('');
   const [scriptDraft, setScriptDraft] = useState<{
     title: string;
@@ -331,7 +333,7 @@ export function ScriptScenesView({
     setEditingSceneId(scene.id);
     setSceneDraft({
       title: scene.title,
-      durationSec: scene.durationSec,
+      durationSec: Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(scene.durationSec || 6))),
       dialogue: scene.dialogue,
       actions: scene.actions,
       cameraDirection: scene.cameraDirection,
@@ -342,11 +344,24 @@ export function ScriptScenesView({
   };
 
   const commitEditScene = async (sceneId: string) => {
-    const promptVal = (sceneDraft.videoPrompt || '').trim();
-    const ensuredPrompt = promptVal.toLowerCase().includes('refer the uploaded image')
-      ? promptVal
-      : `${MANDATORY_PROMPT_HEADER}\n\n${promptVal}`;
-    await onUpdateScene(sceneId, { ...sceneDraft, videoPrompt: ensuredPrompt });
+    const safeDur = Math.min(
+      MAX_FLOW_CLIP_SECONDS,
+      Math.max(1, Math.round(Number(sceneDraft.durationSec) || 6)),
+    );
+    const rawPrompt = (sceneDraft.videoPrompt || '').trim();
+    const withHeader = rawPrompt.toLowerCase().includes('refer the uploaded image')
+      ? rawPrompt
+      : `${MANDATORY_PROMPT_HEADER}\n\n${rawPrompt}`;
+    const hadOverLimit = findOverLimitPromptDurations(withHeader).length > 0;
+    const sanitizedPrompt = sanitizeClientFlowPrompt(withHeader, safeDur);
+    await onUpdateScene(sceneId, {
+      ...sceneDraft,
+      durationSec: safeDur,
+      videoPrompt: sanitizedPrompt,
+    });
+    if (hadOverLimit) {
+      toast.info(`Adjusted prompt duration wording to ${safeDur}s (Google Flow max ${MAX_FLOW_CLIP_SECONDS}s per clip).`);
+    }
     setEditingSceneId(null);
     setSceneDraft({});
   };
@@ -380,7 +395,7 @@ export function ScriptScenesView({
             <span>{story.language}</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums">
-              Target {formatDurationLabel(story.targetDurationSec)} (clips ≤ 40s)
+              Target {formatDurationLabel(story.targetDurationSec)} (Google Flow clips ≤ {MAX_FLOW_CLIP_SECONDS}s)
             </span>
             <span aria-hidden="true">·</span>
             <span className="font-mono">J: {story.voiceJ}</span>
@@ -402,7 +417,7 @@ export function ScriptScenesView({
           <Button
             size="sm"
             onClick={onGoToVideoEditor}
-            disabled={scenes.length === 0 || missingScenes.length > 0}
+            disabled={uploadedCount === 0}
           >
             Video Editor
             <ArrowRight className="h-3.5 w-3.5" />
@@ -865,8 +880,9 @@ export function ScriptScenesView({
               2. Scene Video Prompts &amp; Manual Uploads
             </h2>
             <p className="text-xs text-muted-foreground mt-0.5">
-              Copy each prompt into your video generator with your original J &amp; JK sheet, then
-              upload the finished clip per scene.
+              Each standalone scene is max {MAX_FLOW_CLIP_SECONDS}s for Google Flow so audio and
+              character animation match cleanly. Copy each prompt with your original J &amp; JK sheet
+              and upload the finished clip.
             </p>
           </div>
 
@@ -963,8 +979,19 @@ export function ScriptScenesView({
                 }`}
               >
                 Planned total: {formatDurationLabel(totalPlannedSec)} /{' '}
-                {formatDurationLabel(story.targetDurationSec)} target (each clip ≤ 40s)
+                {formatDurationLabel(story.targetDurationSec)} target (max {MAX_FLOW_CLIP_SECONDS}s per clip)
               </span>
+              {scenes.some(
+                (s) => s.durationSec > MAX_FLOW_CLIP_SECONDS || findOverLimitPromptDurations(s.videoPrompt).length > 0,
+              ) && (
+                <>
+                  <span className="text-border" aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    Some legacy scenes exceed {MAX_FLOW_CLIP_SECONDS}s — regenerate script or prompts
+                  </span>
+                </>
+              )}
               {missingScenes.length > 0 && (
                 <>
                   <span className="text-border" aria-hidden="true">·</span>
@@ -978,10 +1005,7 @@ export function ScriptScenesView({
               {missingScenes.length === 0 && unapprovedClips.length > 0 && (
                 <>
                   <span className="text-border" aria-hidden="true">·</span>
-                  <span className="text-amber-700">
-                    Approve clip{unapprovedClips.length > 1 ? 's' : ''}:{' '}
-                    {unapprovedClips.map((s) => `#${s.sceneNumber}`).join(', ')}
-                  </span>
+                  <StatusText label="All scenes uploaded — ready to render" tone="violet" />
                 </>
               )}
               {readyForRender && (
@@ -992,7 +1016,7 @@ export function ScriptScenesView({
               )}
             </div>
 
-            {readyForRender && (
+            {uploadedCount > 0 && (
               <Button size="sm" onClick={onGoToVideoEditor}>
                 <Film className="h-3.5 w-3.5" />
                 Open Video Editor
@@ -1012,6 +1036,7 @@ export function ScriptScenesView({
               const isEditing = editingSceneId === scene.id;
               const speechEst = estimateSpeechSeconds(scene.dialogue, story.language);
               const dialogueTight = speechEst > scene.durationSec + 1.5;
+              const overLimitDuration = scene.durationSec > MAX_FLOW_CLIP_SECONDS;
 
               return (
                 <Card key={scene.id}>
@@ -1024,8 +1049,13 @@ export function ScriptScenesView({
                         {scene.title}
                       </span>
                       <span className="text-xs text-border" aria-hidden="true">·</span>
-                      <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                        {formatSeconds(scene.startSec)} – {formatSeconds(scene.endSec)} ({scene.durationSec}s)
+                      <span
+                        className={`font-mono text-xs tabular-nums ${
+                          overLimitDuration ? 'text-amber-700 font-semibold' : 'text-muted-foreground'
+                        }`}
+                      >
+                        {formatSeconds(scene.startSec)} – {formatSeconds(scene.endSec)} ({scene.durationSec}s
+                        {overLimitDuration ? ` > ${MAX_FLOW_CLIP_SECONDS}s max` : ''})
                       </span>
                       <span className="text-xs text-border" aria-hidden="true">·</span>
                       <span className="text-xs text-muted-foreground">
@@ -1099,16 +1129,19 @@ export function ScriptScenesView({
                               />
                             </div>
                             <div className="space-y-1">
-                              <Label>Duration (sec)</Label>
+                              <Label>Clip duration (1–{MAX_FLOW_CLIP_SECONDS}s max)</Label>
                               <Input
                                 type="number"
                                 min={1}
-                                max={40}
-                                value={sceneDraft.durationSec ?? scene.durationSec}
+                                max={MAX_FLOW_CLIP_SECONDS}
+                                value={sceneDraft.durationSec ?? Math.min(MAX_FLOW_CLIP_SECONDS, scene.durationSec)}
                                 onChange={(e) =>
                                   setSceneDraft({
                                     ...sceneDraft,
-                                    durationSec: Math.min(40, Math.max(1, Number(e.target.value) || 5)),
+                                    durationSec: Math.min(
+                                      MAX_FLOW_CLIP_SECONDS,
+                                      Math.max(1, Number(e.target.value) || 5),
+                                    ),
                                   })
                                 }
                               />
@@ -1157,7 +1190,10 @@ export function ScriptScenesView({
                             </div>
                           </div>
                           <div className="space-y-1">
-                            <Label>Complete AI video prompt (mandatory 4-line header preserved)</Label>
+                            <Label>
+                              Complete Google Flow prompt (mandatory header preserved · max{' '}
+                              {MAX_FLOW_CLIP_SECONDS}s clip)
+                            </Label>
                             <Textarea
                               rows={7}
                               className="font-mono text-xs"
@@ -1166,6 +1202,14 @@ export function ScriptScenesView({
                                 setSceneDraft({ ...sceneDraft, videoPrompt: e.target.value })
                               }
                             />
+                            {findOverLimitPromptDurations(sceneDraft.videoPrompt ?? '').length > 0 && (
+                              <p className="text-[11px] text-amber-700 flex items-center gap-1 pt-0.5">
+                                <AlertTriangle className="h-3 w-3 shrink-0" />
+                                Detected duration &gt; {MAX_FLOW_CLIP_SECONDS}s (
+                                {findOverLimitPromptDurations(sceneDraft.videoPrompt ?? '').join(', ')}
+                                ). Saving will automatically adjust it to ≤ {MAX_FLOW_CLIP_SECONDS}s — combine multiple clips for longer scenes.
+                              </p>
+                            )}
                           </div>
                           <div className="flex items-center gap-2">
                             <Button size="sm" onClick={() => void commitEditScene(scene.id)}>

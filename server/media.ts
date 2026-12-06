@@ -14,6 +14,12 @@ export interface MediaProbeResult {
   sizeBytes: number;
 }
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RENDER_JOBS_DIR = path.join(RENDERS_DIR, '.jobs');
+const RENDER_JOB_TTL_MS = 6 * 60 * 60 * 1000;
+const XFADE_BATCH_SIZE = 8;
+const NORMALIZE_CONCURRENCY = 2;
+
 function parseFrameRate(raw?: string): number {
   if (!raw) return 30;
   if (raw.includes('/')) {
@@ -145,10 +151,75 @@ export interface RenderJobState {
 
 const renderJobs = new Map<string, RenderJobState>();
 
+function persistRenderJob(job: RenderJobState): void {
+  if (!UUID_REGEX.test(job.jobId)) return;
+  try {
+    fs.mkdirSync(RENDER_JOBS_DIR, { recursive: true });
+    const target = safeResolve(RENDER_JOBS_DIR, `${job.jobId}.json`);
+    const tmp = `${target}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(job), 'utf8');
+    fs.renameSync(tmp, target);
+  } catch {
+    // Non-fatal; in-memory state remains authoritative for active renders
+  }
+}
+
+function pruneOldRenderJobs(): void {
+  const cutoff = Date.now() - RENDER_JOB_TTL_MS;
+  for (const [id, job] of renderJobs.entries()) {
+    const ts = Date.parse(job.completedAt || job.startedAt);
+    if (Number.isFinite(ts) && ts < cutoff && (job.status === 'ready' || job.status === 'failed')) {
+      renderJobs.delete(id);
+    }
+  }
+  try {
+    if (!fs.existsSync(RENDER_JOBS_DIR)) return;
+    for (const entry of fs.readdirSync(RENDER_JOBS_DIR)) {
+      if (!entry.endsWith('.json')) continue;
+      const fullPath = safeResolve(RENDER_JOBS_DIR, entry);
+      const stat = fs.statSync(fullPath);
+      if (stat.mtimeMs < cutoff) {
+        fs.unlinkSync(fullPath);
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+export function isValidRenderJobId(jobId: string): boolean {
+  return UUID_REGEX.test(jobId);
+}
+
 export function getRenderJob(jobId: string, uid: string): RenderJobState | null {
-  const job = renderJobs.get(jobId);
-  if (!job || job.uid !== uid) return null;
-  return job;
+  if (!UUID_REGEX.test(jobId)) return null;
+  const mem = renderJobs.get(jobId);
+  if (mem) {
+    return mem.uid === uid ? mem : null;
+  }
+  // Recover completed/failed state from disk if the process reloaded
+  try {
+    const target = safeResolve(RENDER_JOBS_DIR, `${jobId}.json`);
+    if (!fs.existsSync(target)) return null;
+    const parsed = JSON.parse(fs.readFileSync(target, 'utf8')) as RenderJobState;
+    if (!parsed || parsed.uid !== uid || parsed.jobId !== jobId) return null;
+    if (parsed.status === 'queued' || parsed.status === 'rendering') {
+      const stale: RenderJobState = {
+        ...parsed,
+        status: 'failed',
+        stage: 'Render interrupted',
+        completedAt: new Date().toISOString(),
+        error: 'The studio server restarted while rendering. Please click render again to recreate your video.',
+      };
+      renderJobs.set(jobId, stale);
+      persistRenderJob(stale);
+      return stale;
+    }
+    renderJobs.set(jobId, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 const RESOLUTION_MAP: Record<RenderRequest['resolutionPreset'], { width: number; height: number }> = {
@@ -158,6 +229,7 @@ const RESOLUTION_MAP: Record<RenderRequest['resolutionPreset'], { width: number;
 };
 
 export function startRenderJob(req: RenderRequest): RenderJobState {
+  pruneOldRenderJobs();
   const jobId = crypto.randomUUID();
   const job: RenderJobState = {
     jobId,
@@ -169,9 +241,292 @@ export function startRenderJob(req: RenderRequest): RenderJobState {
     startedAt: new Date().toISOString(),
   };
   renderJobs.set(jobId, job);
+  persistRenderJob(job);
 
   void runFfmpegMerge(req, job);
   return job;
+}
+
+function updateJob(job: RenderJobState, patch: Partial<Pick<RenderJobState, 'status' | 'progress' | 'stage'>>, persist = false): void {
+  if (patch.status !== undefined) job.status = patch.status;
+  if (patch.progress !== undefined) job.progress = Math.max(0, Math.min(100, Math.round(patch.progress)));
+  if (patch.stage !== undefined) job.stage = patch.stage;
+  if (persist) persistRenderJob(job);
+}
+
+function runFfmpeg(args: string[], onOutTimeSec?: (sec: number) => void): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const proc = spawn('ffmpeg', args, { shell: false });
+    let stderr = '';
+    let stdoutBuf = '';
+    proc.stdout.on('data', (chunk: Buffer) => {
+      if (!onOutTimeSec) return;
+      stdoutBuf += chunk.toString('utf8');
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line.startsWith('out_time_us=')) {
+          const val = Number(line.slice('out_time_us='.length));
+          if (Number.isFinite(val) && val >= 0) {
+            onOutTimeSec(val / 1_000_000);
+          }
+        }
+      }
+    });
+    proc.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+      if (stderr.length > 16000) {
+        stderr = stderr.slice(-16000);
+      }
+    });
+    proc.on('error', (err) => reject(new Error(`FFmpeg failed to start: ${err.message}`)));
+    proc.on('close', (code) => {
+      if (code !== 0) {
+        const tail = stderr.trim().split(/\r?\n/).slice(-8).join('\n');
+        reject(new Error(`FFmpeg exited with code ${code}: ${tail || 'Unknown encoding error'}`));
+        return;
+      }
+      resolve();
+    });
+  });
+}
+
+function escapeConcatPath(filePath: string): string {
+  return filePath.replace(/'/g, "'\\''");
+}
+
+function snapDurationToFrames(rawDurSec: number, fps: number): number {
+  const minFrames = Math.max(4, Math.ceil(0.25 * fps));
+  const frames = Math.max(minFrames, Math.round(rawDurSec * fps));
+  return frames / fps;
+}
+
+interface VerifiedClip {
+  index: number;
+  filePath: string;
+  start: number;
+  dur: number;
+  volume: number;
+  hasAudio: boolean;
+}
+
+interface NormalizedSegment {
+  filePath: string;
+  dur: number;
+  hasActiveAudio: boolean;
+}
+
+async function normalizeSingleClip(
+  clip: VerifiedClip,
+  outFile: string,
+  width: number,
+  height: number,
+  targetFps: number,
+  forceSilent = false,
+): Promise<NormalizedSegment> {
+  const trimStart = clip.start.toFixed(6);
+  const trimEnd = (clip.start + clip.dur).toFixed(6);
+  const durStr = clip.dur.toFixed(6);
+  const useClipAudio = clip.hasAudio && !forceSilent;
+
+  // Use Matroska (.mkv) with fast libx264 + uncompressed PCM s16le stereo 48kHz
+  // so intermediate clips have zero AAC priming delay drift across 30-60 scenes.
+  const vFilter =
+    `[0:v]trim=start=${trimStart}:end=${trimEnd},setpts=PTS-STARTPTS,` +
+    `fps=${targetFps},` +
+    `scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
+    `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,` +
+    `setsar=1,format=yuv420p,` +
+    `tpad=stop_mode=clone:stop_duration=1.0,` +
+    `trim=duration=${durStr},setpts=PTS-STARTPTS[vout]`;
+
+  const aFilter = useClipAudio
+    ? `[0:a]atrim=start=${trimStart}:end=${trimEnd},asetpts=PTS-STARTPTS,` +
+      `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
+      `volume=${clip.volume.toFixed(3)},` +
+      `apad=whole_dur=${durStr},atrim=0:${durStr},asetpts=PTS-STARTPTS[aout]`
+    : `anullsrc=r=48000:cl=stereo:d=${durStr}[aout]`;
+
+  const args: string[] = [
+    '-y',
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-i',
+    clip.filePath,
+    '-filter_complex',
+    `${vFilter};${aFilter}`,
+    '-map',
+    '[vout]',
+    '-map',
+    '[aout]',
+    '-t',
+    durStr,
+    '-c:v',
+    'libx264',
+    '-preset',
+    'ultrafast',
+    '-crf',
+    '17',
+    '-pix_fmt',
+    'yuv420p',
+    '-r',
+    String(targetFps),
+    '-c:a',
+    'pcm_s16le',
+    '-ar',
+    '48000',
+    '-ac',
+    '2',
+    outFile,
+  ];
+
+  try {
+    await runFfmpeg(args);
+    return {
+      filePath: outFile,
+      dur: clip.dur,
+      hasActiveAudio: useClipAudio && clip.volume > 0,
+    };
+  } catch (err) {
+    // If an input reports an audio stream that is empty or unreadable, retry with padded silence
+    if (useClipAudio) {
+      return normalizeSingleClip(clip, outFile, width, height, targetFps, true);
+    }
+    throw err;
+  }
+}
+
+async function concatSegmentsDemuxer(
+  segments: NormalizedSegment[],
+  tempDir: string,
+  outFile: string,
+  listName: string,
+): Promise<NormalizedSegment> {
+  const listPath = path.join(tempDir, listName);
+  const lines = segments.map((s) => `file '${escapeConcatPath(s.filePath)}'`).join('\n') + '\n';
+  fs.writeFileSync(listPath, lines, 'utf8');
+
+  await runFfmpeg([
+    '-y',
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-f',
+    'concat',
+    '-safe',
+    '0',
+    '-i',
+    listPath,
+    '-c:v',
+    'copy',
+    '-c:a',
+    'copy',
+    outFile,
+  ]);
+
+  return {
+    filePath: outFile,
+    dur: segments.reduce((sum, s) => sum + s.dur, 0),
+    hasActiveAudio: segments.some((s) => s.hasActiveAudio),
+  };
+}
+
+async function xfadeBatchSegments(
+  segments: NormalizedSegment[],
+  transition: 'fade' | 'dissolve' | 'wipeleft',
+  tDur: number,
+  targetFps: number,
+  tempDir: string,
+  outFile: string,
+  batchTag: string,
+): Promise<NormalizedSegment> {
+  if (segments.length === 1) return segments[0];
+
+  const minSegDur = Math.min(...segments.map((s) => s.dur));
+  const safeTDur = Math.min(tDur, snapDurationToFrames(Math.max(0.1, minSegDur / 3), targetFps));
+  if (safeTDur < 2 / targetFps || minSegDur < safeTDur * 2.2) {
+    return concatSegmentsDemuxer(segments, tempDir, outFile, `concat_${batchTag}.txt`);
+  }
+
+  const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error'];
+  const filters: string[] = [];
+
+  segments.forEach((seg, i) => {
+    args.push('-i', seg.filePath);
+    const durStr = seg.dur.toFixed(6);
+    filters.push(
+      `[${i}:v]fps=${targetFps},settb=1/${targetFps},format=yuv420p,trim=0:${durStr},setpts=PTS-STARTPTS[v${i}]`,
+    );
+    filters.push(
+      `[${i}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
+        `apad=whole_dur=${durStr},atrim=0:${durStr},asetpts=PTS-STARTPTS[a${i}]`,
+    );
+  });
+
+  let cumulative = segments[0].dur;
+  let prevV = 'v0';
+  let prevA = 'a0';
+  const tDurStr = safeTDur.toFixed(6);
+
+  for (let i = 1; i < segments.length; i++) {
+    const offset = Math.max(1 / targetFps, cumulative - safeTDur);
+    const nextV = i === segments.length - 1 ? 'vout' : `vx${i}`;
+    const nextA = i === segments.length - 1 ? 'aout' : `ax${i}`;
+    filters.push(
+      `[${prevV}][v${i}]xfade=transition=${transition}:duration=${tDurStr}:offset=${offset.toFixed(6)}[${nextV}]`,
+    );
+    filters.push(
+      `[${prevA}][a${i}]acrossfade=d=${tDurStr}:c1=tri:c2=tri[${nextA}]`,
+    );
+    prevV = nextV;
+    prevA = nextA;
+    cumulative = offset + segments[i].dur;
+  }
+
+  const totalDurStr = cumulative.toFixed(6);
+  const scriptPath = path.join(tempDir, `filter_${batchTag}.txt`);
+  fs.writeFileSync(scriptPath, filters.join(';\n'), 'utf8');
+
+  args.push(
+    '-filter_complex_script',
+    scriptPath,
+    '-map',
+    '[vout]',
+    '-map',
+    '[aout]',
+    '-t',
+    totalDurStr,
+    '-c:v',
+    'libx264',
+    '-preset',
+    'ultrafast',
+    '-crf',
+    '17',
+    '-pix_fmt',
+    'yuv420p',
+    '-r',
+    String(targetFps),
+    '-c:a',
+    'pcm_s16le',
+    '-ar',
+    '48000',
+    '-ac',
+    '2',
+    outFile,
+  );
+
+  try {
+    await runFfmpeg(args);
+    return {
+      filePath: outFile,
+      dur: cumulative,
+      hasActiveAudio: segments.some((s) => s.hasActiveAudio),
+    };
+  } catch (err) {
+    console.warn(`[render] xfade batch ${batchTag} fell back to hard-cut concat:`, err instanceof Error ? err.message : err);
+    return concatSegmentsDemuxer(segments, tempDir, outFile, `concat_fb_${batchTag}.txt`);
+  }
 }
 
 async function runFfmpegMerge(req: RenderRequest, job: RenderJobState): Promise<void> {
@@ -182,40 +537,43 @@ async function runFfmpegMerge(req: RenderRequest, job: RenderJobState): Promise<
 
   const outFilename = `render_${req.storyId}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.mp4`;
   const outPath = safeResolve(userRendersDir, outFilename);
+  const tempDir = safeResolve(RENDERS_DIR, `.tmp_${job.jobId}`);
 
   try {
     if (!req.clips.length) {
       throw new Error('At least one uploaded scene video is required to render.');
     }
 
+    fs.mkdirSync(tempDir, { recursive: true });
+
     const { width, height } = RESOLUTION_MAP[req.resolutionPreset] || RESOLUTION_MAP['1920x1080'];
-    const targetFps = Math.min(60, Math.max(24, Math.round(req.fps || 30)));
+    const targetFps = Math.min(60, Math.max(15, Math.round(req.fps || 30)));
 
-    // Verify every scene clip exists on disk and probe exact duration/audio presence
-    const verifiedClips: Array<{
-      filePath: string;
-      start: number;
-      dur: number;
-      volume: number;
-      hasAudio: boolean;
-    }> = [];
-
+    // Step 0: Verify every scene clip exists on disk and probe exact duration/audio presence
+    const verifiedClips: VerifiedClip[] = [];
     for (let i = 0; i < req.clips.length; i++) {
       const c = req.clips[i];
       if (!isSafeFilename(c.filename)) {
-        throw new Error(`Invalid filename for scene ${i + 1}.`);
+        throw new Error(`Invalid filename for clip ${i + 1}.`);
       }
       const filePath = safeResolve(userScenesDir, c.filename);
       if (!fs.existsSync(filePath)) {
-        throw new Error(`Scene ${i + 1} video file is missing from local storage. Please re-upload that clip.`);
+        throw new Error(
+          `Clip ${i + 1} (${c.filename}) is missing from server storage (files clear after a server restart). Please re-upload that scene video.`,
+        );
       }
+      updateJob(job, {
+        progress: 2 + Math.round(((i + 1) / req.clips.length) * 8),
+        stage: `Checking scene clip ${i + 1} of ${req.clips.length}...`,
+      });
       const probed = await probeMediaFile(filePath);
-      const rawDur = probed.durationSec > 0 ? probed.durationSec : Math.max(1, c.durationSec);
-      const start = Math.max(0, Math.min(rawDur - 0.25, Number(c.trimStartSec) || 0));
+      const rawDur = probed.durationSec > 0 ? probed.durationSec : Math.max(0.5, c.durationSec || 1);
+      const start = Math.max(0, Math.min(Math.max(0, rawDur - 0.25), Number(c.trimStartSec) || 0));
       const requestedEnd = Number(c.trimEndSec) > start ? Number(c.trimEndSec) : rawDur;
       const end = Math.min(rawDur, Math.max(start + 0.25, requestedEnd));
-      const dur = Math.max(0.25, Math.round((end - start) * 1000) / 1000);
+      const dur = snapDurationToFrames(Math.max(0.25, end - start), targetFps);
       verifiedClips.push({
+        index: i,
         filePath,
         start,
         dur,
@@ -224,213 +582,255 @@ async function runFfmpegMerge(req: RenderRequest, job: RenderJobState): Promise<
       });
     }
 
-    job.status = 'rendering';
-    job.progress = 10;
-    job.stage = 'Building FFmpeg filter graph';
+    // Step 1: Normalize each clip independently (bounds RAM & guarantees exact A/V frame duration)
+    updateJob(
+      job,
+      {
+        status: 'rendering',
+        progress: 10,
+        stage: `Preparing scene 1 of ${verifiedClips.length}...`,
+      },
+      true,
+    );
 
-    const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1'];
-    const filters: string[] = [];
+    const normalized: NormalizedSegment[] = new Array(verifiedClips.length);
+    let completedCount = 0;
+    let cursor = 0;
 
-    // Add video clip inputs
-    verifiedClips.forEach((c) => {
-      args.push('-i', c.filePath);
-    });
+    const worker = async (): Promise<void> => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= verifiedClips.length) return;
+        const clip = verifiedClips[idx];
+        const normPath = path.join(tempDir, `norm_${String(idx).padStart(4, '0')}.mkv`);
+        normalized[idx] = await normalizeSingleClip(clip, normPath, width, height, targetFps);
+        completedCount++;
+        const pct = 10 + (completedCount / verifiedClips.length) * 50;
+        updateJob(job, {
+          progress: pct,
+          stage: `Normalized ${completedCount} of ${verifiedClips.length} scene clips`,
+        });
+      }
+    };
 
-    // Optional extra audio inputs
-    let nextInputIndex = verifiedClips.length;
-    let bgmIndex = -1;
-    let sfxIndex = -1;
-    let narrationIndex = -1;
+    const workerCount = Math.min(NORMALIZE_CONCURRENCY, verifiedClips.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
+    // Step 2: Merge normalized segments (instant concat demuxer or hierarchical batched xfade)
+    const minClipDur = Math.min(...normalized.map((s) => s.dur));
+    const useTransition =
+      req.transition !== 'none' && normalized.length > 1 && minClipDur >= 0.8;
+    const rawTDur = useTransition
+      ? Math.min(0.6, Math.max(0.2, Number(req.transitionDurationSec) || 0.35), minClipDur / 3)
+      : 0;
+    const tDur = useTransition ? snapDurationToFrames(rawTDur, targetFps) : 0;
+
+    let merged: NormalizedSegment;
+    if (normalized.length === 1) {
+      merged = normalized[0];
+      updateJob(job, { progress: 80, stage: 'Preparing final MP4 export' });
+    } else if (!useTransition || req.transition === 'none') {
+      updateJob(job, { progress: 64, stage: `Merging ${normalized.length} clips in scene order...` }, true);
+      merged = await concatSegmentsDemuxer(
+        normalized,
+        tempDir,
+        path.join(tempDir, 'merged.mkv'),
+        'concat_all.txt',
+      );
+      updateJob(job, { progress: 80, stage: 'Clips merged — encoding final MP4' });
+    } else {
+      let currentLevel = normalized;
+      let pass = 0;
+      while (currentLevel.length > 1) {
+        pass++;
+        const nextLevel: NormalizedSegment[] = [];
+        const totalBatches = Math.ceil(currentLevel.length / XFADE_BATCH_SIZE);
+        for (let b = 0; b < totalBatches; b++) {
+          const slice = currentLevel.slice(b * XFADE_BATCH_SIZE, (b + 1) * XFADE_BATCH_SIZE);
+          const batchOut = path.join(tempDir, `xfade_p${pass}_b${b}.mkv`);
+          updateJob(job, {
+            progress: Math.min(80, 62 + Math.round(((b + 0.5) / totalBatches) * (pass === 1 ? 14 : 6))),
+            stage:
+              totalBatches === 1
+                ? `Applying ${req.transition} transitions across ${slice.length} clips...`
+                : `Applying ${req.transition} transitions (batch ${b + 1}/${totalBatches})...`,
+          });
+          const mergedBatch = await xfadeBatchSegments(
+            slice,
+            req.transition,
+            tDur,
+            targetFps,
+            tempDir,
+            batchOut,
+            `p${pass}_b${b}`,
+          );
+          nextLevel.push(mergedBatch);
+        }
+        currentLevel = nextLevel;
+      }
+      merged = currentLevel[0];
+      updateJob(job, { progress: 81, stage: 'Transitions applied — encoding final MP4' });
+    }
+
+    // Step 3: Final audio mixing (optional BGM/SFX/narration) + optional loudness normalization + H.264/AAC MP4
+    const finalDur = merged.dur;
+    const finalDurStr = finalDur.toFixed(6);
+
+    const extraAudio: Array<{ path: string; volume: number; loop: boolean; label: string }> = [];
     if (req.bgmFilename && isSafeFilename(req.bgmFilename)) {
-      const bgmPath = safeResolve(userAudioDir, req.bgmFilename);
-      if (fs.existsSync(bgmPath)) {
-        bgmIndex = nextInputIndex++;
-        args.push('-stream_loop', '-1', '-i', bgmPath);
+      const p = safeResolve(userAudioDir, req.bgmFilename);
+      if (fs.existsSync(p)) {
+        extraAudio.push({
+          path: p,
+          volume: Math.max(0, Math.min(2, Number.isFinite(req.bgmVolume) ? req.bgmVolume : 0.2)),
+          loop: true,
+          label: 'abgm',
+        });
       }
     }
     if (req.sfxFilename && isSafeFilename(req.sfxFilename)) {
-      const sfxPath = safeResolve(userAudioDir, req.sfxFilename);
-      if (fs.existsSync(sfxPath)) {
-        sfxIndex = nextInputIndex++;
-        args.push('-i', sfxPath);
+      const p = safeResolve(userAudioDir, req.sfxFilename);
+      if (fs.existsSync(p)) {
+        extraAudio.push({
+          path: p,
+          volume: Math.max(0, Math.min(2, Number.isFinite(req.sfxVolume) ? req.sfxVolume : 0.6)),
+          loop: false,
+          label: 'asfx',
+        });
       }
     }
     if (req.narrationFilename && isSafeFilename(req.narrationFilename)) {
-      const narPath = safeResolve(userAudioDir, req.narrationFilename);
-      if (fs.existsSync(narPath)) {
-        narrationIndex = nextInputIndex++;
-        args.push('-i', narPath);
+      const p = safeResolve(userAudioDir, req.narrationFilename);
+      if (fs.existsSync(p)) {
+        extraAudio.push({
+          path: p,
+          volume: Math.max(0, Math.min(2, Number.isFinite(req.narrationVolume) ? req.narrationVolume : 1)),
+          loop: false,
+          label: 'anar',
+        });
       }
     }
 
-    // Normalize each scene clip to uniform resolution, FPS, SAR, pixel format, stereo 48kHz audio
-    verifiedClips.forEach((c, idx) => {
-      const trimEnd = (c.start + c.dur).toFixed(3);
-      const trimStart = c.start.toFixed(3);
+    const hasAnyActiveAudio =
+      merged.hasActiveAudio || extraAudio.some((track) => track.volume > 0);
+    const shouldNormalizeAudio = Boolean(req.normalizeAudio && hasAnyActiveAudio);
+
+    const encodeFinalMp4 = async (applyLoudnorm: boolean): Promise<void> => {
+      const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-i', merged.filePath];
+      const filters: string[] = [];
+
       filters.push(
-        `[${idx}:v]trim=start=${trimStart}:end=${trimEnd},setpts=PTS-STARTPTS,` +
-          `fps=${targetFps},` +
-          `scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
-          `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,` +
-          `setsar=1,format=yuv420p[v${idx}]`,
+        `[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
+          `apad=whole_dur=${finalDurStr},atrim=0:${finalDurStr},asetpts=PTS-STARTPTS[abase]`,
       );
-      if (c.hasAudio) {
+
+      const mixLabels = ['[abase]'];
+      extraAudio.forEach((track, idx) => {
+        const inputIdx = idx + 1;
+        if (track.loop) args.push('-stream_loop', '-1');
+        args.push('-i', track.path);
         filters.push(
-          `[${idx}:a]atrim=start=${trimStart}:end=${trimEnd},asetpts=PTS-STARTPTS,` +
-            `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
-            `volume=${c.volume.toFixed(2)}[a${idx}]`,
+          `[${inputIdx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
+            `atrim=0:${finalDurStr},asetpts=PTS-STARTPTS,volume=${track.volume.toFixed(3)}[${track.label}]`,
         );
-      } else {
+        mixLabels.push(`[${track.label}]`);
+      });
+
+      let currentAudio = 'abase';
+      if (mixLabels.length > 1) {
         filters.push(
-          `anullsrc=r=48000:cl=stereo:d=${c.dur.toFixed(3)}[a${idx}]`,
+          `${mixLabels.join('')}amix=inputs=${mixLabels.length}:duration=first:dropout_transition=0.2:normalize=0[amixed]`,
         );
+        currentAudio = 'amixed';
       }
-    });
 
-    const minClipDur = Math.min(...verifiedClips.map((c) => c.dur));
-    const useTransition =
-      req.transition !== 'none' && verifiedClips.length > 1 && minClipDur >= 1.2;
-    const tDur = useTransition ? Math.min(0.6, Math.max(0.2, req.transitionDurationSec || 0.35), minClipDur / 3) : 0;
-
-    let videoOutLabel = 'v0';
-    let audioOutLabel = 'a0';
-    let estimatedTotalDuration = verifiedClips.reduce((acc, c) => acc + c.dur, 0);
-
-    if (verifiedClips.length > 1) {
-      if (useTransition) {
-        let cumulative = verifiedClips[0].dur;
-        let prevV = 'v0';
-        let prevA = 'a0';
-        for (let i = 1; i < verifiedClips.length; i++) {
-          const offset = Math.max(0.1, cumulative - tDur);
-          const nextV = i === verifiedClips.length - 1 ? 'vmerged' : `vx${i}`;
-          const nextA = i === verifiedClips.length - 1 ? 'amerged' : `ax${i}`;
-          filters.push(
-            `[${prevV}][v${i}]xfade=transition=${req.transition}:duration=${tDur.toFixed(3)}:offset=${offset.toFixed(3)}[${nextV}]`,
-          );
-          filters.push(
-            `[${prevA}][a${i}]acrossfade=d=${tDur.toFixed(3)}:c1=tri:c2=tri[${nextA}]`,
-          );
-          prevV = nextV;
-          prevA = nextA;
-          cumulative = offset + verifiedClips[i].dur;
-        }
-        videoOutLabel = 'vmerged';
-        audioOutLabel = 'amerged';
-        estimatedTotalDuration = cumulative;
-      } else {
-        const concatInputs = verifiedClips.map((_, i) => `[v${i}][a${i}]`).join('');
-        filters.push(`${concatInputs}concat=n=${verifiedClips.length}:v=1:a=1[vmerged][amerged]`);
-        videoOutLabel = 'vmerged';
-        audioOutLabel = 'amerged';
+      if (applyLoudnorm) {
+        filters.push(`[${currentAudio}]loudnorm=I=-14:TP=-1.5:LRA=11[anorm]`);
+        currentAudio = 'anorm';
       }
-    }
 
-    // Mix optional BGM, SFX, narration
-    const mixInputs: string[] = [`[${audioOutLabel}]`];
-    if (bgmIndex >= 0) {
-      const vol = Math.max(0, Math.min(2, req.bgmVolume));
       filters.push(
-        `[${bgmIndex}:a]atrim=0:${estimatedTotalDuration.toFixed(3)},asetpts=PTS-STARTPTS,` +
-          `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
-          `volume=${vol.toFixed(2)}[abgm]`,
+        `[${currentAudio}]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
+          `atrim=0:${finalDurStr},asetpts=PTS-STARTPTS[afinal]`,
       );
-      mixInputs.push('[abgm]');
-    }
-    if (sfxIndex >= 0) {
-      const vol = Math.max(0, Math.min(2, req.sfxVolume));
-      filters.push(
-        `[${sfxIndex}:a]atrim=0:${estimatedTotalDuration.toFixed(3)},asetpts=PTS-STARTPTS,` +
-          `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
-          `volume=${vol.toFixed(2)}[asfx]`,
+
+      const finalScript = path.join(tempDir, applyLoudnorm ? 'final_norm.txt' : 'final_plain.txt');
+      fs.writeFileSync(finalScript, filters.join(';\n'), 'utf8');
+
+      args.push(
+        '-filter_complex_script',
+        finalScript,
+        '-map',
+        '0:v:0',
+        '-map',
+        '[afinal]',
+        '-t',
+        finalDurStr,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '20',
+        '-pix_fmt',
+        'yuv420p',
+        '-r',
+        String(targetFps),
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-movflags',
+        '+faststart',
+        outPath,
       );
-      mixInputs.push('[asfx]');
-    }
-    if (narrationIndex >= 0) {
-      const vol = Math.max(0, Math.min(2, req.narrationVolume));
-      filters.push(
-        `[${narrationIndex}:a]atrim=0:${estimatedTotalDuration.toFixed(3)},asetpts=PTS-STARTPTS,` +
-          `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,` +
-          `volume=${vol.toFixed(2)}[anar]`,
-      );
-      mixInputs.push('[anar]');
-    }
 
-    let finalAudio = audioOutLabel;
-    if (mixInputs.length > 1) {
-      filters.push(
-        `${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=0.2:normalize=0[amixed]`,
-      );
-      finalAudio = 'amixed';
-    }
-
-    if (req.normalizeAudio) {
-      filters.push(`[${finalAudio}]loudnorm=I=-14:TP=-1.5:LRA=11[anorm]`);
-      finalAudio = 'anorm';
-    }
-
-    args.push(
-      '-filter_complex',
-      filters.join(';'),
-      '-map',
-      `[${videoOutLabel}]`,
-      '-map',
-      `[${finalAudio}]`,
-      '-c:v',
-      'libx264',
-      '-preset',
-      'veryfast',
-      '-crf',
-      '20',
-      '-pix_fmt',
-      'yuv420p',
-      '-r',
-      String(targetFps),
-      '-c:a',
-      'aac',
-      '-b:a',
-      '192k',
-      '-ar',
-      '48000',
-      '-movflags',
-      '+faststart',
-      outPath,
-    );
-
-    job.stage = 'Encoding MP4 (H.264 + AAC)';
-    job.progress = 15;
-
-    await new Promise<void>((resolve, reject) => {
-      const proc = spawn('ffmpeg', args, { shell: false });
-      let stderr = '';
-      proc.stdout.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        const match = text.match(/out_time_us=(\d+)/);
-        if (match && estimatedTotalDuration > 0) {
-          const currentSec = Number(match[1]) / 1_000_000;
-          const pct = Math.min(94, Math.max(16, Math.round(15 + (currentSec / estimatedTotalDuration) * 79)));
+      await runFfmpeg(args, (currentSec) => {
+        if (finalDur > 0) {
+          const pct = Math.min(95, Math.max(82, Math.round(82 + (currentSec / finalDur) * 13)));
           job.progress = pct;
         }
       });
-      proc.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-      proc.on('error', (err) => reject(new Error(`FFmpeg failed to start: ${err.message}`)));
-      proc.on('close', (code) => {
-        if (code !== 0) {
-          reject(new Error(`FFmpeg exited with code ${code}: ${stderr.trim() || 'Unknown encoding error'}`));
-          return;
-        }
-        resolve();
-      });
-    });
+    };
 
-    job.stage = 'Verifying final MP4 with FFprobe';
-    job.progress = 96;
+    updateJob(
+      job,
+      {
+        progress: 82,
+        stage: shouldNormalizeAudio
+          ? 'Encoding final MP4 & normalizing audio (−14 LUFS)...'
+          : 'Encoding final MP4 (H.264 + AAC)...',
+      },
+      true,
+    );
 
-    const probedFinal = await probeMediaFile(outPath);
+    try {
+      await encodeFinalMp4(shouldNormalizeAudio);
+    } catch (err) {
+      // Single-pass loudnorm in FFmpeg 4.4 can fail on pure digital silence; retry without loudnorm
+      if (shouldNormalizeAudio) {
+        console.warn('[render] loudnorm failed, retrying final encode without loudnorm:', err instanceof Error ? err.message : err);
+        updateJob(job, { progress: 84, stage: 'Encoding final MP4 (H.264 + AAC)...' });
+        await encodeFinalMp4(false);
+      } else {
+        throw err;
+      }
+    }
+
+    updateJob(job, { progress: 96, stage: 'Verifying final MP4 with FFprobe...' });
+
+    if (!fs.existsSync(outPath)) {
+      throw new Error('FFmpeg completed without producing an output MP4 file.');
+    }
     const stat = fs.statSync(outPath);
+    if (stat.size <= 0) {
+      throw new Error('Rendered MP4 file is empty.');
+    }
+    const probedFinal = await probeMediaFile(outPath);
 
     job.status = 'ready';
     job.progress = 100;
@@ -439,12 +839,13 @@ async function runFfmpegMerge(req: RenderRequest, job: RenderJobState): Promise<
     job.output = {
       filename: outFilename,
       url: createSignedMediaUrl(req.uid, 'renders', outFilename),
-      durationSec: probedFinal.durationSec,
+      durationSec: probedFinal.durationSec || Math.round(finalDur * 100) / 100,
       width: probedFinal.width || width,
       height: probedFinal.height || height,
       fps: probedFinal.fps || targetFps,
       sizeBytes: stat.size,
     };
+    persistRenderJob(job);
   } catch (err) {
     if (fs.existsSync(outPath)) {
       try {
@@ -457,6 +858,15 @@ async function runFfmpegMerge(req: RenderRequest, job: RenderJobState): Promise<
     job.stage = 'Render failed';
     job.completedAt = new Date().toISOString();
     job.error = err instanceof Error ? err.message : String(err);
+    persistRenderJob(job);
+  } finally {
+    if (fs.existsSync(tempDir)) {
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      } catch {
+        // Ignore temp cleanup failure
+      }
+    }
   }
 }
 
