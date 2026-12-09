@@ -2289,6 +2289,7 @@ export function App() {
               characters={characters}
               targetHandle={targetHandle}
               ytStatus={ytStatus}
+              providerStatus={providerStatus}
               onConnectYouTube={handleConnectYouTube}
             />
           )}

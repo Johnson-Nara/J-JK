@@ -1069,7 +1069,12 @@ export interface GeneratedShortScriptDTO {
     visualAction: string;
     videoPrompt: string;
   }>;
+  generatedBy?: ShortAIModel;
+  generatedByLabel?: string;
+  fallbackNotice?: string;
 }
+
+export type ShortAIModel = 'gemini' | 'gemini-lite' | 'openai' | 'anthropic';
 
 export async function apiGenerateShortScript(payload: {
   topic?: string;
@@ -1079,6 +1084,7 @@ export async function apiGenerateShortScript(payload: {
   voiceJ: string;
   voiceJK: string;
   channelHandle?: string;
+  provider?: ShortAIModel;
 }): Promise<GeneratedShortScriptDTO> {
   return authedJsonPost<GeneratedShortScriptDTO>('/api/ai/short-script', payload);
 }

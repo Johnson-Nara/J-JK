@@ -11,6 +11,8 @@ export default defineConfig({
     },
   },
   optimizeDeps: {
+    entries: ['index.html'],
+    holdUntilCrawlEnd: false,
     include: [
       'react',
       'react-dom',
@@ -42,5 +44,8 @@ export default defineConfig({
     port: 3000,
     allowedHosts: true,
     hmr: process.env.DISABLE_HMR !== 'true',
+    watch: {
+      ignored: ['**/storage/**', '**/.aistudio/**', '**/dist/**'],
+    },
   },
 });

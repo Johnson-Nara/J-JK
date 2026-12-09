@@ -1210,6 +1210,7 @@ const shortScriptSchema = z.object({
   voiceJ: z.string().min(1).max(100),
   voiceJK: z.string().min(1).max(100),
   channelHandle: z.string().max(100).optional(),
+  provider: z.enum(['gemini', 'gemini-lite', 'openai', 'anthropic']).optional(),
 });
 
 app.post('/api/ai/short-script', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -1452,31 +1453,35 @@ async function startServer() {
   const host = parseCliFlag('--host') || process.env.npm_config_host || '0.0.0.0';
 
   let viteInstance: Awaited<ReturnType<typeof import('vite').createServer>> | null = null;
+  let viteReadyPromise: Promise<Awaited<ReturnType<typeof import('vite').createServer>>> | null = null;
+
+  const ensureViteReady = () => {
+    if (!viteReadyPromise) {
+      viteReadyPromise = import('vite')
+        .then(({ createServer: createViteServer }) =>
+          createViteServer({
+            server: {
+              middlewareMode: true,
+              hmr: false,
+              ws: false,
+              allowedHosts: true,
+            },
+            appType: 'spa',
+          }),
+        )
+        .then((vite) => {
+          viteInstance = vite;
+          return vite;
+        })
+        .catch((err) => {
+          console.error('[server] Failed to initialize Vite dev middleware:', err);
+          process.exit(1);
+        });
+    }
+    return viteReadyPromise;
+  };
 
   if (!isProd) {
-    // Initialize Vite asynchronously while Express binds port 3000 immediately so cold starts
-    // never time out health checks; incoming page requests await viteReady seamlessly.
-    const viteReady = import('vite').then(({ createServer: createViteServer }) =>
-      createViteServer({
-        server: {
-          middlewareMode: true,
-          hmr: false,
-          ws: false,
-          allowedHosts: true,
-        },
-        appType: 'spa',
-      }),
-    );
-
-    viteReady
-      .then((vite) => {
-        viteInstance = vite;
-      })
-      .catch((err) => {
-        console.error('[server] Failed to initialize Vite dev middleware:', err);
-        process.exit(1);
-      });
-
     // Prevent browsers from pinning stale pre-bundled chunk graphs across container restarts
     app.use((req, res, next) => {
       if (req.url.startsWith('/node_modules/.vite/')) {
@@ -1496,7 +1501,12 @@ async function startServer() {
         viteInstance.middlewares(req, res, next);
         return;
       }
-      viteReady
+      // Answer lightweight HEAD readiness probes immediately while Vite initializes in the background
+      if (req.method === 'HEAD' && (req.path === '/' || req.path === '/index.html')) {
+        res.status(200).type('text/html').end();
+        return;
+      }
+      ensureViteReady()
         .then((vite) => vite.middlewares(req, res, next))
         .catch(next);
     });
@@ -1515,7 +1525,7 @@ async function startServer() {
   httpServer.requestTimeout = 300_000;
 
   let listenAttempts = 0;
-  const maxListenAttempts = 8;
+  const maxListenAttempts = 30;
 
   const tryListen = () => {
     listenAttempts += 1;
@@ -1524,12 +1534,16 @@ async function startServer() {
 
   httpServer.on('listening', () => {
     console.log(`J & JK Creators server listening on http://${host}:${port}`);
+    if (!isProd) {
+      // Begin warming Vite immediately once port 3000 is open so the first browser load is fast
+      void ensureViteReady();
+    }
   });
 
   httpServer.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {
-      // In nginx-fronted production previews, PORT=8080 may be owned by nginx while upstream is 3000.
-      if (isProd && !cliPortRaw && port === 8080) {
+      // In nginx-fronted previews, PORT=8080 is owned by nginx while upstream is 3000.
+      if (port === 8080) {
         console.warn('[server] Port 8080 is occupied by reverse proxy; falling back to port 3000.');
         port = 3000;
         listenAttempts = 0;
@@ -1540,7 +1554,7 @@ async function startServer() {
         console.warn(
           `[server] Port ${port} busy during restart (attempt ${listenAttempts}/${maxListenAttempts}), retrying...`,
         );
-        setTimeout(tryListen, 300);
+        setTimeout(tryListen, 250);
         return;
       }
     }

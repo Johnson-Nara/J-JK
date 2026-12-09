@@ -3,6 +3,52 @@ import fs from 'node:fs';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { DEFAULT_TARGET_HANDLE, RENDERS_DIR, SCENES_DIR, createSignedMediaUrl, isSafeFilename, safeResolve } from './config.ts';
 import { probeMediaFile } from './media.ts';
+import {
+  callAnthropicJson,
+  callOpenAIJson,
+  clearProviderCooldown,
+  getProviderCooldownReason,
+  getProviderStatus,
+  isProviderFallbackableError,
+  markProviderCooldown,
+  parseLooseJson,
+} from './providers.ts';
+
+export type ShortModelId = 'gemini' | 'gemini-lite' | 'openai' | 'anthropic';
+
+const SHORT_MODEL_LABELS: Record<ShortModelId, string> = {
+  gemini: 'Gemini Flash',
+  'gemini-lite': 'Gemini Flash Lite',
+  openai: 'ChatGPT (GPT-4o mini)',
+  anthropic: 'Claude (3.5 Haiku)',
+};
+
+function isShortModelFallbackableError(err: unknown): boolean {
+  if (isProviderFallbackableError(err)) return true;
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /high demand|temporarily unavailable|spikes in demand|unavailable|resource_exhausted|quota|503|429|500|502|504|overloaded|try again later|model.*not found|not supported/i.test(
+    msg,
+  );
+}
+
+function buildShortFallbackReason(requested: ShortModelId, errOrReason: unknown, used: ShortModelId): string {
+  const reqLabel = SHORT_MODEL_LABELS[requested];
+  const usedLabel = SHORT_MODEL_LABELS[used];
+  const raw = errOrReason instanceof Error ? errOrReason.message : String(errOrReason || '');
+  if (/high demand|spikes in demand|overloaded|unavailable|503/i.test(raw)) {
+    return `${reqLabel} is experiencing high demand — generated your Short using ${usedLabel} instead.`;
+  }
+  if (/credit|quota|billing|payment|402|resource_exhausted|429|rate limit/i.test(raw)) {
+    return `${reqLabel} hit a quota/credit limit — generated your Short using ${usedLabel} instead.`;
+  }
+  if (/not configured/i.test(raw)) {
+    return `${reqLabel} is not configured — generated your Short using ${usedLabel} instead.`;
+  }
+  if (/key|auth|401/i.test(raw)) {
+    return `${reqLabel} API key was rejected — generated your Short using ${usedLabel} instead.`;
+  }
+  return `${reqLabel} was temporarily unavailable — generated your Short using ${usedLabel} instead.`;
+}
 
 export const MAX_SHORT_SECONDS = 20;
 export const MIN_SHORT_SECONDS = 8;
@@ -44,6 +90,9 @@ export interface GeneratedShortScriptResult {
   tags: string[];
   hashtags: string[];
   clips: ShortClipPromptResult[];
+  generatedBy?: ShortModelId;
+  generatedByLabel?: string;
+  fallbackNotice?: string;
 }
 
 export interface GenerateShortScriptInput {
@@ -54,6 +103,7 @@ export interface GenerateShortScriptInput {
   voiceJ: string;
   voiceJK: string;
   channelHandle?: string;
+  provider?: ShortModelId;
 }
 
 function getAiClient(): GoogleGenAI {
@@ -84,22 +134,196 @@ function planShortClipWindows(targetSec: number): Array<{ startSec: number; endS
   ];
 }
 
-function ensureShortPromptCompliance(rawPrompt: string, durationSec: number, voiceLine: string): string {
-  const safeDur = Math.min(MAX_SHORT_CLIP_SECONDS, Math.max(3, Math.round(durationSec)));
-  let body = (rawPrompt || '').trim();
-  if (!body.toLowerCase().includes("don't change the character face")) {
-    body = `${MANDATORY_PROMPT_HEADER}\n\n${body}`;
+interface ShortSceneLock {
+  locationName: string;
+  wallsAndFloor: string;
+  furnitureAndLayout: string;
+  lightingAndTimeOfDay: string;
+  artStyleAndPalette: string;
+  cameraAnchor: string;
+  characterPlacement: string;
+  keyProps: string;
+}
+
+interface RawShortClipFromModel {
+  clipNumber?: number;
+  title?: string;
+  durationSec?: number;
+  speaker?: string;
+  voicePreset?: string;
+  dialogue?: string;
+  visualAction?: string;
+  cameraFraming?: string;
+  startFrameState?: string;
+  endFrameState?: string;
+  propChanges?: string;
+  sfxAndAmbience?: string;
+}
+
+interface RawShortScriptFromModel extends Partial<Omit<GeneratedShortScriptResult, 'clips'>> {
+  sceneLock?: Partial<ShortSceneLock>;
+  clips?: RawShortClipFromModel[];
+}
+
+function clampText(value: unknown, maxLen: number, fallback = ''): string {
+  const cleaned = String(value ?? '')
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  const base = cleaned || fallback;
+  if (base.length <= maxLen) return base;
+  const sliced = base.slice(0, maxLen - 1);
+  const lastBreak = Math.max(sliced.lastIndexOf('\n'), sliced.lastIndexOf('. '), sliced.lastIndexOf(' '));
+  return `${(lastBreak > maxLen * 0.65 ? sliced.slice(0, lastBreak) : sliced).trim()}…`;
+}
+
+function normalizeSceneLock(raw: Partial<ShortSceneLock> | undefined): ShortSceneLock {
+  return {
+    locationName: clampText(
+      raw?.locationName,
+      160,
+      'Cozy home living room (single locked indoor location for the entire Short)',
+    ),
+    wallsAndFloor: clampText(
+      raw?.wallsAndFloor,
+      340,
+      'Soft warm cream painted walls with one framed minimal artwork centered on the back wall, one wooden window on the upper-left with light teal curtains, and pale beige floor tiles with a small warm woven rug.',
+    ),
+    furnitureAndLayout: clampText(
+      raw?.furnitureAndLayout,
+      340,
+      'One light-grey fabric sofa facing forward in the mid-ground; one rectangular dark teak wood coffee table centered in front of the sofa; a small green potted plant beside the left armrest.',
+    ),
+    lightingAndTimeOfDay: clampText(
+      raw?.lightingAndTimeOfDay,
+      260,
+      'Warm late-afternoon natural daylight coming gently from the upper-left window, soft even indoor fill light, consistent brightness and subtle warm shadows across every frame.',
+    ),
+    artStyleAndPalette: clampText(
+      raw?.artStyleAndPalette,
+      280,
+      'Clean 2D modern cartoon animation with smooth dark-brown outlines, flat cel-shading, consistent warm color palette, crisp uncluttered background, no 3D render, no photorealism, no on-screen text.',
+    ),
+    cameraAnchor: clampText(
+      raw?.cameraAnchor,
+      280,
+      'Eye-level, front-facing tripod-locked medium two-shot across the table; keep the exact same back wall, sofa, window, and props visible in frame.',
+    ),
+    characterPlacement: clampText(
+      raw?.characterPlacement,
+      280,
+      'J stays on the LEFT side of the frame. JK stays on the RIGHT side of the frame. Both stay clearly visible inside the vertical 9:16 frame; never swap left/right sides.',
+    ),
+    keyProps: clampText(
+      raw?.keyProps,
+      340,
+      'Consistent static table items and containers resting in the exact same positions on the table (exact full/empty or held states specified per clip).',
+    ),
+  };
+}
+
+function resolveDefaultVoicePreset(speaker: string, voiceJ: string, voiceJK: string): string {
+  const hasBoth =
+    /\bBOTH\b/i.test(speaker) ||
+    (/\bJ\b/i.test(speaker) && /\bJK\b/i.test(speaker)) ||
+    /J\s*[&/,+]\s*JK/i.test(speaker);
+  if (hasBoth) {
+    return `J: ${voiceJ} | JK: ${voiceJK}`;
   }
-  if (!/9:16|vertical|portrait/i.test(body)) {
-    body += `\nAspect ratio: 9:16 vertical portrait YouTube Shorts (1080x1920), centered framing for J & JK.`;
+  if (/\bJK\b/i.test(speaker)) {
+    return voiceJK;
   }
-  if (!/clip duration/i.test(body)) {
-    body += `\nClip duration: exactly ${safeDur} seconds (single Google Flow generation, max 10s).`;
-  }
-  if (voiceLine && !body.toLowerCase().includes(voiceLine.toLowerCase().slice(0, 18))) {
-    body += `\nSpoken dialogue / lip-sync: ${voiceLine}`;
-  }
-  return body.trim().slice(0, 2800);
+  return voiceJ;
+}
+
+function formatDialogueBlock(dialogue: string): string {
+  const clean = dialogue.trim();
+  if (!clean) return 'No spoken line (expressive visual reaction & timing beat only).';
+  return clean
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => `  ${line}`)
+    .join('\n');
+}
+
+function buildLockedShortVideoPrompt(params: {
+  clipNumber: number;
+  totalClips: number;
+  durationSec: number;
+  sceneLock: ShortSceneLock;
+  speaker: string;
+  voicePreset: string;
+  voiceJ: string;
+  voiceJK: string;
+  dialogue: string;
+  visualAction: string;
+  cameraFraming: string;
+  startFrameState: string;
+  endFrameState: string;
+  propChanges: string;
+  sfxAndAmbience: string;
+  prevClipEndState?: string;
+}): string {
+  const safeDur = Math.min(MAX_SHORT_CLIP_SECONDS, Math.max(3, Math.round(params.durationSec)));
+  const isContinuation = params.clipNumber > 1;
+  const lockBanner = isContinuation
+    ? `CONTINUOUS SINGLE LOCATION — MUST MATCH CLIP 1 EXACTLY. NO scene change, NO different room, NO new background location, NO wardrobe change, NO swapping J (LEFT) and JK (RIGHT). Keep the exact same walls, window, furniture, lighting, colors, and table layout as Clip 1.`
+    : params.totalClips > 1
+      ? `CONTINUOUS SINGLE LOCATION — Establish this exact static room, lighting, furniture, props, and J/JK positions cleanly so Clip 2 can seamlessly continue in the exact same spot.`
+      : `SINGLE LOCKED LOCATION — Keep background, lighting, furniture, props, and outfits completely consistent from start to finish.`;
+
+  const openingLine =
+    isContinuation && params.prevClipEndState
+      ? `EXACT continuation of Clip ${params.clipNumber - 1}'s final frame: ${params.startFrameState || params.prevClipEndState}`
+      : params.startFrameState;
+
+  const sections: string[] = [
+    MANDATORY_PROMPT_HEADER,
+    '',
+    'FORMAT & DURATION:',
+    `- 9:16 vertical portrait YouTube Short (1080x1920), clean 2D cartoon animation.`,
+    `- Clip ${params.clipNumber} of ${params.totalClips} | Clip duration: exactly ${safeDur} seconds (single Google Flow generation, max 10s).`,
+    `- ${lockBanner}`,
+    '',
+    'LOCKED BACKGROUND & SET (IDENTICAL IN EVERY CLIP — KEEP 100% UNCHANGED):',
+    `- Location: ${params.sceneLock.locationName}`,
+    `- Walls, Windows & Floor: ${params.sceneLock.wallsAndFloor}`,
+    `- Furniture & Layout: ${params.sceneLock.furnitureAndLayout}`,
+    `- Lighting & Time of Day: ${params.sceneLock.lightingAndTimeOfDay}`,
+    `- Art Style & Palette: ${params.sceneLock.artStyleAndPalette}`,
+    `- Persistent Props on Set: ${params.sceneLock.keyProps}`,
+    '',
+    'LOCKED CHARACTERS, OUTFITS & SCREEN POSITIONS (DO NOT SWAP SIDES):',
+    `- Placement: ${params.sceneLock.characterPlacement}`,
+    `- ${LOCKED_CHARACTER_SPECS.J}`,
+    `- ${LOCKED_CHARACTER_SPECS.JK}`,
+    '',
+    isContinuation
+      ? `FRAME CONTINUITY FROM CLIP ${params.clipNumber - 1} (SEAMLESS CUT — SAME EXACT PLACE):`
+      : 'FRAME & PROP CONTINUITY:',
+    `- Opening frame (0s): ${openingLine}`,
+    `- Prop state in this clip: ${params.propChanges}`,
+    `- Ending frame (${safeDur}s): ${params.endFrameState}`,
+    '',
+    'CAMERA (FIXED ROOM AXIS — NO LOCATION JUMP OR 180-DEGREE FLIP):',
+    `- Anchor: ${params.sceneLock.cameraAnchor}`,
+    `- Framing / Motion: ${params.cameraFraming}`,
+    '',
+    'ACTION & CHARACTER EXPRESSIONS:',
+    params.visualAction,
+    '',
+    'VOICES, SPOKEN DIALOGUE & LIP-SYNC (EXACT VOICE MATCH):',
+    `- Locked Voices: J = ${params.voiceJ} | JK = ${params.voiceJK}`,
+    `- Speaker(s) in Clip ${params.clipNumber}: ${params.speaker} (${params.voicePreset})`,
+    '- Spoken dialogue (match lip-sync strictly to the speaking character):',
+    formatDialogueBlock(params.dialogue),
+    `- Audio / Ambience: ${params.sfxAndAmbience}`,
+  ];
+
+  // Each sub-field is pre-clamped so the complete prompt (including dialogue) stays well under Firestore limits.
+  return sections.join('\n').trim();
 }
 
 export async function generateShortScript(
@@ -119,125 +343,394 @@ export async function generateShortScript(
 
   const languageRule =
     input.language === 'Tamil'
-      ? 'Write spoken dialogue, title, hook, and punchline in crisp, snappy, natural conversational Tamil script (everyday spoken Tamil, easy to laugh at in 15–20 seconds). Write technical Google Flow visual/camera directions in clear English with the exact Tamil spoken dialogue quoted.'
-      : 'Write spoken dialogue, title, hook, punchline, and directions in crisp, punchy conversational English.';
+      ? 'Write spoken dialogue, title, hook, fullScript, and punchline in crisp, snappy, natural conversational Tamil script (everyday spoken Tamil, easy to laugh at in 10–20 seconds). Write ALL visual/background/camera/continuity/prop fields (sceneLock, visualAction, cameraFraming, startFrameState, endFrameState, propChanges, sfxAndAmbience) in concrete, vivid English for Google Flow.'
+      : 'Write spoken dialogue, title, hook, fullScript, punchline, and all visual/background/camera fields in crisp, vivid English.';
 
-  const systemInstruction = `You are the YouTube Shorts comedy writer for the 2D cartoon channel "J & JK" (${channelHandle}).
+  const systemInstruction = `You are the YouTube Shorts comedy writer and continuity supervisor for the 2D cartoon channel "J & JK" (${channelHandle}).
 Create a COMPLETELY STANDALONE, self-contained vertical YouTube Short (9:16 portrait, 1080x1920) that is strictly ${targetSec} seconds maximum (NEVER over 20 seconds!).
 
 CRITICAL RULES:
-1. DO NOT affect, continue, spoil, or reference the main World Explorer episode plot/continuity/cliffhangers. This is a bonus standalone mini-gag/short featuring J & JK in an everyday funny situation or standalone joke.
-2. STRICT DURATION LIMIT: Total runtime MUST be <= ${targetSec} seconds (hard ceiling 20 seconds). Keep total spoken words around ${maxWords} words or fewer so voice acting finishes comfortably inside ${targetSec}s!
+1. STANDALONE (NO EPISODE CONTINUITY): DO NOT affect, continue, spoil, or reference the main World Explorer episode plot/continuity/cliffhangers. This is a bonus standalone mini-gag featuring J & JK in an everyday funny situation.
+2. STRICT DURATION LIMIT: Total runtime MUST be <= ${targetSec} seconds (hard ceiling 20 seconds). Keep total spoken words around ${maxWords} words or fewer so voice acting finishes comfortably inside ${targetSec}s.
 3. EXACT GOOGLE FLOW CLIP SPLIT (<= 10s per clip): Produce EXACTLY ${clipCount} clip(s): ${windowDesc}. No single clip may request more than 10 seconds.
-4. USE THE EXACT SAME LOCKED CHARACTERS & VOICES:
+4. SINGLE LOCKED BACKGROUND ACROSS ALL CLIPS (CRITICAL FOR GOOGLE FLOW!):
+   - Google Flow generates Clip 1 and Clip 2 as SEPARATE stateless video generations with ZERO memory of each other.
+   - Therefore, the ENTIRE Short MUST take place in ONE single, static, concrete location (same exact room/spot, same wall colors, same wall decor/window/curtains, same floor, same furniture colors & positions, same time of day & lighting direction, same table props, same left/right seating positions of J and JK).
+   - Fill out "sceneLock" with specific, unmistakable visual details (exact colors, materials, shapes, left-to-right placement — keep each field to 1–2 concise complete sentences under 220 characters; NEVER generic words like "a nice room"). Our server automatically injects this EXACT verbatim sceneLock into EVERY clip's Google Flow prompt so Clip 1 and Clip 2 never jump to a different background or place!
+   - IMPORTANT FOR "sceneLock.keyProps": Describe ONLY the fixed/permanent set containers & decor (e.g., "Two round white ceramic plates on the dark teak table — left plate in front of J, right plate in front of JK — plus a red tissue box centered between them"). Do NOT put temporary consumed/stolen states (like "holds 1 whole samosa") inside "sceneLock.keyProps" so Clip 2 never contradicts Clip 1! Put full/eaten/empty/held food states strictly inside each clip's "startFrameState", "propChanges", and "endFrameState".
+   - NEVER move characters to a different room, outdoor area, or opposite side of the room between Clip 1 and Clip 2!
+   - Example: If Clip 1 shows J (LEFT) and JK (RIGHT) eating samosas on a grey sofa in front of a dark teak coffee table inside a cream-walled Tamil living room, Clip 2 MUST stay at the EXACT same grey sofa and dark teak coffee table inside that exact same cream-walled Tamil living room!
+5. EXACT FRAME-TO-FRAME & PROP CONTINUITY:
+   - Specify "startFrameState", "propChanges", and "endFrameState" for every clip.
+   - If there are 2 clips, Clip 2's "startFrameState" MUST pick up at the EXACT split-second where Clip 1's "endFrameState" stopped — matching character poses, gaze, left/right positions, and exact updated prop states (e.g., if JK stole J's samosa at the end of Clip 1, in Clip 2 J's left plate MUST explicitly be described as EMPTY with tiny golden pastry crumbs while JK holds the last bitten piece of samosa!).
+   - Keep "cameraFraming" on the SAME front-facing room axis as "sceneLock.cameraAnchor" (only gentle hold, subtle push-in, or slight reaction zoom — NEVER a 180-degree reverse cut or unrelated angle that hides the recognizable background anchors!).
+6. USE THE EXACT SAME LOCKED CHARACTERS & VOICES:
    - ${LOCKED_CHARACTER_SPECS.J}
      Locked Voice for J: ${input.voiceJ}
    - ${LOCKED_CHARACTER_SPECS.JK}
      Locked Voice for JK: ${input.voiceJK}
-5. VERTICAL 9:16 FRAMING: Every clip's "videoPrompt" MUST begin with the exact mandatory header lines:
-${MANDATORY_PROMPT_HEADER}
-   and explicitly request clean 2D cartoon animation in 9:16 vertical portrait framing (1080x1920), close/medium shots keeping both J & JK inside the vertical frame, matched lip-sync, and exact voice preset names (${input.voiceJ} for J, ${input.voiceJK} for JK).
-6. ${languageRule}
-7. Make the opening 2 seconds an instant visual + verbal scroll-stopper, and end on a snappy punchline/twist with a natural loop feel.`;
+   - Keep BOTH J (LEFT) and JK (RIGHT) clearly visible inside the vertical 9:16 frame whenever possible.
+7. CLEAR SPEAKER LABELS IN DIALOGUE:
+   - Format every clip's "dialogue" with explicit speaker prefixes on separate lines when both speak, e.g.:
+     J: '...'
+     JK: '...'
+   - If both speak inside one clip, set "speaker" to "J & JK" and "voicePreset" to "J: ${input.voiceJ} | JK: ${input.voiceJK}".
+8. ${languageRule}
+9. Make the opening 2 seconds an instant visual + verbal scroll-stopper, and end on a snappy punchline/twist with a natural loop feel.`;
 
   const prompt = `Generate a standalone ${targetSec}-second YouTube Short (9:16 vertical) for J & JK (${channelHandle}).
 - Style / Vibe: ${vibeText}
-- Optional Topic: ${topicText || 'Surprise me with a fresh, relatable, super-funny standalone J & JK mini-gag (do NOT tie into any travel episode continuity).'}
+- Optional Topic: ${topicText || 'Surprise me with a fresh, relatable, super-funny standalone J & JK mini-gag in ONE single cozy everyday place (do NOT tie into any travel episode continuity).'}
 - Language: ${input.language}
 - Target total duration: ${targetSec} seconds (MAX 20s)
 - Clip structure: EXACTLY ${clipCount} clip(s) -> ${windowDesc}
 - Character Voices: J = ${input.voiceJ} | JK = ${input.voiceJK}
+- Background Lock Rule: ONE single static room/location across ALL ${clipCount} clip(s) with exact colors, furniture, window, lighting, props, and fixed J=LEFT / JK=RIGHT positions.
 
-Return JSON with keys: title, hook, fullScript, punchline, estimatedDurationSec, seoTitle (include #Shorts, <= 95 chars), description (include #Shorts and credit ${channelHandle}), tags (8-12 concise keywords), hashtags (5-7 tags starting with # including #Shorts and #JandJK), and clips (array of ${clipCount} objects with clipNumber, title, durationSec, speaker, voicePreset, dialogue, visualAction, videoPrompt).`;
+Return JSON with keys:
+- title, hook, fullScript, punchline, estimatedDurationSec
+- seoTitle (include #Shorts, <= 95 chars)
+- description (include #Shorts and credit ${channelHandle})
+- tags (8-12 concise keywords)
+- hashtags (5-7 tags starting with # including #Shorts and #JandJK)
+- sceneLock (object with exact visual details in English: locationName, wallsAndFloor, furnitureAndLayout, lightingAndTimeOfDay, artStyleAndPalette, cameraAnchor, characterPlacement, keyProps)
+- clips (array of EXACTLY ${clipCount} objects with: clipNumber, title, durationSec, speaker, voicePreset, dialogue, visualAction, cameraFraming, startFrameState, endFrameState, propChanges, sfxAndAmbience).`;
 
-  const ai = getAiClient();
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: prompt,
-    config: {
-      systemInstruction,
-      maxOutputTokens: 6144,
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      responseMimeType: 'application/json',
-      responseSchema: {
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      title: { type: Type.STRING },
+      hook: { type: Type.STRING },
+      fullScript: { type: Type.STRING },
+      punchline: { type: Type.STRING },
+      estimatedDurationSec: { type: Type.NUMBER },
+      seoTitle: { type: Type.STRING },
+      description: { type: Type.STRING },
+      tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+      hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
+      sceneLock: {
         type: Type.OBJECT,
         properties: {
-          title: { type: Type.STRING },
-          hook: { type: Type.STRING },
-          fullScript: { type: Type.STRING },
-          punchline: { type: Type.STRING },
-          estimatedDurationSec: { type: Type.NUMBER },
-          seoTitle: { type: Type.STRING },
-          description: { type: Type.STRING },
-          tags: { type: Type.ARRAY, items: { type: Type.STRING } },
-          hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
-          clips: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                clipNumber: { type: Type.NUMBER },
-                title: { type: Type.STRING },
-                durationSec: { type: Type.NUMBER },
-                speaker: { type: Type.STRING },
-                voicePreset: { type: Type.STRING },
-                dialogue: { type: Type.STRING },
-                visualAction: { type: Type.STRING },
-                videoPrompt: { type: Type.STRING },
-              },
-              required: ['clipNumber', 'title', 'durationSec', 'speaker', 'voicePreset', 'dialogue', 'visualAction', 'videoPrompt'],
-            },
-          },
+          locationName: { type: Type.STRING },
+          wallsAndFloor: { type: Type.STRING },
+          furnitureAndLayout: { type: Type.STRING },
+          lightingAndTimeOfDay: { type: Type.STRING },
+          artStyleAndPalette: { type: Type.STRING },
+          cameraAnchor: { type: Type.STRING },
+          characterPlacement: { type: Type.STRING },
+          keyProps: { type: Type.STRING },
         },
         required: [
-          'title',
-          'hook',
-          'fullScript',
-          'punchline',
-          'estimatedDurationSec',
-          'seoTitle',
-          'description',
-          'tags',
-          'hashtags',
-          'clips',
+          'locationName',
+          'wallsAndFloor',
+          'furnitureAndLayout',
+          'lightingAndTimeOfDay',
+          'artStyleAndPalette',
+          'cameraAnchor',
+          'characterPlacement',
+          'keyProps',
         ],
       },
+      clips: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            clipNumber: { type: Type.NUMBER },
+            title: { type: Type.STRING },
+            durationSec: { type: Type.NUMBER },
+            speaker: { type: Type.STRING },
+            voicePreset: { type: Type.STRING },
+            dialogue: { type: Type.STRING },
+            visualAction: { type: Type.STRING },
+            cameraFraming: { type: Type.STRING },
+            startFrameState: { type: Type.STRING },
+            endFrameState: { type: Type.STRING },
+            propChanges: { type: Type.STRING },
+            sfxAndAmbience: { type: Type.STRING },
+          },
+          required: [
+            'clipNumber',
+            'title',
+            'durationSec',
+            'speaker',
+            'voicePreset',
+            'dialogue',
+            'visualAction',
+            'cameraFraming',
+            'startFrameState',
+            'endFrameState',
+            'propChanges',
+            'sfxAndAmbience',
+          ],
+        },
+      },
     },
-  });
+    required: [
+      'title',
+      'hook',
+      'fullScript',
+      'punchline',
+      'estimatedDurationSec',
+      'seoTitle',
+      'description',
+      'tags',
+      'hashtags',
+      'sceneLock',
+      'clips',
+    ],
+  };
 
-  const rawText = (response.text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-  if (!rawText) {
-    throw new Error('Gemini returned an empty Shorts script response. Please try again.');
+  const jsonShapeReminder = `${prompt}\n\nIMPORTANT: Output a single valid JSON object ONLY (no markdown fences) matching this exact structure:
+{
+  "title": "string",
+  "hook": "string",
+  "fullScript": "string",
+  "punchline": "string",
+  "estimatedDurationSec": ${targetSec},
+  "seoTitle": "string with #Shorts",
+  "description": "string with #Shorts",
+  "tags": ["string"],
+  "hashtags": ["#Shorts", "#JandJK"],
+  "sceneLock": {
+    "locationName": "string",
+    "wallsAndFloor": "string",
+    "furnitureAndLayout": "string",
+    "lightingAndTimeOfDay": "string",
+    "artStyleAndPalette": "string",
+    "cameraAnchor": "string",
+    "characterPlacement": "string",
+    "keyProps": "string"
+  },
+  "clips": [
+    {
+      "clipNumber": 1,
+      "title": "string",
+      "durationSec": ${windows[0]?.durationSec ?? 10},
+      "speaker": "J | JK | J & JK",
+      "voicePreset": "string",
+      "dialogue": "J: '...'\\nJK: '...'",
+      "visualAction": "string",
+      "cameraFraming": "string",
+      "startFrameState": "string",
+      "endFrameState": "string",
+      "propChanges": "string",
+      "sfxAndAmbience": "string"
+    }
+  ]
+}`;
+
+  const requestedModel: ShortModelId =
+    input.provider && ['gemini', 'gemini-lite', 'openai', 'anthropic'].includes(input.provider)
+      ? input.provider
+      : 'gemini';
+
+  const status = getProviderStatus();
+  const isModelConfigured = (m: ShortModelId): boolean => {
+    if (m === 'gemini' || m === 'gemini-lite') return status.gemini;
+    if (m === 'openai') return status.openai;
+    return status.anthropic;
+  };
+
+  const defaultOrder: Record<ShortModelId, ShortModelId[]> = {
+    gemini: ['gemini', 'gemini-lite', 'openai', 'anthropic'],
+    'gemini-lite': ['gemini-lite', 'gemini', 'openai', 'anthropic'],
+    openai: ['openai', 'gemini', 'gemini-lite', 'anthropic'],
+    anthropic: ['anthropic', 'gemini', 'gemini-lite', 'openai'],
+  };
+
+  const candidates = defaultOrder[requestedModel].filter((m) => isModelConfigured(m));
+  if (candidates.length === 0) {
+    throw new Error('No AI script model is configured on the server. Add GEMINI_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY in Settings > Secrets.');
   }
 
-  const parsed = JSON.parse(rawText) as Partial<GeneratedShortScriptResult>;
+  const runModel = async (modelId: ShortModelId): Promise<RawShortScriptFromModel> => {
+    if (modelId === 'openai') {
+      const result = await callOpenAIJson<RawShortScriptFromModel>({
+        systemInstruction,
+        prompt: jsonShapeReminder,
+        maxTokens: 4096,
+        label: 'YouTube Short script',
+      });
+      clearProviderCooldown('openai');
+      return result;
+    }
+    if (modelId === 'anthropic') {
+      const result = await callAnthropicJson<RawShortScriptFromModel>({
+        systemInstruction,
+        prompt: jsonShapeReminder,
+        maxTokens: 4096,
+        label: 'YouTube Short script',
+      });
+      clearProviderCooldown('anthropic');
+      return result;
+    }
+    const ai = getAiClient();
+    const geminiModel = modelId === 'gemini-lite' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+    const response = await ai.models.generateContent({
+      model: geminiModel,
+      contents: prompt,
+      config: {
+        systemInstruction,
+        maxOutputTokens: 8192,
+        ...(modelId === 'gemini' ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+        responseMimeType: 'application/json',
+        responseSchema,
+      },
+    });
+    return parseLooseJson<RawShortScriptFromModel>(
+      response.text || '',
+      SHORT_MODEL_LABELS[modelId],
+      'YouTube Short script',
+    );
+  };
+
+  let parsed: RawShortScriptFromModel | null = null;
+  let usedModel: ShortModelId = requestedModel;
+  let primaryError: unknown = null;
+  let lastError: unknown = null;
+
+  if (!isModelConfigured(requestedModel)) {
+    primaryError = `${SHORT_MODEL_LABELS[requestedModel]} is not configured`;
+  }
+
+  const failedModels: string[] = [];
+
+  for (const candidate of candidates) {
+    if (candidate === 'openai' || candidate === 'anthropic') {
+      const cooldown = getProviderCooldownReason(candidate);
+      if (cooldown) {
+        failedModels.push(`${SHORT_MODEL_LABELS[candidate]} (${cooldown})`);
+        if (candidate === requestedModel && !primaryError) {
+          primaryError = cooldown;
+        }
+        continue;
+      }
+    }
+    try {
+      parsed = await runModel(candidate);
+      usedModel = candidate;
+      break;
+    } catch (err) {
+      lastError = err;
+      const errMsg = err instanceof Error ? err.message : String(err || '');
+      const shortReason = /high demand|spikes in demand|503|unavailable|overloaded/i.test(errMsg)
+        ? 'high demand'
+        : /credit|quota|billing|payment|402|429|rate limit|resource_exhausted/i.test(errMsg)
+          ? 'quota/credits'
+          : /key|auth|401/i.test(errMsg)
+            ? 'API key error'
+            : 'temporarily unavailable';
+      failedModels.push(`${SHORT_MODEL_LABELS[candidate]} (${shortReason})`);
+      if (candidate === requestedModel && !primaryError) {
+        primaryError = err;
+      }
+      if (candidate === 'openai' || candidate === 'anthropic') {
+        markProviderCooldown(candidate, err);
+      }
+      if (!isShortModelFallbackableError(err) && candidate === requestedModel) {
+        console.warn(`[shorts] ${SHORT_MODEL_LABELS[candidate]} failed:`, errMsg);
+      }
+    }
+  }
+
+  if (!parsed) {
+    if (failedModels.length > 1) {
+      throw new Error(
+        `Could not generate Short script right now. Tried: ${failedModels.join(', ')}. Please try another model or retry in a moment.`,
+      );
+    }
+    throw (lastError instanceof Error ? lastError : new Error('All configured AI models failed to generate the Short script. Please try again.'));
+  }
+
+  const fallbackNotice =
+    usedModel !== requestedModel
+      ? buildShortFallbackReason(requestedModel, primaryError || lastError, usedModel)
+      : undefined;
+
+  const sceneLock = normalizeSceneLock(parsed.sceneLock);
   const rawClips = Array.isArray(parsed.clips) ? parsed.clips : [];
 
+  let prevEndState = '';
   const normalizedClips: ShortClipPromptResult[] = windows.map((w, idx) => {
     const src = rawClips[idx];
-    const speaker = (src?.speaker || (idx % 2 === 0 ? 'J' : 'JK')).trim().slice(0, 60);
-    const defaultVoice = speaker.toUpperCase().includes('JK')
-      ? input.voiceJK
-      : speaker.toUpperCase().includes('BOTH')
-        ? `J: ${input.voiceJ} | JK: ${input.voiceJK}`
-        : input.voiceJ;
-    const voicePreset = (src?.voicePreset || defaultVoice).trim().slice(0, 120);
-    const dialogue = (src?.dialogue || '').trim().slice(0, 500);
-    const visualAction = (src?.visualAction || '').trim().slice(0, 600);
-    const basePrompt =
-      src?.videoPrompt ||
-      `${MANDATORY_PROMPT_HEADER}\n\n2D cartoon vertical YouTube Short (9:16, 1080x1920), ${w.durationSec} seconds. ${LOCKED_CHARACTER_SPECS.J} ${LOCKED_CHARACTER_SPECS.JK}\nAction: ${visualAction}\nVoice: ${voicePreset}\nDialogue: ${dialogue}`;
+    const speaker = clampText(src?.speaker, 60, idx % 2 === 0 ? 'J' : 'J & JK');
+    const dialogue = clampText(src?.dialogue, 420, '');
+    // Infer dual speaker if dialogue explicitly contains both "J:" and "JK:" labels
+    const dialogueHasBoth = /(?:^|\n)\s*J\s*:/i.test(dialogue) && /(?:^|\n)\s*JK\s*:/i.test(dialogue);
+    const effectiveSpeaker = dialogueHasBoth && !/\bJK\b/i.test(speaker) ? 'J & JK' : dialogueHasBoth && !/\bJ\b/i.test(speaker.replace(/\bJK\b/gi, '')) ? 'J & JK' : speaker;
+    const defaultVoice = resolveDefaultVoicePreset(effectiveSpeaker, input.voiceJ, input.voiceJK);
+    const voicePreset = dialogueHasBoth
+      ? `J: ${input.voiceJ} | JK: ${input.voiceJK}`
+      : clampText(src?.voicePreset, 120, defaultVoice);
+
+    const visualAction = clampText(
+      src?.visualAction,
+      420,
+      'J and JK interact naturally with expressive 2D cartoon facial reactions matching their spoken dialogue.',
+    );
+    const cameraFraming = clampText(
+      src?.cameraFraming,
+      180,
+      'Static front-facing medium two-shot keeping the exact same room background anchors, furniture, and both characters clearly visible in 9:16 frame.',
+    );
+    const startFrameState = clampText(
+      src?.startFrameState,
+      240,
+      idx === 0
+        ? 'Both J (left) and JK (right) settled naturally in place in the locked setting, ready for the opening beat.'
+        : prevEndState || 'Exact pose, table layout, and prop state carried over directly from the final frame of Clip 1.',
+    );
+    const endFrameState = clampText(
+      src?.endFrameState,
+      240,
+      idx === windows.length - 1
+        ? 'Comedic reaction hold on both J (left) and JK (right) in the exact same room, ending cleanly for a natural Short loop.'
+        : 'Clear pause frame holding both J (left) and JK (right) and the updated table props cleanly for Clip 2 to continue seamlessly.',
+    );
+    const propChanges = clampText(
+      src?.propChanges,
+      220,
+      'All key set props stay on the exact same table spots with only story-driven changes shown clearly.',
+    );
+    const sfxAndAmbience = clampText(
+      src?.sfxAndAmbience,
+      160,
+      'Consistent subtle room ambience matching every clip, clean dialogue audio, and light comedic cartoon SFX.',
+    );
+
+    const videoPrompt = buildLockedShortVideoPrompt({
+      clipNumber: idx + 1,
+      totalClips: windows.length,
+      durationSec: w.durationSec,
+      sceneLock,
+      speaker: effectiveSpeaker,
+      voicePreset,
+      voiceJ: input.voiceJ,
+      voiceJK: input.voiceJK,
+      dialogue,
+      visualAction,
+      cameraFraming,
+      startFrameState,
+      endFrameState,
+      propChanges,
+      sfxAndAmbience,
+      prevClipEndState: idx > 0 ? prevEndState : undefined,
+    });
+
+    prevEndState = endFrameState;
+
     return {
       clipNumber: idx + 1,
-      title: (src?.title || `Clip ${idx + 1}`).trim().slice(0, 100),
+      title: clampText(src?.title, 100, `Clip ${idx + 1}`),
       startSec: w.startSec,
       endSec: w.endSec,
       durationSec: w.durationSec,
-      speaker,
+      speaker: effectiveSpeaker,
       voicePreset,
       dialogue,
       visualAction,
-      videoPrompt: ensureShortPromptCompliance(basePrompt, w.durationSec, dialogue),
+      videoPrompt,
     };
   });
 
@@ -296,6 +789,9 @@ Return JSON with keys: title, hook, fullScript, punchline, estimatedDurationSec,
     tags,
     hashtags,
     clips: normalizedClips,
+    generatedBy: usedModel,
+    generatedByLabel: SHORT_MODEL_LABELS[usedModel],
+    fallbackNotice,
   };
 }
 

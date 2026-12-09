@@ -42,6 +42,7 @@ import {
   deleteMediaFile,
   signMediaUrls,
   stopActiveAudioPreview,
+  type ShortAIModel,
   type YouTubeUploadJobDTO,
 } from '@/lib/api';
 import {
@@ -56,6 +57,7 @@ import {
   DEFAULT_TARGET_HANDLE,
   ORIGINAL_CHARACTERS,
   type CharacterDoc,
+  type ProviderStatusMap,
   type ShortClipPrompt,
   type ShortSourceClip,
   type StoryLanguage,
@@ -74,6 +76,43 @@ const SHORT_VIBES = [
 ];
 
 const SHORT_DURATIONS = [10, 15, 18, 20] as const;
+
+const SHORT_MODEL_OPTIONS: Array<{
+  id: ShortAIModel;
+  label: string;
+  sublabel: string;
+  statusKey: keyof ProviderStatusMap;
+  envVar: string;
+}> = [
+  {
+    id: 'gemini',
+    label: 'Gemini Flash',
+    sublabel: 'Default · Tamil humor',
+    statusKey: 'gemini',
+    envVar: 'GEMINI_API_KEY',
+  },
+  {
+    id: 'gemini-lite',
+    label: 'Gemini Lite',
+    sublabel: 'Fast · High-demand backup',
+    statusKey: 'gemini',
+    envVar: 'GEMINI_API_KEY',
+  },
+  {
+    id: 'openai',
+    label: 'ChatGPT',
+    sublabel: 'GPT-4o mini · Punchy',
+    statusKey: 'openai',
+    envVar: 'OPENAI_API_KEY',
+  },
+  {
+    id: 'anthropic',
+    label: 'Claude',
+    sublabel: '3.5 Haiku · Natural banter',
+    statusKey: 'anthropic',
+    envVar: 'ANTHROPIC_API_KEY',
+  },
+];
 
 function safeParseJson<T>(raw: string | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -142,6 +181,7 @@ interface YouTubeShortsViewProps {
   characters: CharacterDoc[];
   targetHandle: string;
   ytStatus: YouTubeStatusResponse | null;
+  providerStatus: ProviderStatusMap;
   onConnectYouTube: () => Promise<void>;
 }
 
@@ -151,6 +191,7 @@ export function YouTubeShortsView({
   characters,
   targetHandle,
   ytStatus,
+  providerStatus,
   onConnectYouTube,
 }: YouTubeShortsViewProps) {
   const defaultLang: StoryLanguage = profile.defaultLanguage === 'English' ? 'English' : 'Tamil';
@@ -164,6 +205,7 @@ export function YouTubeShortsView({
   const [language, setLanguage] = useState<StoryLanguage>(defaultLang);
   const [targetDurationSec, setTargetDurationSec] = useState<number>(20);
   const [vibe, setVibe] = useState<string>(SHORT_VIBES[0]);
+  const [shortModel, setShortModel] = useState<ShortAIModel>('gemini');
   const [topic, setTopic] = useState<string>('');
   const [title, setTitle] = useState<string>('');
   const [hook, setHook] = useState<string>('');
@@ -476,6 +518,7 @@ export function YouTubeShortsView({
         voiceJ,
         voiceJK,
         channelHandle,
+        provider: shortModel,
       });
       setTitle(res.title);
       setHook(res.hook);
@@ -511,9 +554,16 @@ export function YouTubeShortsView({
         status: nextStatus,
         errorMessage: '',
       });
+      const usedLabel =
+        res.generatedByLabel ||
+        SHORT_MODEL_OPTIONS.find((m) => m.id === (res.generatedBy || shortModel))?.label ||
+        'AI';
       toast.success(
-        `Generated ${clampedDur}s standalone Short script (${res.clips.length} vertical 9:16 clip${res.clips.length === 1 ? '' : 's'}). Main episode continuity untouched.`,
+        `Generated ${clampedDur}s standalone Short using ${usedLabel} (${res.clips.length} vertical 9:16 clip${res.clips.length === 1 ? '' : 's'}).`,
       );
+      if (res.fallbackNotice) {
+        toast.warning(res.fallbackNotice);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to generate Short script.');
     } finally {
@@ -1195,6 +1245,48 @@ export function YouTubeShortsView({
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label>AI Script Model (auto-fallback on high demand)</Label>
+                  <span className="text-[11px] text-muted-foreground">
+                    Switches automatically if busy
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {SHORT_MODEL_OPTIONS.map((opt) => {
+                    const selected = shortModel === opt.id;
+                    const configured = providerStatus[opt.statusKey];
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={isLockedPublished || generating}
+                        onClick={() => setShortModel(opt.id)}
+                        className={`text-left rounded-lg border px-2.5 py-2 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                          selected
+                            ? 'border-primary bg-violet-50/70 ring-1 ring-primary/30'
+                            : 'border-border bg-white hover:bg-[#FAFAFC]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-xs font-semibold text-foreground truncate">
+                            {opt.label}
+                          </span>
+                          {!configured && (
+                            <span className="text-[10px] font-medium text-amber-700 shrink-0">
+                              Key
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[10.5px] text-muted-foreground truncate">
+                          {opt.sublabel}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="space-y-1.5">
                   <Label>Language</Label>
@@ -1340,6 +1432,15 @@ export function YouTubeShortsView({
                     </span>
                   </div>
 
+                  {clips.length > 1 && (
+                    <p className="rounded-md border border-violet-200/80 bg-violet-50/60 px-3 py-2 text-[11px] text-violet-950">
+                      <span className="font-semibold">Same-room background locked:</span> Every clip
+                      repeats the exact same room, walls, furniture, lighting, props, and J (left) /
+                      JK (right) positions. For the tightest cut in Google Flow, attach Clip #1&apos;s
+                      last frame as Clip #2&apos;s start frame.
+                    </p>
+                  )}
+
                   {clips.map((clip) => (
                     <div
                       key={clip.clipNumber}
@@ -1399,7 +1500,7 @@ export function YouTubeShortsView({
                         />
                       )}
 
-                      <pre className="rounded-md border border-border bg-white p-2.5 text-[11px] font-mono text-foreground/90 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                      <pre className="rounded-md border border-border bg-white p-2.5 text-[11px] font-mono text-foreground/90 whitespace-pre-wrap break-words max-h-64 overflow-y-auto">
                         {clip.videoPrompt}
                       </pre>
                     </div>
