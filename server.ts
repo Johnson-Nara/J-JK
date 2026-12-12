@@ -3,10 +3,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import express, { type Request, type Response } from 'express';
-import multer from 'multer';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import type multer from 'multer';
 import { z } from 'zod';
-import { requireAuth, type AuthenticatedRequest } from './server/auth.ts';
+import type { AuthenticatedRequest } from './server/auth.ts';
 import {
   AUDIO_DIR,
   DEFAULT_TARGET_HANDLE,
@@ -21,35 +21,52 @@ import {
   safeResolve,
   verifySignedPayload,
 } from './server/config.ts';
-import {
-  formatGeminiError,
-  generateScenePrompts,
-  generateStoryIdea,
-  generateStoryScript,
-  generateYouTubeMetadata,
-  polishScriptDialogue,
-  synthesizeVoicePreview,
-} from './server/gemini.ts';
-import { getProviderStatus } from './server/providers.ts';
-import {
-  deleteStoredFile,
-  getRenderJob,
-  probeMediaFile,
-  startRenderJob,
-} from './server/media.ts';
-import {
-  buildYouTubeAuthUrl,
-  checkYouTubeVideoStatus,
-  disconnectYouTubeChannel,
-  getUploadJob,
-  getYouTubeConnectionStatus,
-  handleYouTubeOAuthCallback,
-  startYouTubeResumableUpload,
-} from './server/youtube.ts';
-import {
-  generateShortScript,
-  promoteShortClipToRender,
-} from './server/shorts.ts';
+
+let authModulePromise: Promise<typeof import('./server/auth.ts')> | null = null;
+function getAuthModule() {
+  return (authModulePromise ??= import('./server/auth.ts'));
+}
+
+let geminiModulePromise: Promise<typeof import('./server/gemini.ts')> | null = null;
+function getGeminiModule() {
+  return (geminiModulePromise ??= import('./server/gemini.ts'));
+}
+
+let mediaModulePromise: Promise<typeof import('./server/media.ts')> | null = null;
+function getMediaModule() {
+  return (mediaModulePromise ??= import('./server/media.ts'));
+}
+
+let youtubeModulePromise: Promise<typeof import('./server/youtube.ts')> | null = null;
+function getYouTubeModule() {
+  return (youtubeModulePromise ??= import('./server/youtube.ts'));
+}
+
+let shortsModulePromise: Promise<typeof import('./server/shorts.ts')> | null = null;
+function getShortsModule() {
+  return (shortsModulePromise ??= import('./server/shorts.ts'));
+}
+
+let memesModulePromise: Promise<typeof import('./server/memes.ts')> | null = null;
+function getMemesModule() {
+  return (memesModulePromise ??= import('./server/memes.ts'));
+}
+
+let multerLibPromise: Promise<typeof multer> | null = null;
+function getMulterLib(): Promise<typeof multer> {
+  if (!multerLibPromise) {
+    multerLibPromise = import('multer').then(
+      (mod) => ((mod as unknown as { default?: typeof multer }).default ?? (mod as unknown as typeof multer)),
+    );
+  }
+  return multerLibPromise;
+}
+
+function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  getAuthModule()
+    .then((mod) => mod.requireAuth(req, res, next))
+    .catch(next);
+}
 
 ensureStorageDirs();
 
@@ -81,8 +98,13 @@ const ALLOWED_AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.aac']);
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const ALLOWED_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 
-function createScopedDiskStorage(baseDir: string, allowedExts: Set<string>, fallbackExt: string) {
-  return multer.diskStorage({
+function createScopedDiskStorage(
+  multerLib: typeof multer,
+  baseDir: string,
+  allowedExts: Set<string>,
+  fallbackExt: string,
+) {
+  return multerLib.diskStorage({
     destination(req, _file, cb) {
       const uid = (req as AuthenticatedRequest).authUser?.uid;
       if (!uid || !isSafeId(uid)) {
@@ -101,18 +123,92 @@ function createScopedDiskStorage(baseDir: string, allowedExts: Set<string>, fall
   });
 }
 
-const uploadSceneVideo = multer({
-  storage: createScopedDiskStorage(SCENES_DIR, ALLOWED_VIDEO_EXTS, '.mp4'),
-  limits: { fileSize: MAX_SCENE_VIDEO_BYTES },
-  fileFilter(_req, file, cb) {
-    const ext = path.extname(file.originalname || '').toLowerCase();
-    if (ALLOWED_VIDEO_MIMES.has(file.mimetype) || ALLOWED_VIDEO_EXTS.has(ext)) {
-      cb(null, true);
-    } else {
-      cb(new Error('Unsupported video format. Upload MP4, MOV, WebM, MKV, or M4V.'));
-    }
-  },
-});
+type UploadKind = 'scene' | 'audio' | 'thumbnail';
+const uploaderCache = new Map<UploadKind, express.RequestHandler>();
+
+async function getSingleUploadMiddleware(kind: UploadKind, fieldName: string): Promise<express.RequestHandler> {
+  const cached = uploaderCache.get(kind);
+  if (cached) return cached;
+
+  const multerLib = await getMulterLib();
+  let instance: multer.Multer;
+  if (kind === 'scene') {
+    instance = multerLib({
+      storage: createScopedDiskStorage(multerLib, SCENES_DIR, ALLOWED_VIDEO_EXTS, '.mp4'),
+      limits: { fileSize: MAX_SCENE_VIDEO_BYTES },
+      fileFilter(_req, file, cb) {
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        if (ALLOWED_VIDEO_MIMES.has(file.mimetype) || ALLOWED_VIDEO_EXTS.has(ext)) {
+          cb(null, true);
+        } else {
+          cb(new Error('Unsupported video format. Upload MP4, MOV, WebM, MKV, or M4V.'));
+        }
+      },
+    });
+  } else if (kind === 'audio') {
+    instance = multerLib({
+      storage: createScopedDiskStorage(multerLib, AUDIO_DIR, ALLOWED_AUDIO_EXTS, '.mp3'),
+      limits: { fileSize: 50 * 1024 * 1024 },
+      fileFilter(_req, file, cb) {
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        if (ALLOWED_AUDIO_MIMES.has(file.mimetype) || ALLOWED_AUDIO_EXTS.has(ext)) {
+          cb(null, true);
+        } else {
+          cb(new Error('Unsupported audio format. Upload MP3, WAV, M4A, or OGG.'));
+        }
+      },
+    });
+  } else {
+    instance = multerLib({
+      storage: createScopedDiskStorage(multerLib, THUMBNAILS_DIR, ALLOWED_IMAGE_EXTS, '.png'),
+      limits: { fileSize: 15 * 1024 * 1024 },
+      fileFilter(_req, file, cb) {
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        if (ALLOWED_IMAGE_MIMES.has(file.mimetype) || ALLOWED_IMAGE_EXTS.has(ext)) {
+          cb(null, true);
+        } else {
+          cb(new Error('Unsupported image format. Upload PNG, JPG, or WebP.'));
+        }
+      },
+    });
+  }
+
+  const handler = instance.single(fieldName);
+  uploaderCache.set(kind, handler);
+  return handler;
+}
+
+let memoryImageUploader: express.RequestHandler | null = null;
+async function getMemoryImageUploadMiddleware(fieldName: string): Promise<express.RequestHandler> {
+  if (memoryImageUploader) return memoryImageUploader;
+  const multerLib = await getMulterLib();
+  const instance = multerLib({
+    storage: multerLib.memoryStorage(),
+    limits: { fileSize: 15 * 1024 * 1024 },
+    fileFilter(_req, file, cb) {
+      const ext = path.extname(file.originalname || '').toLowerCase();
+      if (ALLOWED_IMAGE_MIMES.has(file.mimetype) || ALLOWED_IMAGE_EXTS.has(ext)) {
+        cb(null, true);
+      } else {
+        cb(new Error('Unsupported image format. Upload PNG, JPG, or WebP.'));
+      }
+    },
+  });
+  memoryImageUploader = instance.single(fieldName);
+  return memoryImageUploader;
+}
+
+function lazyMulterSingle(kind: UploadKind, fieldName: string): express.RequestHandler {
+  return (req, res, next) => {
+    getSingleUploadMiddleware(kind, fieldName)
+      .then((mw) => mw(req, res, next))
+      .catch(next);
+  };
+}
+
+const uploadSceneVideoSingle = lazyMulterSingle('scene', 'video');
+const uploadAudioTrackSingle = lazyMulterSingle('audio', 'audio');
+const uploadThumbnailSingle = lazyMulterSingle('thumbnail', 'thumbnail');
 
 interface ChunkUploadSession {
   uploadId: string;
@@ -271,36 +367,16 @@ function pruneExpiredChunkSessions(): void {
   }
 }
 
-const uploadAudioTrack = multer({
-  storage: createScopedDiskStorage(AUDIO_DIR, ALLOWED_AUDIO_EXTS, '.mp3'),
-  limits: { fileSize: 50 * 1024 * 1024 }, // 50 MB audio
-  fileFilter(_req, file, cb) {
-    const ext = path.extname(file.originalname || '').toLowerCase();
-    if (ALLOWED_AUDIO_MIMES.has(file.mimetype) || ALLOWED_AUDIO_EXTS.has(ext)) {
-      cb(null, true);
-    } else {
-      cb(new Error('Unsupported audio format. Upload MP3, WAV, M4A, or OGG.'));
-    }
-  },
-});
-
-const uploadThumbnail = multer({
-  storage: createScopedDiskStorage(THUMBNAILS_DIR, ALLOWED_IMAGE_EXTS, '.png'),
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB (YouTube limit is 2 MB, we warn clearly if > 2 MB)
-  fileFilter(_req, file, cb) {
-    const ext = path.extname(file.originalname || '').toLowerCase();
-    if (ALLOWED_IMAGE_MIMES.has(file.mimetype) || ALLOWED_IMAGE_EXTS.has(ext)) {
-      cb(null, true);
-    } else {
-      cb(new Error('Unsupported image format. Upload PNG, JPG, or WebP.'));
-    }
-  },
-});
+// Audio & thumbnail Multer middlewares are initialized lazily via lazyMulterSingle above.
 
 // ---------- Health & Signed Media Delivery ----------
 
 app.get('/api/health', (_req: Request, res: Response) => {
-  const providers = getProviderStatus();
+  const providers = {
+    gemini: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    openai: Boolean(process.env.OPENAI_API_KEY?.trim()),
+    anthropic: Boolean(process.env.ANTHROPIC_API_KEY?.trim()),
+  };
   res.json({
     ok: true,
     geminiConfigured: providers.gemini,
@@ -528,13 +604,14 @@ app.get('/api/media/:folder/:filename', (req: Request, res: Response) => {
   pipeFileStream(filePath, res);
 });
 
-app.delete('/api/media/:folder/:filename', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.delete('/api/media/:folder/:filename', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const folder = String(req.params.folder || '') as 'scenes' | 'audio' | 'thumbnails' | 'renders';
   const filename = String(req.params.filename || '');
   if (!['scenes', 'audio', 'thumbnails', 'renders'].includes(folder) || !isSafeFilename(filename)) {
     res.status(400).json({ error: 'Invalid file specifier.' });
     return;
   }
+  const { deleteStoredFile } = await getMediaModule();
   const deleted = deleteStoredFile(folder, req.authUser!.uid, filename);
   res.json({ deleted });
 });
@@ -571,6 +648,7 @@ app.post('/api/ai/idea', requireAuth, async (req: AuthenticatedRequest, res: Res
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid idea generator input.' });
     return;
   }
+  const { generateStoryIdea, formatGeminiError } = await getGeminiModule();
   try {
     const result = await generateStoryIdea(parsed.data);
     res.json(result);
@@ -611,6 +689,7 @@ app.post('/api/ai/script', requireAuth, async (req: AuthenticatedRequest, res: R
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid story input.' });
     return;
   }
+  const { generateStoryScript, formatGeminiError } = await getGeminiModule();
   try {
     const result = await generateStoryScript(parsed.data);
     res.json(result);
@@ -656,6 +735,7 @@ app.post('/api/ai/polish', requireAuth, async (req: AuthenticatedRequest, res: R
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid polish input.' });
     return;
   }
+  const { polishScriptDialogue, formatGeminiError } = await getGeminiModule();
   try {
     const result = await polishScriptDialogue(parsed.data);
     res.json(result);
@@ -698,6 +778,7 @@ app.post('/api/ai/scenes', requireAuth, async (req: AuthenticatedRequest, res: R
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid script input.' });
     return;
   }
+  const { generateScenePrompts, formatGeminiError } = await getGeminiModule();
   try {
     const scenes = await generateScenePrompts(parsed.data);
     res.json({ scenes });
@@ -733,6 +814,7 @@ app.post('/api/ai/metadata', requireAuth, async (req: AuthenticatedRequest, res:
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid metadata input.' });
     return;
   }
+  const { generateYouTubeMetadata, formatGeminiError } = await getGeminiModule();
   try {
     const result = await generateYouTubeMetadata(parsed.data);
     res.json(result);
@@ -762,6 +844,7 @@ app.post('/api/ai/tts', requireAuth, async (req: AuthenticatedRequest, res: Resp
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid voice preview request.' });
     return;
   }
+  const { synthesizeVoicePreview, formatGeminiError } = await getGeminiModule();
   try {
     const synthesized = await synthesizeVoicePreview(parsed.data);
     const { buffer: audioBuffer, mimeType } = synthesized;
@@ -773,6 +856,7 @@ app.post('/api/ai/tts', requireAuth, async (req: AuthenticatedRequest, res: Resp
       const filename = `tts_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
       const outPath = safeResolve(userDir, filename);
       fs.writeFileSync(outPath, audioBuffer);
+      const { probeMediaFile } = await getMediaModule();
       const probe = await probeMediaFile(outPath);
       res.json({
         filename,
@@ -832,6 +916,7 @@ async function finalizeAndProbeSceneVideo(params: {
   mimeType: string;
   sizeBytes: number;
 }) {
+  const { probeMediaFile } = await getMediaModule();
   const probed = await probeMediaFile(params.filePath);
   if (probed.width === 0 || probed.height === 0 || probed.durationSec <= 0) {
     if (fs.existsSync(params.filePath)) fs.unlinkSync(params.filePath);
@@ -854,7 +939,7 @@ async function finalizeAndProbeSceneVideo(params: {
 app.post(
   '/api/uploads/scene',
   requireAuth,
-  uploadSceneVideo.single('video'),
+  uploadSceneVideoSingle,
   async (req: AuthenticatedRequest, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!req.file) {
@@ -1083,7 +1168,7 @@ app.delete('/api/uploads/scene/:uploadId', requireAuth, async (req: Authenticate
 app.post(
   '/api/uploads/audio',
   requireAuth,
-  uploadAudioTrack.single('audio'),
+  uploadAudioTrackSingle,
   async (req: AuthenticatedRequest, res: Response) => {
     if (!req.file) {
       res.status(400).json({ error: 'No audio file received.' });
@@ -1091,6 +1176,7 @@ app.post(
     }
     const uid = req.authUser!.uid;
     try {
+      const { probeMediaFile } = await getMediaModule();
       const probed = await probeMediaFile(req.file.path);
       res.json({
         filename: req.file.filename,
@@ -1110,7 +1196,7 @@ app.post(
 app.post(
   '/api/uploads/thumbnail',
   requireAuth,
-  uploadThumbnail.single('thumbnail'),
+  uploadThumbnailSingle,
   async (req: AuthenticatedRequest, res: Response) => {
     if (!req.file) {
       res.status(400).json({ error: 'No thumbnail image received.' });
@@ -1118,6 +1204,7 @@ app.post(
     }
     const uid = req.authUser!.uid;
     try {
+      const { probeMediaFile } = await getMediaModule();
       const probed = await probeMediaFile(req.file.path).catch(() => ({
         width: 0,
         height: 0,
@@ -1169,13 +1256,14 @@ const renderSchema = z.object({
   normalizeAudio: z.boolean().default(true),
 });
 
-app.post('/api/video/render', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/video/render', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const parsed = renderSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid render configuration.' });
     return;
   }
   try {
+    const { startRenderJob } = await getMediaModule();
     const job = startRenderJob({
       uid: req.authUser!.uid,
       ...parsed.data,
@@ -1186,12 +1274,13 @@ app.post('/api/video/render', requireAuth, (req: AuthenticatedRequest, res: Resp
   }
 });
 
-app.get('/api/video/render/:jobId', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.get('/api/video/render/:jobId', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const rawJobId = String(req.params.jobId || '').trim();
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawJobId)) {
     res.status(400).json({ error: 'Invalid render job ID.' });
     return;
   }
+  const { getRenderJob } = await getMediaModule();
   const job = getRenderJob(rawJobId, req.authUser!.uid);
   if (!job) {
     res.status(404).json({ error: 'Render job not found.' });
@@ -1200,17 +1289,18 @@ app.get('/api/video/render/:jobId', requireAuth, (req: AuthenticatedRequest, res
   res.json(job);
 });
 
-// ---------- Standalone YouTube Shorts Routes (<=20s, isolated from episode continuity) ----------
+// ---------- Standalone YouTube Shorts Routes (20-60s, isolated from episode continuity) ----------
 
 const shortScriptSchema = z.object({
-  topic: z.string().max(300).optional(),
+  topic: z.string().max(1500).optional(),
   vibe: z.string().max(80).optional(),
   language: z.enum(['English', 'Tamil']).default('Tamil'),
-  targetDurationSec: z.number().min(8).max(20).default(18),
+  targetDurationSec: z.number().min(20).max(60).default(20),
   voiceJ: z.string().min(1).max(100),
   voiceJK: z.string().min(1).max(100),
   channelHandle: z.string().max(100).optional(),
   provider: z.enum(['gemini', 'gemini-lite', 'openai', 'anthropic']).optional(),
+  recentTitles: z.array(z.string().max(100)).max(20).optional(),
 });
 
 app.post('/api/ai/short-script', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -1220,12 +1310,14 @@ app.post('/api/ai/short-script', requireAuth, async (req: AuthenticatedRequest, 
     return;
   }
   try {
+    const { generateShortScript } = await getShortsModule();
     const result = await generateShortScript({
       ...parsed.data,
       channelHandle: parsed.data.channelHandle || DEFAULT_TARGET_HANDLE,
     });
     res.json(result);
   } catch (err) {
+    const { formatGeminiError } = await getGeminiModule();
     const msg = formatGeminiError(err, 'Failed to generate YouTube Short script.');
     const isQuota = /quota|rate limit|429|resource_exhausted/i.test(msg);
     res.status(isQuota ? 429 : 500).json({ error: msg });
@@ -1244,6 +1336,7 @@ app.post('/api/shorts/promote-render', requireAuth, async (req: AuthenticatedReq
     return;
   }
   try {
+    const { promoteShortClipToRender } = await getShortsModule();
     const result = await promoteShortClipToRender(
       req.authUser!.uid,
       parsed.data.shortId,
@@ -1257,6 +1350,39 @@ app.post('/api/shorts/promote-render', requireAuth, async (req: AuthenticatedReq
   }
 });
 
+// ---------- J & JK Funny Meme Comic Routes (Dynamic 2–8 Panels, Free Resources) ----------
+
+const memeComicSchema = z.object({
+  category: z.string().min(1).max(80).default('Random Comedy (Surprise Me)'),
+  topic: z.string().max(260).optional(),
+  leadCharacter: z.enum(['J', 'JK', 'auto']).optional().default('auto'),
+  storyLength: z.enum(['auto', 'short', 'medium', 'long']).optional().default('auto'),
+  channelHandle: z.string().max(80).optional(),
+  provider: z.enum(['gemini', 'gemini-lite', 'openai', 'anthropic']).optional().default('gemini'),
+  recentTitles: z.array(z.string().max(100)).max(20).optional(),
+});
+
+app.post('/api/ai/meme-comic', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = memeComicSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid meme comic request.' });
+    return;
+  }
+  try {
+    const { generateMemeComic } = await getMemesModule();
+    const result = await generateMemeComic({
+      ...parsed.data,
+      channelHandle: parsed.data.channelHandle || DEFAULT_TARGET_HANDLE,
+    });
+    res.json(result);
+  } catch (err) {
+    const { formatGeminiError } = await getGeminiModule();
+    const msg = formatGeminiError(err, 'Failed to generate meme comic.');
+    const isQuota = /quota|rate limit|429|resource_exhausted/i.test(msg);
+    res.status(isQuota ? 429 : 500).json({ error: msg });
+  }
+});
+
 // ---------- YouTube OAuth 2.0 & Data API v3 Routes ----------
 
 app.get('/api/youtube/status', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -1264,16 +1390,18 @@ app.get('/api/youtube/status', requireAuth, async (req: AuthenticatedRequest, re
     typeof req.query.expectedHandle === 'string' && req.query.expectedHandle.trim()
       ? req.query.expectedHandle.trim().slice(0, 80)
       : DEFAULT_TARGET_HANDLE;
+  const { getYouTubeConnectionStatus } = await getYouTubeModule();
   const status = await getYouTubeConnectionStatus(req.authUser!.uid, expectedHandle);
   res.json(status);
 });
 
-app.get('/api/youtube/auth-url', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.get('/api/youtube/auth-url', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const expectedHandle =
     typeof req.query.expectedHandle === 'string' && req.query.expectedHandle.trim()
       ? req.query.expectedHandle.trim().slice(0, 80)
       : DEFAULT_TARGET_HANDLE;
   try {
+    const { buildYouTubeAuthUrl } = await getYouTubeModule();
     const url = buildYouTubeAuthUrl(req.authUser!.uid, expectedHandle);
     res.json({ url });
   } catch (err) {
@@ -1326,6 +1454,7 @@ async function oauthCallbackHandler(req: Request, res: Response): Promise<void> 
   }
 
   try {
+    const { handleYouTubeOAuthCallback } = await getYouTubeModule();
     const { channel } = await handleYouTubeOAuthCallback(code, state);
     res
       .status(200)
@@ -1348,6 +1477,7 @@ app.get(['/auth/youtube/callback', '/auth/youtube/callback/'], (req, res) => {
 });
 
 app.post('/api/youtube/disconnect', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const { disconnectYouTubeChannel } = await getYouTubeModule();
   await disconnectYouTubeChannel(req.authUser!.uid);
   res.json({ disconnected: true });
 });
@@ -1367,13 +1497,14 @@ const ytUploadSchema = z.object({
   scheduledAtUtc: z.string().max(64).optional(),
 });
 
-app.post('/api/youtube/upload', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/youtube/upload', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const parsed = ytUploadSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid upload payload.' });
     return;
   }
   try {
+    const { startYouTubeResumableUpload } = await getYouTubeModule();
     const job = startYouTubeResumableUpload({
       uid: req.authUser!.uid,
       ...parsed.data,
@@ -1384,7 +1515,8 @@ app.post('/api/youtube/upload', requireAuth, (req: AuthenticatedRequest, res: Re
   }
 });
 
-app.get('/api/youtube/upload/:jobId', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.get('/api/youtube/upload/:jobId', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const { getUploadJob } = await getYouTubeModule();
   const job = getUploadJob(String(req.params.jobId || ''), req.authUser!.uid);
   if (!job) {
     res.status(404).json({ error: 'Upload job not found.' });
@@ -1393,8 +1525,39 @@ app.get('/api/youtube/upload/:jobId', requireAuth, (req: AuthenticatedRequest, r
   res.json(job);
 });
 
+app.post('/api/youtube/community-post', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  try {
+    const middleware = await getMemoryImageUploadMiddleware('image');
+    await new Promise<void>((resolve, reject) => {
+      middleware(req, res, (err?: unknown) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+
+    const file = (req as AuthenticatedRequest & { file?: Express.Multer.File }).file;
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      res.status(400).json({ error: 'Please select an uploaded comic image to share.' });
+      return;
+    }
+
+    const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
+    const { publishYouTubeCommunityPost } = await getYouTubeModule();
+    const result = await publishYouTubeCommunityPost({
+      uid: req.authUser!.uid,
+      text: rawText,
+      imageBuffer: file.buffer,
+      mimeType: file.mimetype || 'image/png',
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.get('/api/youtube/video-status/:videoId', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
+    const { checkYouTubeVideoStatus } = await getYouTubeModule();
     const status = await checkYouTubeVideoStatus(req.authUser!.uid, String(req.params.videoId || ''));
     res.json(status);
   } catch (err) {
@@ -1414,10 +1577,10 @@ app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction)
     return;
   }
   const message = err instanceof Error ? err.message : 'Unexpected server error';
-  const errObj = err as { status?: number; statusCode?: number; type?: string };
+  const errObj = err as { name?: string; code?: string; status?: number; statusCode?: number; type?: string };
   let status = 500;
-  if (err instanceof multer.MulterError) {
-    status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+  if (errObj?.name === 'MulterError') {
+    status = errObj.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
   } else if (errObj?.type === 'entity.too.large') {
     status = 413;
   } else if (typeof errObj?.status === 'number' && errObj.status >= 400 && errObj.status < 600) {
@@ -1536,7 +1699,16 @@ async function startServer() {
     console.log(`J & JK Creators server listening on http://${host}:${port}`);
     if (!isProd) {
       // Begin warming Vite immediately once port 3000 is open so the first browser load is fast
-      void ensureViteReady();
+      void ensureViteReady().finally(() => {
+        setTimeout(() => {
+          void getAuthModule();
+          void getMediaModule();
+          void getYouTubeModule();
+          void getGeminiModule();
+          void getShortsModule();
+          void getMemesModule();
+        }, 250).unref();
+      });
     }
   });
 

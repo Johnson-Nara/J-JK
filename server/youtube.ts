@@ -18,6 +18,7 @@ import {
 const YOUTUBE_SCOPES = [
   'https://www.googleapis.com/auth/youtube.upload',
   'https://www.googleapis.com/auth/youtube.readonly',
+  'https://www.googleapis.com/auth/youtube.force-ssl',
 ].join(' ');
 
 interface StoredTokenRecord {
@@ -848,5 +849,170 @@ export async function checkYouTubeVideoStatus(uid: string, videoId: string): Pro
     publishAt: item.status?.publishAt,
     processingStatus: item.processingDetails?.processingStatus || 'unknown',
     failureReason: item.status?.failureReason,
+  };
+}
+
+export interface PublishCommunityPostResult {
+  published: boolean;
+  postId?: string;
+  postUrl?: string;
+  channelUrl: string;
+  channelHandle: string;
+  requiresReconnect?: boolean;
+  pilotRestricted?: boolean;
+  fallbackReason?: string;
+}
+
+export async function publishYouTubeCommunityPost(params: {
+  uid: string;
+  text: string;
+  imageBuffer: Buffer;
+  mimeType: string;
+}): Promise<PublishCommunityPostResult> {
+  const { accessToken, record } = await getValidAccessToken(params.uid);
+  const channelHandle = record.channel?.handle || DEFAULT_TARGET_HANDLE;
+  const channelUrl = channelHandle.startsWith('@')
+    ? `https://www.youtube.com/${channelHandle}/posts`
+    : record.channel?.channelId
+      ? `https://www.youtube.com/channel/${record.channel.channelId}/posts`
+      : `https://www.youtube.com/${DEFAULT_TARGET_HANDLE}/posts`;
+
+  if (!params.imageBuffer || params.imageBuffer.length === 0) {
+    throw new Error('Please upload a comic image before sharing to YouTube.');
+  }
+  if (params.imageBuffer.length > 15 * 1024 * 1024) {
+    throw new Error('Image exceeds YouTube Community Post 15 MB limit.');
+  }
+
+  // Step 1: Upload image bytes via YouTube posts.imageUpload endpoint
+  const imgUploadRes = await fetch(
+    'https://youtube.googleapis.com/upload/youtube/v3/posts/image?uploadType=media',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': params.mimeType || 'image/png',
+        'Content-Length': String(params.imageBuffer.length),
+      },
+      body: new Uint8Array(params.imageBuffer),
+      signal: AbortSignal.timeout(45_000),
+    },
+  );
+
+  const imgBodyText = await imgUploadRes.text().catch(() => '');
+  if (!imgUploadRes.ok) {
+    const hasForceSsl = (record.scope || '').includes('youtube.force-ssl');
+    if (imgUploadRes.status === 403 && !hasForceSsl) {
+      return {
+        published: false,
+        requiresReconnect: true,
+        channelUrl,
+        channelHandle,
+        fallbackReason:
+          'Your YouTube connection needs Community Post permission. Reconnect YouTube in Settings, or use the quick YouTube Posts composer link below.',
+      };
+    }
+    if (imgUploadRes.status === 404 || imgUploadRes.status === 403) {
+      return {
+        published: false,
+        pilotRestricted: true,
+        channelUrl,
+        channelHandle,
+        fallbackReason:
+          'YouTube currently restricts automated Community Image Post API publishing to approved pilot apps. Your caption is copied and your 1:1 square image is ready for the YouTube Posts composer.',
+      };
+    }
+    throw new Error(
+      formatYouTubeApiError(imgUploadRes.status, imgBodyText, 'Failed to upload community post image'),
+    );
+  }
+
+  let uploadToken = '';
+  try {
+    const parsedImg = JSON.parse(imgBodyText) as {
+      uploadToken?: string;
+      imageUploadToken?: string;
+      token?: string;
+    };
+    uploadToken = parsedImg.uploadToken || parsedImg.imageUploadToken || parsedImg.token || '';
+  } catch {
+    uploadToken = '';
+  }
+
+  if (!uploadToken) {
+    return {
+      published: false,
+      pilotRestricted: true,
+      channelUrl,
+      channelHandle,
+      fallbackReason:
+        'YouTube did not return an image upload token for Community Posts on this project. Use the quick YouTube Posts composer link with your copied caption and 1:1 image.',
+    };
+  }
+
+  // Step 2: Create the Community Post via YouTube posts.insert
+  const cleanText = sanitizeYouTubeText(params.text, 2000) || `${channelHandle} comic post`;
+  const postRes = await fetch(
+    'https://www.googleapis.com/youtube/v3/posts?part=snippet,attachments',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        snippet: {
+          textOriginal: cleanText,
+        },
+        attachments: {
+          imageAttachments: [{ uploadToken }],
+        },
+      }),
+      signal: AbortSignal.timeout(30_000),
+    },
+  );
+
+  const postBodyText = await postRes.text().catch(() => '');
+  if (!postRes.ok) {
+    const hasForceSsl = (record.scope || '').includes('youtube.force-ssl');
+    if (postRes.status === 403 && !hasForceSsl) {
+      return {
+        published: false,
+        requiresReconnect: true,
+        channelUrl,
+        channelHandle,
+        fallbackReason:
+          'Your YouTube connection needs Community Post permission. Reconnect YouTube in Settings, or use the quick YouTube Posts composer link below.',
+      };
+    }
+    if (postRes.status === 404 || postRes.status === 403) {
+      return {
+        published: false,
+        pilotRestricted: true,
+        channelUrl,
+        channelHandle,
+        fallbackReason:
+          'YouTube currently restricts automated Community Post API publishing to approved pilot apps. Your caption is copied and your 1:1 square image is ready for the YouTube Posts composer.',
+      };
+    }
+    throw new Error(
+      formatYouTubeApiError(postRes.status, postBodyText, 'Failed to publish YouTube Community Post'),
+    );
+  }
+
+  let postId: string | undefined;
+  try {
+    const postJson = JSON.parse(postBodyText) as { id?: string };
+    postId = postJson.id;
+  } catch {
+    postId = undefined;
+  }
+
+  return {
+    published: true,
+    postId,
+    postUrl: postId ? `https://www.youtube.com/post/${postId}` : channelUrl,
+    channelUrl,
+    channelHandle,
   };
 }

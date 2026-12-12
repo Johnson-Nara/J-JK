@@ -12,6 +12,7 @@
 8. **Locked Original Characters**: Original locked J & JK references (`isLockedOriginal == true`) cannot be deleted or have their `referenceImageUrl` or `code` mutated.
 9. **Terminal State Locking**: Once a `youtube_uploads` document reaches `uploadStatus == 'published'` with `processingStatus == 'succeeded'`, no further mutations are permitted.
 10. **Bounded Strings & Arrays**: Every string enforces an explicit `.size()` cap; every array enforces `.size() <= MAX` plus first-element type/size verification.
+11. **Standalone Community Meme Comics**: `/meme_comics/{comicId}` enforces strict owner-only read/write, verified email, immutable `ownerId`/`createdAt`, bounded `panelsJson` (`<= 32000` chars) and `hashtags` (`<= 15`), and valid `status in ['draft', 'ready', 'posted']`.
 
 ## 2. The "Dirty Dozen" Payloads (Expected: PERMISSION_DENIED)
 

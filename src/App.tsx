@@ -5,6 +5,7 @@ import {
   FileText,
   Film,
   History,
+  Laugh,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -32,6 +33,7 @@ import { ScheduleView } from '@/components/views/ScheduleView';
 import { HistoryView } from '@/components/views/HistoryView';
 import { SettingsView } from '@/components/views/SettingsView';
 import { YouTubeShortsView } from '@/components/views/YouTubeShortsView';
+import { MemeGeneratorView, type MemeToShortSeed } from '@/components/views/MemeGeneratorView';
 import { ApprovalModal } from '@/components/views/ApprovalModal';
 import { auth, signInWithGoogleAccount, signOutGoogleAccount } from '@/lib/firebase';
 import {
@@ -119,6 +121,7 @@ import {
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'studio', label: 'Studio', icon: LayoutDashboard },
   { id: 'shorts', label: 'YouTube Shorts', icon: Smartphone },
+  { id: 'memes', label: 'Funny Memes', icon: Laugh },
   { id: 'script-scenes', label: 'Script & Scenes', icon: FileText },
   { id: 'video-editor', label: 'Video Editor', icon: Film },
   { id: 'metadata', label: 'YouTube Metadata', icon: Tags },
@@ -145,6 +148,7 @@ export function App() {
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [nav, setNav] = useState<NavSection>('studio');
+  const [pendingShortSeed, setPendingShortSeed] = useState<MemeToShortSeed | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [profile, setProfile] = useState<UserProfileDoc | null>(null);
@@ -2231,6 +2235,16 @@ export function App() {
           <div className="flex items-center gap-3 shrink-0">
             <Button
               size="sm"
+              variant={nav === 'memes' ? 'default' : 'outline'}
+              onClick={() => setNav('memes')}
+              className="whitespace-nowrap shrink-0"
+            >
+              <Laugh className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Funny Memes</span>
+              <span className="sm:hidden">Memes</span>
+            </Button>
+            <Button
+              size="sm"
               variant={nav === 'shorts' ? 'default' : 'outline'}
               onClick={() => setNav('shorts')}
               className="whitespace-nowrap shrink-0"
@@ -2291,6 +2305,22 @@ export function App() {
               ytStatus={ytStatus}
               providerStatus={providerStatus}
               onConnectYouTube={handleConnectYouTube}
+              seedFromMeme={pendingShortSeed}
+              onSeedConsumed={() => setPendingShortSeed(null)}
+            />
+          )}
+
+          {nav === 'memes' && (
+            <MemeGeneratorView
+              uid={user.uid}
+              targetHandle={targetHandle}
+              ytStatus={ytStatus}
+              providerStatus={providerStatus}
+              onConnectYouTube={handleConnectYouTube}
+              onUseForShort={(seed) => {
+                setPendingShortSeed(seed);
+                setNav('shorts');
+              }}
             />
           )}
 

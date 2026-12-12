@@ -1085,6 +1085,7 @@ export async function apiGenerateShortScript(payload: {
   voiceJK: string;
   channelHandle?: string;
   provider?: ShortAIModel;
+  recentTitles?: string[];
 }): Promise<GeneratedShortScriptDTO> {
   return authedJsonPost<GeneratedShortScriptDTO>('/api/ai/short-script', payload);
 }
@@ -1103,3 +1104,64 @@ export async function apiPromoteShortRender(payload: {
 }> {
   return authedJsonPost('/api/shorts/promote-render', payload);
 }
+
+// ---------- J & JK Dynamic 2–8 Panel Funny Meme Comic (Free Gemini Resources) ----------
+
+export interface GeneratedMemeComicDTO {
+  title: string;
+  category: string;
+  topic: string;
+  punchlineSummary: string;
+  panels: import('@/types/studio').MemePanelSpec[];
+  communityCaption: string;
+  hashtags: string[];
+  masterImagePrompt: string;
+  generatedBy: ShortAIModel;
+  generatedByLabel: string;
+  fallbackNotice?: string;
+}
+
+export async function apiGenerateMemeComic(payload: {
+  category: string;
+  topic?: string;
+  leadCharacter?: 'J' | 'JK' | 'auto';
+  storyLength?: import('@/types/studio').MemeStoryLength;
+  channelHandle?: string;
+  provider?: ShortAIModel;
+  recentTitles?: string[];
+}): Promise<GeneratedMemeComicDTO> {
+  return authedJsonPost<GeneratedMemeComicDTO>('/api/ai/meme-comic', payload);
+}
+
+export interface PublishCommunityPostResult {
+  published: boolean;
+  postId?: string;
+  postUrl?: string;
+  channelUrl: string;
+  channelHandle: string;
+  requiresReconnect?: boolean;
+  pilotRestricted?: boolean;
+  fallbackReason?: string;
+}
+
+export async function apiPublishYouTubeCommunityPost(
+  imageBlob: Blob,
+  filename: string,
+  text: string,
+): Promise<PublishCommunityPostResult> {
+  return uploadFetchJsonWithRetry<PublishCommunityPostResult>(
+    '/api/youtube/community-post',
+    (token) => {
+      const form = new FormData();
+      form.append('image', imageBlob, filename);
+      form.append('text', text);
+      return {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      };
+    },
+    3,
+  );
+}
+

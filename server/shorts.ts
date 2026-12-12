@@ -50,8 +50,8 @@ function buildShortFallbackReason(requested: ShortModelId, errOrReason: unknown,
   return `${reqLabel} was temporarily unavailable — generated your Short using ${usedLabel} instead.`;
 }
 
-export const MAX_SHORT_SECONDS = 20;
-export const MIN_SHORT_SECONDS = 8;
+export const MAX_SHORT_SECONDS = 60;
+export const MIN_SHORT_SECONDS = 20;
 export const MAX_SHORT_CLIP_SECONDS = 10;
 
 const MANDATORY_PROMPT_HEADER = [
@@ -104,6 +104,7 @@ export interface GenerateShortScriptInput {
   voiceJK: string;
   channelHandle?: string;
   provider?: ShortModelId;
+  recentTitles?: string[];
 }
 
 function getAiClient(): GoogleGenAI {
@@ -123,15 +124,17 @@ function getAiClient(): GoogleGenAI {
 
 function planShortClipWindows(targetSec: number): Array<{ startSec: number; endSec: number; durationSec: number }> {
   const clamped = Math.min(MAX_SHORT_SECONDS, Math.max(MIN_SHORT_SECONDS, Math.round(targetSec)));
-  if (clamped <= MAX_SHORT_CLIP_SECONDS) {
-    return [{ startSec: 0, endSec: clamped, durationSec: clamped }];
+  const clipCount = Math.max(2, Math.ceil(clamped / MAX_SHORT_CLIP_SECONDS));
+  const base = Math.floor(clamped / clipCount);
+  const remainder = clamped % clipCount;
+  const windows: Array<{ startSec: number; endSec: number; durationSec: number }> = [];
+  let cursor = 0;
+  for (let i = 0; i < clipCount; i += 1) {
+    const durationSec = Math.min(MAX_SHORT_CLIP_SECONDS, base + (i < remainder ? 1 : 0));
+    windows.push({ startSec: cursor, endSec: cursor + durationSec, durationSec });
+    cursor += durationSec;
   }
-  const first = Math.min(MAX_SHORT_CLIP_SECONDS, Math.ceil(clamped / 2));
-  const second = Math.min(MAX_SHORT_CLIP_SECONDS, clamped - first);
-  return [
-    { startSec: 0, endSec: first, durationSec: first },
-    { startSec: first, endSec: first + second, durationSec: second },
-  ];
+  return windows;
 }
 
 interface ShortSceneLock {
@@ -271,7 +274,7 @@ function buildLockedShortVideoPrompt(params: {
   const lockBanner = isContinuation
     ? `CONTINUOUS SINGLE LOCATION — MUST MATCH CLIP 1 EXACTLY. NO scene change, NO different room, NO new background location, NO wardrobe change, NO swapping J (LEFT) and JK (RIGHT). Keep the exact same walls, window, furniture, lighting, colors, and table layout as Clip 1.`
     : params.totalClips > 1
-      ? `CONTINUOUS SINGLE LOCATION — Establish this exact static room, lighting, furniture, props, and J/JK positions cleanly so Clip 2 can seamlessly continue in the exact same spot.`
+      ? `CONTINUOUS SINGLE LOCATION — Establish this exact static room, lighting, furniture, props, and J/JK positions cleanly so Clips 2–${params.totalClips} can seamlessly continue in the exact same spot.`
       : `SINGLE LOCKED LOCATION — Keep background, lighting, furniture, props, and outfits completely consistent from start to finish.`;
 
   const openingLine =
@@ -326,69 +329,192 @@ function buildLockedShortVideoPrompt(params: {
   return sections.join('\n').trim();
 }
 
+function getVibeDirection(vibe: string): string {
+  const key = vibe.trim().toLowerCase();
+  if (key.includes('chennai')) {
+    return 'Chennai-style everyday conversational comedy: brisk colloquial rhythm, playful teasing, familiar neighborhood/daily life banter, and a sharp final reversal.';
+  }
+  if (key.includes('village')) {
+    return 'Warm, grounded village-flavoured comedy in a cozy rural setting (tea-kadai bench, veranda, or village lane) with affectionate situational humour—zero caricature or mocking accents.';
+  }
+  if (key.includes('cinema') || key.includes('parody')) {
+    return 'Dramatic cinema-style pauses, heroic slow-motion buildup, and hilarious parody of common movie tropes—completely original without copying any real film, comedian, or meme.';
+  }
+  if (key.includes('wordplay') || key.includes('double')) {
+    return 'Clever, clean, easy-to-get Tamil wordplay or double-meaning mix-up between J and JK that snowballs into comedic confusion before a snappy payoff.';
+  }
+  if (key.includes('roast') || key.includes('banter')) {
+    return 'Fast-paced playful teasing & counter-teasing between J and JK, escalating punchy verbal burns with expressive cartoon smirks and shocked reactions.';
+  }
+  if (key.includes('food') || key.includes('snack')) {
+    return 'Centered around snacks, tea/coffee, biryani, samosas, or desserts — someone tries to guard their food while the other pulls a sneaky distraction/theft gag.';
+  }
+  if (key.includes('expectation')) {
+    return 'Show an overconfident heroic/stylish plan vs what hilariously goes wrong two seconds later in the exact same spot.';
+  }
+  if (key.includes('savage') || key.includes('comeback')) {
+    return 'Set up one friend bragging or setting a trap, only for the other to deliver an effortless deadpan mic-drop counter that leaves them speechless.';
+  }
+  if (key.includes('overreaction') || key.includes('drama')) {
+    return 'Treat a tiny everyday inconvenience (a dropped spoon, mild spice, tiny bug, missing sock) like an epic cinematic disaster with exaggerated cartoon poses.';
+  }
+  if (key.includes('lazy') || key.includes('procrastination')) {
+    return 'Absurd creative laziness — going to ridiculous lengths just to avoid standing up or doing a 5-second chore.';
+  }
+  if (key.includes('phone') || key.includes('wi-fi') || key.includes('battery')) {
+    return 'High-stakes comedic panic over 1% battery, lagging Wi-Fi, unread messages, or charger hogging at the worst moment.';
+  }
+  if (key.includes('budget') || key.includes('luxury')) {
+    return 'Hilarious contrast between frugal everyday shortcuts and pretending to live a VIP luxury lifestyle right at home.';
+  }
+  if (key.includes('misunderstanding') || key.includes('confusion')) {
+    return 'Wordplay or hilarious misinterpretation where J and JK talk about completely different things before the funny realization hits.';
+  }
+  if (key.includes('slapstick') || key.includes('chaos')) {
+    return 'Visual cartoon gags, exaggerated double-takes, clumsy props, and escalating physical comedy timing.';
+  }
+  if (key.includes('twist') || key.includes('loop')) {
+    return 'Build a clear expectation across the clips, flip it with an unexpected final-second twist, and phrase the ending so it loops smoothly back to the start.';
+  }
+  if (key.includes('comparison')) {
+    return 'Playful "Type A vs Type B" side-by-side reactions to the same everyday situation between J and JK.';
+  }
+  if (key.includes('fact')) {
+    return 'Surprising, laugh-out-loud mind-blowing mini fact delivered through J & JK reacting in disbelief with comedy.';
+  }
+  if (key.includes('bible')) {
+    return 'Uplifting, warm, wholesome Bible-inspired life thought delivered with light friendly J & JK humor and a memorable takeaway.';
+  }
+  if (key.includes('relatable')) {
+    return 'Everyday South Indian / family / friend relatable moment that makes viewers immediately tag someone and laugh.';
+  }
+  return 'Snappy standalone J & JK comedy sketch with instant setup, rising banter, and a crisp final punchline.';
+}
+
+const SHORT_RANDOM_SPARKS = [
+  'Going to the grocery store for "just one bottle of milk" and coming back with four bags of snacks and zero milk',
+  'Starting a strict Monday diet at 9 AM and justifying a giant burger or biryani by lunch',
+  'Bragging about not needing a recipe to make dosa/pancakes and feeding the ceiling on the first flip',
+  'Saying "I am not hungry, do not order me fries" and eating almost the entire plate two minutes later',
+  'Setting 10 alarms two minutes apart and sleeping straight through every single one',
+  'Cleaning and reorganizing the desk for an hour just to avoid a 5-minute chore',
+  'Checking the weather app ("0% chance of rain"), dressing up, and immediately getting soaked',
+  'Insisting you know a "secret shortcut" and confidently ending up back where you started',
+  'Hiding the last slice of cake behind healthy vegetables in the fridge — then catching the culprit red-handed',
+  'Adding extra items to the cart just to save a tiny shipping fee',
+  'Packing six suitcases for a tiny weekend trip vs packing only snacks and sunglasses',
+  'Asking "does this look okay?" while the best friend tries painfully hard to stay polite',
+  'Acting tough about handling extra spicy food, sweating buckets over mild chutney, and getting caught',
+  'Trying a "simple 1-minute DIY" or workout pose from a video and getting hilariously tangled',
+  'Taking 30 photos for "one natural candid shot" while the other friend’s smile freezes solid',
+  'Splitting a tiny dessert "fairly in half" with ruler-level precision and instant betrayal',
+];
+
+const SHORT_TWIST_STYLES = [
+  'Karma / Overconfidence Backfire (the bragging friend suffers the exact mishap they mocked)',
+  'Role Reversal (the stressed friend stays calm while the confident helper causes pure chaos)',
+  'Absurd Escalation + Unexpected Compromise (a tiny mistake snowballs into a hilarious truce)',
+  'Deadpan Irony (a massive cinematic buildup reveals a hilariously tiny everyday truth)',
+];
+
+function pickRandomItem<T>(items: readonly T[]): T {
+  return items[Math.floor(Math.random() * items.length)];
+}
+
 export async function generateShortScript(
   input: GenerateShortScriptInput,
 ): Promise<GeneratedShortScriptResult> {
-  const targetSec = Math.min(MAX_SHORT_SECONDS, Math.max(MIN_SHORT_SECONDS, Math.round(input.targetDurationSec || 18)));
+  const targetSec = Math.min(MAX_SHORT_SECONDS, Math.max(MIN_SHORT_SECONDS, Math.round(input.targetDurationSec || 20)));
   const windows = planShortClipWindows(targetSec);
   const clipCount = windows.length;
-  const maxWords = Math.max(14, Math.round(targetSec * (input.language === 'Tamil' ? 1.85 : 2.3)));
+  const maxWords = Math.max(30, Math.round(targetSec * (input.language === 'Tamil' ? 1.85 : 2.3)));
   const channelHandle = (input.channelHandle || DEFAULT_TARGET_HANDLE).trim() || DEFAULT_TARGET_HANDLE;
   const topicText = (input.topic || '').trim();
-  const vibeText = (input.vibe || 'Quick Standalone Comedy').trim();
+  const vibeText = (input.vibe || 'Random Comedy (Surprise Me)').trim();
+  const isRandomVibe = /^random/i.test(vibeText);
+  const vibeGuidance = isRandomVibe
+    ? 'Surprise standalone everyday comedy sketch (cooking, snacks, shopping, sleep, diet, travel, weather, friendly teasing, etc.) — pick whichever angle makes THIS specific premise funniest!'
+    : getVibeDirection(vibeText);
+
+  const recentTitles = Array.isArray(input.recentTitles)
+    ? input.recentTitles.map((t) => String(t || '').trim().slice(0, 80)).filter(Boolean).slice(0, 12)
+    : [];
+  const availableSparks = SHORT_RANDOM_SPARKS.filter(
+    (s) => !recentTitles.some((rt) => s.toLowerCase().includes(rt.toLowerCase().slice(0, 14))),
+  );
+  const pickedSpark = pickRandomItem(availableSparks.length > 0 ? availableSparks : SHORT_RANDOM_SPARKS);
+  const pickedTwist = pickRandomItem(SHORT_TWIST_STYLES);
+  const entropyNonce = Math.floor(100000 + Math.random() * 899999);
 
   const windowDesc = windows
     .map((w, i) => `Clip ${i + 1}: 00:${String(w.startSec).padStart(2, '0')}–00:${String(w.endSec).padStart(2, '0')} (${w.durationSec}s, max 10s)`)
     .join('; ');
 
+  const roleFlip = Math.random() < 0.5;
+  const bestFriendRoleRule = roleFlip
+    ? 'BEST-FRIEND ROLE DYNAMIC: J and JK are lifelong best friends (never romantic). Let JK start the scheme or confidently get something wrong, while J lands the clever comeback or surprise punchline!'
+    : 'BEST-FRIEND ROLE DYNAMIC: J and JK are lifelong best friends (never romantic). Alternate who escalates the chaos vs who turns the tables—keep both expressive, original, and loyal.';
+
   const languageRule =
     input.language === 'Tamil'
-      ? 'Write spoken dialogue, title, hook, fullScript, and punchline in crisp, snappy, natural conversational Tamil script (everyday spoken Tamil, easy to laugh at in 10–20 seconds). Write ALL visual/background/camera/continuity/prop fields (sceneLock, visualAction, cameraFraming, startFrameState, endFrameState, propChanges, sfxAndAmbience) in concrete, vivid English for Google Flow.'
-      : 'Write spoken dialogue, title, hook, fullScript, punchline, and all visual/background/camera fields in crisp, vivid English.';
+      ? `Write spoken dialogue, title, hook, fullScript, and punchline in crisp, natural, speakable conversational Tamil SCRIPT (தமிழ் எழுத்துக்கள் — e.g. 'டேய் ஜே!', 'என்னாச்சு?'). NEVER write Romanized Tanglish words (never 'enoda', 'saptiya', 'pannungalen') and NEVER use textbook formal Tamil; use English words only when naturally spoken or familiar tech/product terms. ${bestFriendRoleRule} Keep 100% original (zero copied movie dialogues or memes) and clean for broad YouTube audiences. Write ALL visual/background/camera/continuity/prop fields (sceneLock, visualAction, cameraFraming, startFrameState, endFrameState, propChanges, sfxAndAmbience) in concrete, vivid English for Google Flow.`
+      : `Write spoken dialogue, title, hook, fullScript, punchline, and all visual/background/camera fields in crisp, vivid English. ${bestFriendRoleRule} Keep 100% original and clean for broad YouTube audiences.`;
 
   const systemInstruction = `You are the YouTube Shorts comedy writer and continuity supervisor for the 2D cartoon channel "J & JK" (${channelHandle}).
-Create a COMPLETELY STANDALONE, self-contained vertical YouTube Short (9:16 portrait, 1080x1920) that is strictly ${targetSec} seconds maximum (NEVER over 20 seconds!).
+Create a COMPLETELY STANDALONE, self-contained vertical YouTube Short (9:16 portrait, 1080x1920) that is strictly ${targetSec} seconds (between 20s and 60s max — NEVER over 60 seconds!).
 
 CRITICAL RULES:
 1. STANDALONE (NO EPISODE CONTINUITY): DO NOT affect, continue, spoil, or reference the main World Explorer episode plot/continuity/cliffhangers. This is a bonus standalone mini-gag featuring J & JK in an everyday funny situation.
-2. STRICT DURATION LIMIT: Total runtime MUST be <= ${targetSec} seconds (hard ceiling 20 seconds). Keep total spoken words around ${maxWords} words or fewer so voice acting finishes comfortably inside ${targetSec}s.
-3. EXACT GOOGLE FLOW CLIP SPLIT (<= 10s per clip): Produce EXACTLY ${clipCount} clip(s): ${windowDesc}. No single clip may request more than 10 seconds.
-4. SINGLE LOCKED BACKGROUND ACROSS ALL CLIPS (CRITICAL FOR GOOGLE FLOW!):
-   - Google Flow generates Clip 1 and Clip 2 as SEPARATE stateless video generations with ZERO memory of each other.
+2. TOPIC DIVERSITY (NO REPETITIVE WI-FI JOKES): Do NOT write a Wi-Fi, router, or 99% download joke unless the user explicitly picked a Phone/Wi-Fi vibe or wrote a Wi-Fi topic. Mix comedy styles purposefully (2–3 styles max per Short: Chennai conversational banter, village warmth when suitable, cinema-style exaggeration/parody without copying real films, situational comedy, sarcasm, misunderstanding, visual slapstick, or wordplay).
+3. PROPER & COMPLETE ENDING (CRITICAL): Every Short MUST feel 100% finished with a clear beginning (hook), escalating middle, twist/reversal, and a decisive final punchline/karma payoff in the last clip. NEVER end on a cliffhanger, "to be continued", an unresolved action, or a vague reaction like "What?!" / "Oh no!".
+4. STRICT DURATION LIMIT: Total runtime MUST match ${targetSec} seconds (within 20–60 seconds). Keep total spoken words around ${maxWords} words or fewer so voice acting finishes comfortably inside ${targetSec}s.
+5. EXACT GOOGLE FLOW CLIP SPLIT (<= 10s per clip): Produce EXACTLY ${clipCount} clip(s): ${windowDesc}. No single clip may request more than 10 seconds.
+6. SINGLE LOCKED BACKGROUND ACROSS ALL ${clipCount} CLIPS (CRITICAL FOR GOOGLE FLOW!):
+   - Google Flow generates each clip (Clip 1 through Clip ${clipCount}) as SEPARATE stateless video generations with ZERO memory of each other.
    - Therefore, the ENTIRE Short MUST take place in ONE single, static, concrete location (same exact room/spot, same wall colors, same wall decor/window/curtains, same floor, same furniture colors & positions, same time of day & lighting direction, same table props, same left/right seating positions of J and JK).
-   - Fill out "sceneLock" with specific, unmistakable visual details (exact colors, materials, shapes, left-to-right placement — keep each field to 1–2 concise complete sentences under 220 characters; NEVER generic words like "a nice room"). Our server automatically injects this EXACT verbatim sceneLock into EVERY clip's Google Flow prompt so Clip 1 and Clip 2 never jump to a different background or place!
-   - IMPORTANT FOR "sceneLock.keyProps": Describe ONLY the fixed/permanent set containers & decor (e.g., "Two round white ceramic plates on the dark teak table — left plate in front of J, right plate in front of JK — plus a red tissue box centered between them"). Do NOT put temporary consumed/stolen states (like "holds 1 whole samosa") inside "sceneLock.keyProps" so Clip 2 never contradicts Clip 1! Put full/eaten/empty/held food states strictly inside each clip's "startFrameState", "propChanges", and "endFrameState".
-   - NEVER move characters to a different room, outdoor area, or opposite side of the room between Clip 1 and Clip 2!
-   - Example: If Clip 1 shows J (LEFT) and JK (RIGHT) eating samosas on a grey sofa in front of a dark teak coffee table inside a cream-walled Tamil living room, Clip 2 MUST stay at the EXACT same grey sofa and dark teak coffee table inside that exact same cream-walled Tamil living room!
-5. EXACT FRAME-TO-FRAME & PROP CONTINUITY:
+   - Fill out "sceneLock" with specific, unmistakable visual details (exact colors, materials, shapes, left-to-right placement — keep each field to 1–2 concise complete sentences under 220 characters; NEVER generic words like "a nice room"). Our server automatically injects this EXACT verbatim sceneLock into EVERY clip's Google Flow prompt so clips never jump to a different background or place!
+   - IMPORTANT FOR "sceneLock.keyProps": Describe ONLY the fixed/permanent set containers & decor (e.g., "Two round white ceramic plates on the dark teak table — left plate in front of J, right plate in front of JK — plus a red tissue box centered between them"). Do NOT put temporary consumed/stolen states (like "holds 1 whole samosa") inside "sceneLock.keyProps" so later clips never contradict earlier clips! Put full/eaten/empty/held prop states strictly inside each clip's "startFrameState", "propChanges", and "endFrameState".
+   - NEVER move characters to a different room, outdoor area, or opposite side of the room between clips!
+7. EXACT FRAME-TO-FRAME & PROP CONTINUITY:
    - Specify "startFrameState", "propChanges", and "endFrameState" for every clip.
-   - If there are 2 clips, Clip 2's "startFrameState" MUST pick up at the EXACT split-second where Clip 1's "endFrameState" stopped — matching character poses, gaze, left/right positions, and exact updated prop states (e.g., if JK stole J's samosa at the end of Clip 1, in Clip 2 J's left plate MUST explicitly be described as EMPTY with tiny golden pastry crumbs while JK holds the last bitten piece of samosa!).
+   - Each clip N (N >= 2)'s "startFrameState" MUST pick up at the EXACT split-second where Clip N-1's "endFrameState" stopped — matching character poses, gaze, left/right positions, and exact updated prop states.
    - Keep "cameraFraming" on the SAME front-facing room axis as "sceneLock.cameraAnchor" (only gentle hold, subtle push-in, or slight reaction zoom — NEVER a 180-degree reverse cut or unrelated angle that hides the recognizable background anchors!).
-6. USE THE EXACT SAME LOCKED CHARACTERS & VOICES:
+8. USE THE EXACT SAME LOCKED CHARACTERS & VOICES (FOCUS ON J & JK ONLY — NO EXTRA SPEAKING CHARACTERS):
    - ${LOCKED_CHARACTER_SPECS.J}
      Locked Voice for J: ${input.voiceJ}
    - ${LOCKED_CHARACTER_SPECS.JK}
      Locked Voice for JK: ${input.voiceJK}
    - Keep BOTH J (LEFT) and JK (RIGHT) clearly visible inside the vertical 9:16 frame whenever possible.
-7. CLEAR SPEAKER LABELS IN DIALOGUE:
+9. CLEAR SPEAKER LABELS IN DIALOGUE:
    - Format every clip's "dialogue" with explicit speaker prefixes on separate lines when both speak, e.g.:
      J: '...'
      JK: '...'
    - If both speak inside one clip, set "speaker" to "J & JK" and "voicePreset" to "J: ${input.voiceJ} | JK: ${input.voiceJK}".
-8. ${languageRule}
-9. Make the opening 2 seconds an instant visual + verbal scroll-stopper, and end on a snappy punchline/twist with a natural loop feel.`;
+10. ${languageRule}
+11. Make the opening 2 seconds an instant visual + verbal scroll-stopper, build comedic escalation smoothly across all ${clipCount} clips, and end on a strong, complete comedy payoff that leaves viewers laughing.`;
 
-  const prompt = `Generate a standalone ${targetSec}-second YouTube Short (9:16 vertical) for J & JK (${channelHandle}).
-- Style / Vibe: ${vibeText}
-- Optional Topic: ${topicText || 'Surprise me with a fresh, relatable, super-funny standalone J & JK mini-gag in ONE single cozy everyday place (do NOT tie into any travel episode continuity).'}
+  const avoidLine =
+    recentTitles.length > 0
+      ? `\n- Avoid repeating or sounding similar to these recent Shorts: ${recentTitles.join(' | ')}`
+      : '';
+
+  const prompt = `Generate a standalone ${targetSec}-second YouTube Short (9:16 vertical, Seed #${entropyNonce}) for J & JK (${channelHandle}).
+- Category / Comedy Style: ${vibeText}
+- Comedy Direction: ${vibeGuidance}
+- Twist / Ending Structure: ${pickedTwist}
+- Topic / Story Premise: ${
+    topicText
+      ? topicText
+      : `Create a fresh, relatable, super-funny standalone J & JK comedy inspired by (or playfully riffing on): "${pickedSpark}" — or invent an even funnier original scenario in ONE single cozy everyday place!`
+  }${avoidLine}
 - Language: ${input.language}
-- Target total duration: ${targetSec} seconds (MAX 20s)
+- Target total duration: ${targetSec} seconds (MIN 20s, MAX 60s)
 - Clip structure: EXACTLY ${clipCount} clip(s) -> ${windowDesc}
 - Character Voices: J = ${input.voiceJ} | JK = ${input.voiceJK}
 - Background Lock Rule: ONE single static room/location across ALL ${clipCount} clip(s) with exact colors, furniture, window, lighting, props, and fixed J=LEFT / JK=RIGHT positions.
 
 Return JSON with keys:
-- title, hook, fullScript, punchline, estimatedDurationSec
+- title, hook, fullScript, punchline (complete, satisfying final ending line!), estimatedDurationSec
 - seoTitle (include #Shorts, <= 95 chars)
 - description (include #Shorts and credit ${channelHandle})
 - tags (8-12 concise keywords)
@@ -549,7 +675,7 @@ Return JSON with keys:
       const result = await callOpenAIJson<RawShortScriptFromModel>({
         systemInstruction,
         prompt: jsonShapeReminder,
-        maxTokens: 4096,
+        maxTokens: 6144,
         label: 'YouTube Short script',
       });
       clearProviderCooldown('openai');
@@ -559,14 +685,14 @@ Return JSON with keys:
       const result = await callAnthropicJson<RawShortScriptFromModel>({
         systemInstruction,
         prompt: jsonShapeReminder,
-        maxTokens: 4096,
+        maxTokens: 6144,
         label: 'YouTube Short script',
       });
       clearProviderCooldown('anthropic');
       return result;
     }
     const ai = getAiClient();
-    const geminiModel = modelId === 'gemini-lite' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+    const geminiModel = modelId === 'gemini-lite' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
     const response = await ai.models.generateContent({
       model: geminiModel,
       contents: prompt,

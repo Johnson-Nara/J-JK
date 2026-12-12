@@ -23,6 +23,7 @@ import {
   ORIGINAL_CHARACTERS,
   type CharacterDoc,
   type FinalVideoDoc,
+  type MemeComicDoc,
   type MetadataDoc,
   type PublishingScheduleDoc,
   type SceneDoc,
@@ -1312,14 +1313,14 @@ export async function saveYouTubeShort(
       topic: clampStr(payload.topic || '', 300),
       vibe: clampStr(payload.vibe || '', 80),
       language: payload.language === 'English' ? ('English' as const) : ('Tamil' as const),
-      targetDurationSec: Math.min(20, Math.max(5, Math.round(Number(payload.targetDurationSec) || 18))),
+      targetDurationSec: Math.min(60, Math.max(20, Math.round(Number(payload.targetDurationSec) || 20))),
       voiceJ: clampStr(payload.voiceJ || ORIGINAL_CHARACTERS[0].defaultTamilVoice, 100),
       voiceJK: clampStr(payload.voiceJK || ORIGINAL_CHARACTERS[1].defaultTamilVoice, 100),
       hook: clampStr(payload.hook || '', 500),
       fullScript: clampStr(payload.fullScript || '', 5000),
       punchline: clampStr(payload.punchline || '', 500),
-      clipsJson: clampStr(payload.clipsJson || '[]', 16000),
-      sourceClipsJson: clampStr(payload.sourceClipsJson || '[]', 4000),
+      clipsJson: clampStr(payload.clipsJson || '[]', 48000),
+      sourceClipsJson: clampStr(payload.sourceClipsJson || '[]', 12000),
       renderFilename: clampStr(payload.renderFilename || '', 260),
       renderDurationSec: Math.min(180, Math.max(0, Number(payload.renderDurationSec) || 0)),
       renderWidth: Math.min(4320, Math.max(0, Math.round(Number(payload.renderWidth) || 0))),
@@ -1361,3 +1362,63 @@ export async function deleteYouTubeShortDoc(shortId: string): Promise<void> {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+// ---------- J & JK 6-Panel Funny Meme Comics ----------
+
+export async function listUserMemeComics(uid: string): Promise<MemeComicDoc[]> {
+  try {
+    const q = query(collection(db, 'meme_comics'), where('ownerId', '==', uid), limit(40));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<MemeComicDoc, 'id'>) }))
+      .sort((a, b) => toMillis(b.updatedAt ?? b.createdAt) - toMillis(a.updatedAt ?? a.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'meme_comics');
+  }
+}
+
+export async function saveMemeComic(
+  uid: string,
+  comicId: string | null,
+  payload: Omit<MemeComicDoc, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>,
+): Promise<MemeComicDoc> {
+  const docId = comicId && /^[a-zA-Z0-9_-]{1,128}$/.test(comicId) ? comicId : makeId('meme');
+  const path = `meme_comics/${docId}`;
+  const ref = doc(db, 'meme_comics', docId);
+  try {
+    const fields = {
+      title: clampStr(payload.title || 'J & JK Funny Comic', 120),
+      topic: clampStr(payload.topic || '', 280),
+      category: clampStr(payload.category || 'Everyday Relatable', 80),
+      punchlineSummary: clampStr(payload.punchlineSummary || '', 260),
+      panelsJson: clampStr(payload.panelsJson || '[]', 32000),
+      communityCaption: clampStr(payload.communityCaption || '', 500),
+      hashtags: cleanStrList(payload.hashtags, 15, 50),
+      masterImagePrompt: clampStr(payload.masterImagePrompt || '', 8000),
+      status:
+        payload.status === 'ready' || payload.status === 'posted'
+          ? payload.status
+          : ('draft' as const),
+      updatedAt: serverTimestamp(),
+    };
+    const existing = comicId ? await getDoc(ref) : null;
+    if (existing && existing.exists()) {
+      await updateDoc(ref, fields);
+      return { id: docId, ownerId: uid, ...fields };
+    }
+    await setDoc(ref, { ownerId: uid, ...fields, createdAt: serverTimestamp() });
+    return { id: docId, ownerId: uid, ...fields };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteMemeComicDoc(comicId: string): Promise<void> {
+  const path = `meme_comics/${comicId}`;
+  try {
+    await deleteDoc(doc(db, 'meme_comics', comicId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+

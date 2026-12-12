@@ -301,7 +301,7 @@
     },
     "YouTubeShort": {
       "title": "YouTubeShort",
-      "description": "Standalone <=20s vertical 9:16 YouTube Short isolated from main episode continuity.",
+      "description": "Standalone 20-60s vertical 9:16 YouTube Short isolated from main episode continuity.",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -315,8 +315,8 @@
         "hook": { "type": "string", "maxLength": 500 },
         "fullScript": { "type": "string", "maxLength": 5000 },
         "punchline": { "type": "string", "maxLength": 500 },
-        "clipsJson": { "type": "string", "maxLength": 16000 },
-        "sourceClipsJson": { "type": "string", "maxLength": 4000 },
+        "clipsJson": { "type": "string", "maxLength": 48000 },
+        "sourceClipsJson": { "type": "string", "maxLength": 12000 },
         "renderFilename": { "type": "string", "maxLength": 260 },
         "renderDurationSec": { "type": "number" },
         "renderWidth": { "type": "number" },
@@ -340,6 +340,26 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "title", "language", "targetDurationSec", "voiceJ", "voiceJK", "approved", "status", "privacyStatus", "publishMode", "createdAt", "updatedAt"]
+    },
+    "MemeComic": {
+      "title": "MemeComic",
+      "description": "6-panel portrait 4:5 J & JK cartoon comic strip for YouTube Community Posts.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "topic": { "type": "string", "maxLength": 280 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "punchlineSummary": { "type": "string", "maxLength": 260 },
+        "panelsJson": { "type": "string", "minLength": 2, "maxLength": 32000 },
+        "communityCaption": { "type": "string", "maxLength": 500 },
+        "hashtags": { "type": "array" },
+        "masterImagePrompt": { "type": "string", "maxLength": 8000 },
+        "status": { "type": "string", "enum": ["draft", "ready", "posted"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "category", "panelsJson", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -397,7 +417,11 @@
     },
     "/youtube_shorts/{shortId}": {
       "schema": { "$ref": "#/entities/YouTubeShort" },
-      "description": "Standalone <=20s vertical 9:16 YouTube Shorts kept separate from main episode continuity."
+      "description": "Standalone 20-60s vertical 9:16 YouTube Shorts kept separate from main episode continuity."
+    },
+    "/meme_comics/{comicId}": {
+      "schema": { "$ref": "#/entities/MemeComic" },
+      "description": "6-panel portrait 4:5 J & JK cartoon comic strips for YouTube Community Posts."
     }
   }
 }

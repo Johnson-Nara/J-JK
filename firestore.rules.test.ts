@@ -119,4 +119,13 @@ export const DIRTY_DOZEN_CASES: DirtyDozenCase[] = [
     payload: { youtubeVideoId: 'tampered' },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    id: 13,
+    name: 'Shadow field and cross-owner write rejected on meme_comics',
+    operation: 'create',
+    path: 'meme_comics/meme-shadow',
+    actor: { uid: 'attacker', emailVerified: true },
+    payload: { ownerId: 'victim', title: 'Hijacked Comic', category: 'Everyday Relatable', panelsJson: '[]', status: 'ready', isAdmin: true },
+    expected: 'PERMISSION_DENIED',
+  },
 ];

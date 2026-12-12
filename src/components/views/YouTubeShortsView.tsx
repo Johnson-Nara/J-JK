@@ -68,14 +68,33 @@ import {
 } from '@/types/studio';
 
 const SHORT_VIBES = [
+  'Random Comedy (Surprise Me)',
   'Quick Standalone Comedy',
+  'Chennai Conversational Banter',
+  'Village-Flavoured Comedy',
+  'Cinema Parody & Dramatic Exaggeration',
+  'Wordplay & Double Meaning',
   'Relatable Daily Gag',
-  'Mind-Blowing Mini Fact',
-  'Bible 15s Thought',
+  'Roast Battle & Banter',
+  'Food & Snack Theft',
+  'Expectation vs Reality',
+  'Savage Comeback & Counter',
+  'Overreaction & Drama',
+  'Lazy Excuses & Procrastination',
+  'Phone, Wi-Fi & Battery Panic',
+  'Budget vs Luxury Mindset',
+  'Silly Misunderstanding',
+  'Slapstick Cartoon Chaos',
   'Surprise Twist Loop',
+  'Funny Comparison Gag',
+  'Mind-Blowing Mini Fact',
+  'Bible Short Thought',
 ];
 
-const SHORT_DURATIONS = [10, 15, 18, 20] as const;
+const SHORT_DURATIONS = [20, 30, 40, 50, 60] as const;
+const MIN_SHORT_SEC = 20;
+const MAX_SHORT_SEC = 60;
+const MAX_SHORT_CLIPS = 6;
 
 const SHORT_MODEL_OPTIONS: Array<{
   id: ShortAIModel;
@@ -183,6 +202,13 @@ interface YouTubeShortsViewProps {
   ytStatus: YouTubeStatusResponse | null;
   providerStatus: ProviderStatusMap;
   onConnectYouTube: () => Promise<void>;
+  seedFromMeme?: {
+    title: string;
+    category: string;
+    topic: string;
+    suggestedDurationSec: number;
+  } | null;
+  onSeedConsumed?: () => void;
 }
 
 export function YouTubeShortsView({
@@ -193,6 +219,8 @@ export function YouTubeShortsView({
   ytStatus,
   providerStatus,
   onConnectYouTube,
+  seedFromMeme,
+  onSeedConsumed,
 }: YouTubeShortsViewProps) {
   const defaultLang: StoryLanguage = profile.defaultLanguage === 'English' ? 'English' : 'Tamil';
   const channelHandle = targetHandle || DEFAULT_TARGET_HANDLE;
@@ -249,7 +277,8 @@ export function YouTubeShortsView({
   const [playingClipAudio, setPlayingClipAudio] = useState<number | null>(null);
   const [clipAudioUrls, setClipAudioUrls] = useState<Record<number, string>>({});
 
-  const [uploadMode, setUploadMode] = useState<'single' | 'two-clips'>('single');
+  const [uploadMode, setUploadMode] = useState<'single' | 'multi-clips'>('multi-clips');
+  const [multiClipSlots, setMultiClipSlots] = useState<number>(2);
   const [uploadingSlot, setUploadingSlot] = useState<number | null>(null);
   const [uploadPct, setUploadPct] = useState(0);
   const [mergeTransition, setMergeTransition] = useState<'none' | 'fade' | 'dissolve'>('none');
@@ -266,6 +295,7 @@ export function YouTubeShortsView({
   const renderPollRef = useRef<number | null>(null);
   const ytPollRef = useRef<number | null>(null);
   const uploadLaunchingRef = useRef(false);
+  const hasConsumedSeedRef = useRef(false);
 
   const { voiceJ, voiceJK } = resolveCharacterVoices(language, profile, characters);
   const isPublished = status === 'published' && Boolean(youtubeVideoId);
@@ -295,7 +325,8 @@ export function YouTubeShortsView({
     (doc: YouTubeShortDoc) => {
       setActiveId(doc.id);
       setLanguage(doc.language === 'English' ? 'English' : 'Tamil');
-      setTargetDurationSec(Math.min(20, Math.max(8, doc.targetDurationSec || 20)));
+      const clampedDur = Math.min(MAX_SHORT_SEC, Math.max(MIN_SHORT_SEC, doc.targetDurationSec || 20));
+      setTargetDurationSec(clampedDur);
       setVibe(doc.vibe || SHORT_VIBES[0]);
       setTopic(doc.topic || '');
       setTitle(doc.title || '');
@@ -306,7 +337,16 @@ export function YouTubeShortsView({
       setClips(parsedClips);
       const parsedSources = safeParseJson<ShortSourceClip[]>(doc.sourceClipsJson, []);
       setSourceClips(parsedSources);
-      setUploadMode(parsedSources.length > 1 || parsedClips.length > 1 ? 'two-clips' : 'single');
+      const maxSlotCount = Math.min(
+        MAX_SHORT_CLIPS,
+        Math.max(
+          2,
+          parsedClips.length || Math.ceil(clampedDur / 10),
+          parsedSources.reduce((m, c) => Math.max(m, (c.slotIndex ?? 0) + 1), 0),
+        ),
+      );
+      setMultiClipSlots(maxSlotCount);
+      setUploadMode(parsedSources.length === 1 && parsedClips.length <= 1 ? 'single' : 'multi-clips');
       setRenderMeta(
         doc.renderFilename
           ? {
@@ -367,7 +407,8 @@ export function YouTubeShortsView({
     setPunchline('');
     setClips([]);
     setSourceClips([]);
-    setUploadMode('single');
+    setMultiClipSlots(2);
+    setUploadMode('multi-clips');
     setRenderMeta(null);
     setSeoTitle('');
     setDescription('');
@@ -400,7 +441,7 @@ export function YouTubeShortsView({
       .then((list) => {
         if (!mounted) return;
         setShorts(list);
-        if (list.length > 0) {
+        if (list.length > 0 && !hasConsumedSeedRef.current && !seedFromMeme) {
           loadIntoForm(list[0]);
         }
       })
@@ -418,7 +459,21 @@ export function YouTubeShortsView({
       if (ytPollRef.current) window.clearInterval(ytPollRef.current);
       stopActiveAudioPreview();
     };
-  }, [uid, loadIntoForm]);
+  }, [uid, loadIntoForm]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!seedFromMeme) return;
+    hasConsumedSeedRef.current = true;
+    resetForNewShort();
+    setTitle(seedFromMeme.title);
+    setTopic(seedFromMeme.topic);
+    setTargetDurationSec(
+      Math.min(MAX_SHORT_SEC, Math.max(MIN_SHORT_SEC, seedFromMeme.suggestedDurationSec || 30)),
+    );
+    setVibe('Quick Standalone Comedy');
+    toast.info(`Loaded "${seedFromMeme.title}" from Funny Memes — click Generate Short Script!`);
+    onSeedConsumed?.();
+  }, [seedFromMeme, onSeedConsumed, resetForNewShort]);
 
   const upsertShortInList = (saved: YouTubeShortDoc) => {
     setShorts((prev) => {
@@ -455,7 +510,7 @@ export function YouTubeShortsView({
       topic: topic.trim(),
       vibe,
       language,
-      targetDurationSec: Math.min(20, Math.max(8, targetDurationSec)),
+      targetDurationSec: Math.min(MAX_SHORT_SEC, Math.max(MIN_SHORT_SEC, targetDurationSec)),
       voiceJ,
       voiceJK,
       hook: hook.trim(),
@@ -502,14 +557,15 @@ export function YouTubeShortsView({
     }
   };
 
-  // ---------- Step 1: Generate Standalone Short Script (Max 20s) ----------
+  // ---------- Step 1: Generate Standalone Short Script (20s–60s) ----------
 
   const handleGenerateScript = async () => {
     if (isLockedPublished) return;
     setGenerating(true);
     setErrorMessage('');
     try {
-      const clampedDur = Math.min(20, Math.max(8, targetDurationSec));
+      const clampedDur = Math.min(MAX_SHORT_SEC, Math.max(MIN_SHORT_SEC, targetDurationSec));
+      const recentTitles = shorts.slice(0, 12).map((s) => s.title).filter(Boolean);
       const res = await apiGenerateShortScript({
         topic: topic.trim() || undefined,
         vibe,
@@ -519,6 +575,7 @@ export function YouTubeShortsView({
         voiceJK,
         channelHandle,
         provider: shortModel,
+        recentTitles,
       });
       setTitle(res.title);
       setHook(res.hook);
@@ -534,7 +591,16 @@ export function YouTubeShortsView({
       setCheckVideo(false);
       setCheckMetadata(false);
       setClipAudioUrls({});
-      setUploadMode(res.clips.length > 1 ? 'two-clips' : 'single');
+      const maxSlotCount = Math.min(
+        MAX_SHORT_CLIPS,
+        Math.max(
+          2,
+          res.clips.length || Math.ceil(clampedDur / 10),
+          sourceClips.reduce((m, c) => Math.max(m, (c.slotIndex ?? 0) + 1), 0),
+        ),
+      );
+      setMultiClipSlots(maxSlotCount);
+      setUploadMode(res.clips.length > 1 ? 'multi-clips' : 'single');
       const nextStatus: YouTubeShortStatus = renderMeta?.filename ? 'video_ready' : 'script_ready';
       setStatus(nextStatus);
 
@@ -625,7 +691,7 @@ export function YouTubeShortsView({
   const runVerticalRender = async (
     clipsToRender: ShortSourceClip[],
     shortDocId: string,
-    trimTo20Sec = false,
+    trimToMaxShortSec = false,
   ) => {
     if (clipsToRender.length === 0) return;
     setPreparingVideo(true);
@@ -633,18 +699,18 @@ export function YouTubeShortsView({
     setPrepareStage(
       clipsToRender.length > 1
         ? `Merging ${clipsToRender.length} clips into 9:16 Short (1080×1920)...`
-        : trimTo20Sec
-          ? 'Trimming to 20s & formatting 9:16 Short (1080×1920)...'
+        : trimToMaxShortSec
+          ? 'Trimming to 60s & formatting 9:16 Short (1080×1920)...'
           : 'Formatting vertical 9:16 Short (1080×1920)...',
     );
     setErrorMessage('');
 
     try {
-      let remainingBudget = trimTo20Sec ? 20 : 180;
+      let remainingBudget = trimToMaxShortSec ? MAX_SHORT_SEC : 180;
       const mappedClips = clipsToRender
         .map((c) => {
           const rawDur = Math.max(0.5, c.durationSec || 1);
-          const allowed = trimTo20Sec ? Math.min(rawDur, remainingBudget) : rawDur;
+          const allowed = trimToMaxShortSec ? Math.min(rawDur, remainingBudget) : rawDur;
           remainingBudget = Math.max(0, remainingBudget - allowed);
           return {
             filename: c.filename,
@@ -835,9 +901,9 @@ export function YouTubeShortsView({
             },
             savedDoc.id,
           );
-          if (promoted.durationSec > 20.5) {
+          if (promoted.durationSec > MAX_SHORT_SEC + 0.5) {
             toast.info(
-              `Uploaded vertical Short (${promoted.durationSec.toFixed(1)}s). Click "Trim to 20s" if you want it capped at 20 seconds.`,
+              `Uploaded vertical Short (${promoted.durationSec.toFixed(1)}s). Click "Trim to 60s & Export 9:16" if you want it capped at 60 seconds.`,
             );
           } else {
             toast.success(
@@ -1110,7 +1176,10 @@ export function YouTubeShortsView({
   const isYtConnected = ytStatus?.status === 'connected' && Boolean(ytStatus.channel);
   const statusMeta = getStatusMeta(status);
 
-  const expectedSlots = uploadMode === 'single' ? [0] : [0, 1];
+  const expectedSlots =
+    uploadMode === 'single'
+      ? [0]
+      : Array.from({ length: Math.min(MAX_SHORT_CLIPS, Math.max(2, multiClipSlots)) }, (_, idx) => idx);
 
   return (
     <div className="space-y-6">
@@ -1125,7 +1194,7 @@ export function YouTubeShortsView({
             <StatusText label={statusMeta.label} tone={statusMeta.tone} />
           </div>
           <p className="mt-1 text-xs text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span>Standalone mini-videos (max 20s · 9:16 vertical)</span>
+            <span>Standalone mini-videos (20–60s · 9:16 vertical)</span>
             <span aria-hidden="true">·</span>
             <span className="text-emerald-700 font-medium">Does not affect main episode continuity</span>
             <span aria-hidden="true">·</span>
@@ -1180,7 +1249,7 @@ export function YouTubeShortsView({
             </div>
           </div>
           <span className="font-mono text-[11px] text-primary font-medium shrink-0">
-            9:16 · ≤ 20s
+            9:16 · 20–60s
           </span>
         </Card>
 
@@ -1235,13 +1304,13 @@ export function YouTubeShortsView({
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* LEFT: Step 1 (Script) + Step 2 (Upload Short Ratio Video) */}
         <div className="xl:col-span-7 space-y-6">
-          {/* STEP 1: Generate Short Script (Max 20s) */}
+          {/* STEP 1: Generate Short Script (20s–60s) */}
           <Card>
             <CardHeader>
-              <CardTitle>1. Generate Short Script (Max 20s)</CardTitle>
+              <CardTitle>1. Generate Short Script (20s–60s)</CardTitle>
               <CardDescription>
-                Creates a standalone vertical mini-script with J &amp; JK using your locked voices and
-                Google Flow prompts (≤10s per clip). Your main episode story stays untouched.
+                Creates a standalone 20–60s vertical mini-script with J &amp; JK using your locked
+                voices and Google Flow prompts (≤10s per clip). Your main episode story stays untouched.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -1306,27 +1375,36 @@ export function YouTubeShortsView({
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label>Duration (Max 20s)</Label>
+                  <Label>Duration (20s–60s)</Label>
                   <Select
                     value={String(targetDurationSec)}
-                    onValueChange={(v) => setTargetDurationSec(Math.min(20, Number(v) || 20))}
+                    onValueChange={(v) => {
+                      const nextDur = Math.min(MAX_SHORT_SEC, Math.max(MIN_SHORT_SEC, Number(v) || 20));
+                      setTargetDurationSec(nextDur);
+                      if (sourceClips.length <= 1 && clips.length === 0) {
+                        setMultiClipSlots(Math.min(MAX_SHORT_CLIPS, Math.max(2, Math.ceil(nextDur / 10))));
+                      }
+                    }}
                     disabled={isLockedPublished || generating}
                   >
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {SHORT_DURATIONS.map((sec) => (
-                        <SelectItem key={sec} value={String(sec)}>
-                          {sec}s {sec <= 10 ? '(1 clip)' : '(2 clips · ≤10s ea)'}
-                        </SelectItem>
-                      ))}
+                      {SHORT_DURATIONS.map((sec) => {
+                        const clipCnt = Math.max(2, Math.ceil(sec / 10));
+                        return (
+                          <SelectItem key={sec} value={String(sec)}>
+                            {sec}s ({clipCnt} clips · ≤10s ea)
+                          </SelectItem>
+                        );
+                      })}
                     </SelectContent>
                   </Select>
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label>Style / Vibe</Label>
+                  <Label>Category / Funny Vibe</Label>
                   <Select
                     value={vibe}
                     onValueChange={setVibe}
@@ -1335,12 +1413,14 @@ export function YouTubeShortsView({
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
-                    <SelectContent>
-                      {SHORT_VIBES.map((item) => (
-                        <SelectItem key={item} value={item}>
-                          {item}
-                        </SelectItem>
-                      ))}
+                    <SelectContent className="max-h-72">
+                      {(SHORT_VIBES.includes(vibe) ? SHORT_VIBES : [vibe, ...SHORT_VIBES]).map(
+                        (item) => (
+                          <SelectItem key={item} value={item}>
+                            {item}
+                          </SelectItem>
+                        ),
+                      )}
                     </SelectContent>
                   </Select>
                 </div>
@@ -1436,8 +1516,8 @@ export function YouTubeShortsView({
                     <p className="rounded-md border border-violet-200/80 bg-violet-50/60 px-3 py-2 text-[11px] text-violet-950">
                       <span className="font-semibold">Same-room background locked:</span> Every clip
                       repeats the exact same room, walls, furniture, lighting, props, and J (left) /
-                      JK (right) positions. For the tightest cut in Google Flow, attach Clip #1&apos;s
-                      last frame as Clip #2&apos;s start frame.
+                      JK (right) positions. For the tightest cut in Google Flow, attach each
+                      clip&apos;s last frame as the next clip&apos;s start frame.
                     </p>
                   )}
 
@@ -1516,7 +1596,7 @@ export function YouTubeShortsView({
               <div>
                 <CardTitle>2. Upload Video (9:16 Short Ratio)</CardTitle>
                 <CardDescription>
-                  Upload one ready vertical Short (1080×1920) or merge 2 Google Flow clips (≤10s each).
+                  Upload one ready vertical Short (1080×1920) or merge {expectedSlots.length > 1 ? expectedSlots.length : '2–6'} Google Flow clips (≤10s each).
                 </CardDescription>
               </div>
               <div className="inline-flex rounded-lg border border-border bg-[#F6F6F9] p-0.5 shrink-0">
@@ -1535,19 +1615,19 @@ export function YouTubeShortsView({
                 <button
                   type="button"
                   disabled={isLockedPublished}
-                  onClick={() => setUploadMode('two-clips')}
+                  onClick={() => setUploadMode('multi-clips')}
                   className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
-                    uploadMode === 'two-clips'
+                    uploadMode === 'multi-clips'
                       ? 'bg-white text-foreground shadow-xs'
                       : 'text-muted-foreground hover:text-foreground'
                   }`}
                 >
-                  2 Clips Merge
+                  Multi-Clip ({Math.min(MAX_SHORT_CLIPS, Math.max(2, multiClipSlots))})
                 </button>
               </div>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className={`grid gap-3 ${uploadMode === 'two-clips' ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'}`}>
+              <div className={`grid gap-3 ${uploadMode === 'multi-clips' ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'}`}>
                 {expectedSlots.map((slot) => {
                   const existing = sourceClips.find((c) => c.slotIndex === slot);
                   const entry = existing ? signedUrls[`scenes/${existing.filename}`] : undefined;
@@ -1646,9 +1726,45 @@ export function YouTubeShortsView({
                 </div>
               )}
 
+              {uploadMode === 'multi-clips' && !isLockedPublished && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-muted-foreground">
+                    {liveSourceClips.length}/{expectedSlots.length} clip slot
+                    {expectedSlots.length === 1 ? '' : 's'} uploaded
+                    {totalSourceSec > 0 ? ` · ${totalSourceSec.toFixed(1)}s total` : ''}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {expectedSlots.length > 2 &&
+                      !sourceClips.some((c) => c.slotIndex === expectedSlots.length - 1) && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 px-2 text-[11px]"
+                          onClick={() => setMultiClipSlots((n) => Math.max(2, n - 1))}
+                        >
+                          Remove Empty Slot
+                        </Button>
+                      )}
+                    {expectedSlots.length < MAX_SHORT_CLIPS && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2.5 text-[11px]"
+                        onClick={() => setMultiClipSlots((n) => Math.min(MAX_SHORT_CLIPS, n + 1))}
+                      >
+                        <Plus className="h-3 w-3" />
+                        Add Clip Slot (Max 6)
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {liveSourceClips.length > 0 && !isLockedPublished && (
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
-                  {uploadMode === 'two-clips' && liveSourceClips.length > 1 && (
+                  {uploadMode === 'multi-clips' && liveSourceClips.length > 1 && (
                     <div className="flex items-center gap-2">
                       <Label className="text-xs whitespace-nowrap">Transition</Label>
                       <Select
@@ -1668,7 +1784,7 @@ export function YouTubeShortsView({
                   )}
 
                   <div className="flex flex-wrap items-center gap-2 ml-auto">
-                    {totalSourceSec > 20.5 && (
+                    {totalSourceSec > MAX_SHORT_SEC + 0.5 && (
                       <Button
                         size="sm"
                         variant="outline"
@@ -1676,10 +1792,10 @@ export function YouTubeShortsView({
                         onClick={() => void handlePrepareVerticalClick(true)}
                       >
                         <Film className="h-3.5 w-3.5" />
-                        Trim to 20s &amp; Export 9:16
+                        Trim to 60s &amp; Export 9:16
                       </Button>
                     )}
-                    {(uploadMode === 'two-clips' ||
+                    {(uploadMode === 'multi-clips' ||
                       !hasLiveRender ||
                       !isVerticalRatio(liveSourceClips[0]?.width, liveSourceClips[0]?.height)) && (
                       <Button
@@ -1782,12 +1898,13 @@ export function YouTubeShortsView({
                 </div>
               )}
 
-              {renderMeta && hasLiveRender && renderMeta.durationSec > 20.5 && (
+              {renderMeta && hasLiveRender && renderMeta.durationSec > MAX_SHORT_SEC + 0.5 && (
                 <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 flex items-start gap-2">
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-700" />
                   <span>
-                    Video is {renderMeta.durationSec.toFixed(1)}s (target max is 20s). You can click{' '}
-                    <strong>Trim to 20s &amp; Export 9:16</strong> on the left or upload as-is (≤60s).
+                    Video is {renderMeta.durationSec.toFixed(1)}s (YouTube Shorts max is 60s). Click{' '}
+                    <strong>Trim to 60s &amp; Export 9:16</strong> on the left so YouTube classifies
+                    it as a Short.
                   </span>
                 </div>
               )}

@@ -204,6 +204,20 @@ export function calculateRecommendedSceneCount(targetDurationSec: number): numbe
   return Math.min(MAX_EPISODE_CLIPS - 5, Math.max(minRequired, Math.round(targetSec / avgSec)));
 }
 
+function buildJjkTamilComedyRule(comedyStyle: string, seedNum = 1): string {
+  const roleRotation =
+    seedNum % 2 === 0
+      ? 'ROLE DYNAMIC THIS TIME: Let JK kick off the plan or get confidently mistaken, while J is unexpectedly clever or turns the tables with the final punchline!'
+      : 'ROLE DYNAMIC THIS TIME: Let J jump into an impulsive/dramatic plan and JK escalate with quick-witted teasing—or let both best friends team up into shared chaos!';
+  return `J & JK TAMIL COMEDY SCRIPTWRITING RULES (MUST FOLLOW):
+- BEST-FRIEND RELATIONSHIP: J & JK are lifelong best friends (NOT a romantic couple). Humour comes from teasing, teamwork, playful arguments, misunderstandings, and mutual loyalty.
+- ALTERNATE TROUBLEMAKERS: ${roleRotation} Never make J always foolish or JK always right.
+- SPEAKABLE CONVERSATIONAL TAMIL (NO FORCED TANGLISH): Write natural, lively spoken Tamil dialogue that voice actors/TTS can deliver effortlessly—avoid stiff textbook Tamil. Default to Tamil words; use English words ONLY when naturally spoken in that setting or for familiar tech/product terms.
+- MIX 2–3 COMEDY STYLES PURPOSEFULLY (for "${comedyStyle}"): Blend Chennai conversational rhythm, village-flavoured warmth (if setting suits, never caricature rural people), cinema-style dramatic pauses/parody (no copying real movies/actors), situational escalation, teasing sarcasm, misunderstanding, visual slapstick, or clear Tamil wordplay—never cram everything at once.
+- 100% ORIGINAL & BROAD YOUTUBE SAFE: Never copy dialogues, catchphrases, or routines from movies, comedians, or existing memes. Keep humour warm, clean, and universally understandable.
+- FOCUS ON J & JK ONLY: Do not add extra speaking characters unless the story premise explicitly calls for them.`;
+}
+
 export async function generateStoryScript(input: ScriptGenerationInput): Promise<GeneratedScriptResult> {
   const provider: AIProvider = input.provider || 'gemini';
   const targetSec = Math.min(360, Math.max(10, Math.round(input.targetDurationSec)));
@@ -232,8 +246,8 @@ export async function generateStoryScript(input: ScriptGenerationInput): Promise
 
   const languageRule =
     input.language === 'Tamil'
-      ? `Write all spoken dialogue, title, opening hook, punchline, cliffhanger, and CTA in lively, natural conversational Tamil (Tamil script with speaker labels "J (Expression):" and "JK (Expression):"). Keep ACTION/FACT/SFX cues crisp and easy for a Tamil/English creator to produce.`
-      : `Write crisp, natural, lively spoken English crafted for animated voice acting (J: ${input.voiceJ}, JK: ${input.voiceJK}).`;
+      ? `Write all spoken dialogue, title, opening hook, punchline, cliffhanger, and CTA in natural, speakable conversational Tamil script (speaker labels "J (Expression):" and "JK (Expression):"). Avoid textbook Tamil and avoid forced Tanglish (use English terms only if natural in context). Keep ACTION/FACT/SFX cues clear and concise.\n${buildJjkTamilComedyRule(input.comedyStyle, epNum)}`
+      : `Write crisp, natural, lively spoken English crafted for animated voice acting (J: ${input.voiceJ}, JK: ${input.voiceJK}). Keep J & JK as playful best friends (not a romantic couple) and alternate who drives the comedy vs lands the final punchline.`;
 
   const categoryRule = isWorldTravel
     ? `ALL-IN-ONE WORLD EXPLORER FORMAT (combine ALL of these in ONE cohesive episode about ONE place — ${location}):
@@ -488,10 +502,10 @@ Your job:
 1. Sharpen J and JK's spoken dialogue so it sounds effortlessly funny, witty, rhythmic, and alive for voice acting (J: ${input.voiceJ}, JK: ${input.voiceJK}).
 2. Preserve EVERY real educational/travel fact, every scene timestamp window, and the target runtime (~${targetSec}s). Keep EVERY single scene strictly <= ${MAX_FLOW_CLIP_SECONDS} seconds (never merge scenes into > ${MAX_FLOW_CLIP_SECONDS}s blocks, and keep each scene's dialogue concise enough to speak naturally inside its <= ${MAX_FLOW_CLIP_SECONDS}s clip!). If any draft scene is longer than ${MAX_FLOW_CLIP_SECONDS}s, rewrite it as consecutive standalone <= ${MAX_FLOW_CLIP_SECONDS}s scenes with matched action & dialogue.
 3. Preserve strict continuity with the previous episode ending and keep the ending cliffhanger bridging cleanly to the next stop.
-4. Keep exact locked character personalities: J = playful, overconfident, expressive; JK = sharp, witty, observant, deadpan timing.
+4. Keep J & JK as recurring best friends (not a romantic couple), alternating who initiates trouble vs who delivers the punchline so neither feels one-note.
 5. ${
     input.language === 'Tamil'
-      ? 'Keep spoken dialogue in natural, snappy conversational Tamil script with clear comedic rhythm.'
+      ? 'Keep spoken dialogue in natural, speakable conversational Tamil script (no stiff formal Tamil, no forced Tanglish—use English words only when natural in context) with snappy comedic rhythm.'
       : 'Keep spoken dialogue in natural, punchy conversational English.'
   }
 ${SCREENPLAY_FORMAT_RULE}`;
@@ -1141,13 +1155,14 @@ export async function generateStoryIdea(
 
   const languageGuidance =
     input.language === 'Tamil'
-      ? 'Write the title in natural, catchy Tamil (optional short English hook word only if natural for Tamil YouTube creators) and write the story idea clearly in natural conversational Tamil script so the script generator can expand it directly.'
-      : 'Write both title and story idea in crisp, natural, punchy English.';
+      ? `Write the title and story idea in natural, lively conversational Tamil script (avoid stiff textbook Tamil and avoid forced Tanglish—use English words only when natural in context).
+${buildJjkTamilComedyRule(input.comedyStyle, Math.floor(Math.random() * 10) + epNum)}`
+      : 'Write both title and story idea in crisp, natural, punchy English. Keep J & JK as best friends (never romantic) and vary who kicks off the comedic mess vs who lands the twist.';
 
   const systemInstruction = `You are the head story developer for the 2D cartoon YouTube channel "J & JK" (@J-and-JK).
-Characters (preserve personalities & original locked appearances):
-- J (Boy): Playful, overconfident, enthusiastic vlogger, gets swept into funny travel mishaps.
-- JK (Girl): Sharp, witty, observant fact-checker, deadpan comedic timing, always sees the twist coming.
+Characters (preserve locked appearances and best-friend dynamic):
+- J (Boy): Best friend—can be overconfident, impulsive, literal-minded, dramatic, easily confused, or unexpectedly clever depending on the story.
+- JK (Girl): Best friend—can be practical, quick-witted, mischievous, dramatic, curious, or confidently mistaken depending on the story.
 ${categoryGuidance}
 ${languageGuidance}
 ${
@@ -1158,25 +1173,34 @@ ${
       : ''
 }`;
 
-  const prompt = `Invent ONE completely fresh, original cartoon episode concept and return JSON:
+  const isWorldTravelIdea =
+    input.category === 'World Explorer Comedy' ||
+    input.comedyStyle.toLowerCase().includes('all-in-one') ||
+    input.comedyStyle.toLowerCase().includes('travel');
+
+  const prompt = `Invent ONE completely fresh, original cartoon story concept and return JSON:
 {
-  "title": "Short catchy episode title (max 110 chars)",
-  "idea": "3-5 sentences covering how it picks up from the last episode (or launches the trip), the funny travel/comedy adventure, 2-3 real verified facts, the unexpected twist, punchline, and how they leave for the next destination.",
+  "title": "Short catchy story title (max 110 chars)",
+  "idea": "${
+    isWorldTravelIdea
+      ? '3-5 sentences covering how it picks up from the last episode (or launches the trip), the funny travel/comedy adventure, 2-3 real verified facts, the unexpected twist, punchline, and how they leave for the next destination.'
+      : '3-5 sentences covering the clear setup in an everyday or village setting, funny escalation between best friends J and JK, an unexpected twist/reversal, and a strong satisfying final punchline.'
+  }",
   "location": "${location}",
-  "nextDestination": "Single logical next world travel destination for Episode ${epNum + 1}"
+  "nextDestination": "${isWorldTravelIdea ? `Single logical next world travel destination for Episode ${epNum + 1}` : ''}"
 }
 
 Brief:
 - Episode #: ${epNum}
-- Featured Single Place: ${location}
+- Setting / Place: ${location}
 - Category: ${input.category}
 - Language: ${input.language}
 - Cast: ${castText}
 - Target Audience: ${input.targetAudience}
 - Target Duration: ${input.targetDurationSec} seconds (${durationLabel})
 - Combined Tone / Style: ${input.comedyStyle}
-${prevEnding ? `- Previous Episode Ending: ${prevEnding}` : ''}
-${input.topicHint?.trim() ? `- Optional Topic Hint: ${input.topicHint.trim()}` : '- Topic: Surprise me with a fresh, memorable adventure & hilarious vlog premise.'}
+${prevEnding && isWorldTravelIdea ? `- Previous Episode Ending: ${prevEnding}` : ''}
+${input.topicHint?.trim() ? `- Optional Topic Hint: ${input.topicHint.trim()}` : '- Topic: Surprise me with a fresh, memorable, hilarious premise.'}
 ${avoidList.length > 0 ? `- Avoid repeating these existing titles: ${avoidList.join(' | ')}` : ''}
 - Freshness seed: ${Date.now()}-${Math.floor(Math.random() * 10000)}`;
 

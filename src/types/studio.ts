@@ -5,6 +5,7 @@ export const ASSET_DUO_SHEET =
   '/assets/aistudio/Gemini_Generated_Image_bvsnbybvsnbybvsn_-_Copy_c441f9ce.png';
 export const ASSET_J_SHEET = '/assets/aistudio/J__2__1e188ffb.png';
 export const ASSET_JK_SHEET = '/assets/aistudio/JK__2__49b9e01b.png';
+export const ASSET_MEME_REFERENCE = '/assets/aistudio/image_39d11d3b.png';
 
 export const MAX_FLOW_CLIP_SECONDS = 10;
 export const MAX_EPISODE_CLIPS = 60;
@@ -19,6 +20,7 @@ export const MANDATORY_PROMPT_HEADER = [
 export type NavSection =
   | 'studio'
   | 'shorts'
+  | 'memes'
   | 'script-scenes'
   | 'video-editor'
   | 'metadata'
@@ -143,6 +145,10 @@ export const ALL_IN_ONE_TRAVEL_STYLE =
 
 export const COMEDY_STYLES = [
   ALL_IN_ONE_TRAVEL_STYLE,
+  'Chennai Conversational Comedy',
+  'Village-Flavoured Comedy',
+  'Cinema-Style Parody & Exaggeration',
+  'Situational Misunderstanding & Wordplay',
   'Relatable Everyday Banter',
   'Unexpected Twist Punchline',
   'Dry Wit & Deadpan',
@@ -215,7 +221,7 @@ export const COMMON_TIMEZONES = [
   'UTC',
 ];
 
-export const DURATION_OPTIONS = [240, 270, 300, 180, 40, 30];
+export const DURATION_OPTIONS = [240, 180, 120, 270, 300, 40, 30];
 
 export const STATUS_META: Record<
   StoryStatus,
@@ -578,3 +584,84 @@ export interface YouTubeShortDoc {
   createdAt?: unknown;
   updatedAt?: unknown;
 }
+
+// ---------- J & JK 6-Panel Funny Meme Generator ----------
+
+export type MemePose = 'front' | 'left' | 'right' | 'walking' | 'talking' | 'running';
+export type MemeExpression = 'normal' | 'smile' | 'laughing' | 'angry' | 'cry' | 'sad' | 'abnormal';
+export type MemePastelBg = 'white' | 'mint' | 'cream' | 'sky' | 'blush' | 'lavender' | 'sunbeam';
+export type MemeStoryLength = 'auto' | 'short' | 'medium' | 'long';
+export type MemeBubbleStyle = 'speech' | 'shout' | 'whisper';
+export type MemeSpeaker = 'J' | 'JK' | 'BOTH' | 'NONE';
+export type MemePropType =
+  | 'none'
+  | 'phone'
+  | 'wifi_off'
+  | 'wifi_on'
+  | 'coffee'
+  | 'snack'
+  | 'remote'
+  | 'alarm'
+  | 'laptop'
+  | 'laptop_99'
+  | 'laptop_stuck'
+  | 'laptop_failed'
+  | 'router_plug'
+  | 'bill'
+  | 'controller'
+  | 'headphones'
+  | (string & {});
+
+export interface MemePanelSpec {
+  panelNumber: number;
+  storyBeat: string;
+  visualAction?: string;
+  pastelBg: MemePastelBg;
+  jPresent: boolean;
+  jPose: MemePose;
+  jExpression: MemeExpression;
+  jkPresent: boolean;
+  jkPose: MemePose;
+  jkExpression: MemeExpression;
+  speaker: MemeSpeaker;
+  dialogue: string;
+  bubbleStyle: MemeBubbleStyle;
+  sfxMarks: string[];
+  propType: MemePropType;
+  actionCaption: string;
+}
+
+export type MemeComicStatus = 'draft' | 'ready' | 'posted';
+
+export interface MemeComicDoc {
+  id: string;
+  ownerId: string;
+  title: string;
+  topic?: string;
+  category: string;
+  punchlineSummary?: string;
+  panelsJson: string;
+  communityCaption?: string;
+  hashtags?: string[];
+  masterImagePrompt?: string;
+  status: MemeComicStatus;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export const MEME_CATEGORIES = [
+  'Random Comedy (Surprise Me)',
+  'Everyday Relatable',
+  'Cooking & Kitchen Disasters',
+  'Food, Snacks & Delivery',
+  'Fitness, Gym & Diet Logic',
+  'Travel, Airport & Road Trips',
+  'Shopping & Budget Logic',
+  'Sleep & Morning Struggles',
+  'Work, Study & Meetings',
+  'Friend & Sibling Logic',
+  'Expectation vs Reality',
+  'Pets, Weather & Bad Luck',
+  'Tech & Wi-Fi Fails',
+] as const;
+
