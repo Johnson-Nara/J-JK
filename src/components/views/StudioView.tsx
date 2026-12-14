@@ -22,7 +22,6 @@ import {
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Checkbox } from '@/components/ui/controls';
 import {
   Dialog,
   DialogContent,
@@ -41,6 +40,7 @@ import {
 } from '@/components/ui/select';
 import { AudioSamplePlayer, type RenderedAudioSample } from '@/components/AudioSamplePlayer';
 import { CharacterLightbox } from '@/components/CharacterLightbox';
+import { CharacterCastSelector } from '@/components/studio/CharacterCastSelector';
 import { StatusText } from '@/components/StatusText';
 import { apiGenerateStoryIdea, apiSynthesizeVoicePreview, unlockAudioContext } from '@/lib/api';
 import { formatDurationLabel, formatTimestamp } from '@/lib/utils';
@@ -62,6 +62,8 @@ import {
   TARGET_AUDIENCES,
   WORLD_JOURNEY_STOPS,
   type AIProvider,
+  type CharacterDoc,
+  type CharacterSelectionMode,
   type ProviderStatusMap,
   type StoryCategory,
   type StoryDoc,
@@ -72,6 +74,7 @@ import {
 
 interface StudioViewProps {
   profile: UserProfileDoc;
+  characters?: CharacterDoc[];
   stories: StoryDoc[];
   activeStoryId: string | null;
   ytStatus: YouTubeStatusResponse | null;
@@ -107,6 +110,7 @@ interface StudioViewProps {
 
 export function StudioView({
   profile,
+  characters = [],
   stories,
   activeStoryId,
   ytStatus,
@@ -178,6 +182,7 @@ export function StudioView({
     worldStories[0]?.endingSummary || '',
   );
   const [nextDestination, setNextDestination] = useState<string>('');
+  const [castMode, setCastMode] = useState<CharacterSelectionMode>('main');
   const [selectedChars, setSelectedChars] = useState<string[]>(['J', 'JK']);
   const [voiceJ, setVoiceJ] = useState(
     language === 'Tamil'
@@ -267,19 +272,6 @@ export function StudioView({
     }
   };
 
-  const toggleCharacter = (code: string) => {
-    setSelectedChars((prev) => {
-      if (prev.includes(code)) {
-        if (prev.length === 1) {
-          toast.error('Select at least one character for your story.');
-          return prev;
-        }
-        return prev.filter((c) => c !== code);
-      }
-      return [...prev, code];
-    });
-  };
-
   const handleAutoGenerateIdea = async (
     topicHint?: string,
   ): Promise<{ title: string; idea: string; nextDestination?: string } | null> => {
@@ -298,6 +290,22 @@ export function StudioView({
         targetDurationSec,
         comedyStyle,
         characters: selectedChars,
+        characterProfiles: characters.map((c) => ({
+          code: c.code,
+          name: c.name,
+          category: c.category,
+          role: c.role,
+          relationship: c.relationship,
+          personality: c.personality,
+          comedyStyle: c.comedyStyle,
+          catchphrase: c.catchphrase,
+          visualTraits: c.visualTraits,
+          englishVoice: c.englishVoice,
+          tamilVoice: c.tamilVoice,
+          referenceImageUrl: c.referenceImageUrl,
+          poseSheetUrl: c.poseSheetUrl,
+          enabled: c.enabled,
+        })),
         previousTitles: avoid,
         topicHint: topicHint?.trim() || undefined,
         provider: scriptModel,
@@ -1170,22 +1178,14 @@ export function StudioView({
               </div>
             </div>
 
-            {/* Character Selection Checkboxes */}
-            <div className="border-t border-border pt-4 flex flex-wrap items-center gap-6">
-              <span className="text-xs font-medium text-foreground">Cast in episode:</span>
-              {ORIGINAL_CHARACTERS.map((char) => (
-                <label
-                  key={char.code}
-                  className="inline-flex items-center gap-2 text-sm text-foreground cursor-pointer"
-                >
-                  <Checkbox
-                    checked={selectedChars.includes(char.code)}
-                    onCheckedChange={() => toggleCharacter(char.code)}
-                  />
-                  <span>{char.name}</span>
-                </label>
-              ))}
-            </div>
+            {/* 6-Mode Character Cast Selection System */}
+            <CharacterCastSelector
+              characters={characters}
+              mode={castMode}
+              selectedCodes={selectedChars}
+              onModeChange={setCastMode}
+              onSelectedCodesChange={setSelectedChars}
+            />
 
             <div className="pt-2 flex flex-wrap items-center gap-3">
               <Button
@@ -1223,19 +1223,33 @@ export function StudioView({
               clothing, colors, and proportions are never redesigned.
             </CardDescription>
           </CardHeader>
-          <CardContent className="space-y-5">
-            {ORIGINAL_CHARACTERS.map((char, idx) => (
+          <CardContent className="space-y-4 max-h-[680px] overflow-y-auto pr-2">
+            {ORIGINAL_CHARACTERS.map((char, idx) => {
+              const saved = characters.find((c) => c.code === char.code);
+              const sheetUrl = saved?.referenceImageUrl || char.sheetUrl;
+              const displayVoice =
+                char.code === 'J'
+                  ? voiceJ
+                  : char.code === 'JK'
+                    ? voiceJK
+                    : language === 'Tamil'
+                      ? saved?.tamilVoice || char.defaultTamilVoice
+                      : saved?.englishVoice || char.defaultEnglishVoice;
+              return (
               <div
                 key={char.code}
-                className={idx > 0 ? 'border-t border-border pt-5' : ''}
+                className={idx > 0 ? 'border-t border-border pt-4' : ''}
               >
                 <div className="flex items-center justify-between gap-2 mb-2">
                   <div>
                     <h4 className="font-display text-sm font-semibold text-foreground">
-                      {char.name}
+                      {saved?.name || char.name}{' '}
+                      <span className="text-[10px] font-normal text-muted-foreground">
+                        ({char.category})
+                      </span>
                     </h4>
                     <p className="text-xs text-muted-foreground">
-                      Voice: <span className="font-mono text-foreground">{char.code === 'J' ? voiceJ : voiceJK}</span>
+                      Voice: <span className="font-mono text-foreground">{displayVoice}</span>
                     </p>
                   </div>
                   <Button
@@ -1243,10 +1257,10 @@ export function StudioView({
                     size="sm"
                     onClick={() =>
                       setLightbox({
-                        title: `${char.name} — Original Model Sheet`,
-                        subtitle: 'Full body turnaround, 7 facial reactions, and action poses.',
-                        imageUrl: char.sheetUrl,
-                        traits: char.visualTraits,
+                        title: `${saved?.name || char.name} — Original Model Sheet`,
+                        subtitle: saved?.relationship || char.relationship,
+                        imageUrl: sheetUrl,
+                        traits: saved?.visualTraits || char.visualTraits,
                         swatches: char.swatches,
                       })
                     }
@@ -1259,23 +1273,23 @@ export function StudioView({
                   type="button"
                   onClick={() =>
                     setLightbox({
-                      title: `${char.name} — Original Model Sheet`,
-                      subtitle: 'Full body turnaround, 7 facial reactions, and action poses.',
-                      imageUrl: char.sheetUrl,
-                      traits: char.visualTraits,
+                      title: `${saved?.name || char.name} — Original Model Sheet`,
+                      subtitle: saved?.relationship || char.relationship,
+                      imageUrl: sheetUrl,
+                      traits: saved?.visualTraits || char.visualTraits,
                       swatches: char.swatches,
                     })
                   }
                   className="block w-full overflow-hidden rounded-lg border border-border bg-[#F8F8FA] hover:opacity-95 transition-opacity cursor-pointer"
                 >
                   <img
-                    src={char.sheetUrl}
-                    alt={`${char.name} character pose template and expressions sheet`}
+                    src={sheetUrl}
+                    alt={`${saved?.name || char.name} character pose template and expressions sheet`}
                     referrerPolicy="no-referrer"
-                    className="w-full h-40 object-cover object-top"
+                    className="w-full h-36 object-contain bg-white p-1"
                   />
                 </button>
-                <div className="mt-2.5 flex flex-wrap items-center gap-3">
+                <div className="mt-2 flex flex-wrap items-center gap-3">
                   {char.swatches.map((sw) => (
                     <span
                       key={sw.label}
@@ -1290,7 +1304,8 @@ export function StudioView({
                   ))}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </CardContent>
         </Card>
       </div>

@@ -15,6 +15,17 @@ import {
   parseLooseJson,
   type AIProvider,
 } from './providers.ts';
+import {
+  buildCharacterPromptBlock,
+  buildVoicesSummary,
+  getCanonicalCharacter,
+  resolveCastProfiles,
+  type ServerCharacterProfile,
+} from './characters.ts';
+import {
+  checkAndRepairPlainScriptContinuity,
+  loadSceneContinuitySkill,
+} from './continuity.ts';
 
 export const MAX_FLOW_CLIP_SECONDS = 10;
 export const MAX_EPISODE_CLIPS = 60;
@@ -143,6 +154,7 @@ export interface ScriptGenerationInput {
   targetDurationSec: number;
   comedyStyle: string;
   characters: string[];
+  characterProfiles?: Partial<ServerCharacterProfile>[];
   voiceJ: string;
   voiceJK: string;
   provider?: AIProvider;
@@ -244,10 +256,24 @@ export async function generateStoryScript(input: ScriptGenerationInput): Promise
     input.comedyStyle.toLowerCase().includes('all-in-one') ||
     input.comedyStyle.toLowerCase().includes('travel');
 
+  const resolvedCast = resolveCastProfiles({
+    selectedCodes: input.characters,
+    characterProfiles: input.characterProfiles,
+    language: input.language,
+    voiceJ: input.voiceJ,
+    voiceJK: input.voiceJK,
+  });
+  const castNames = resolvedCast.map((c) => c.name);
+  const castBlock = buildCharacterPromptBlock(resolvedCast, input.language, {
+    includeVisuals: true,
+    includeCatchphrases: true,
+  });
+  const voicesSummary = buildVoicesSummary(resolvedCast, input.language);
+
   const languageRule =
     input.language === 'Tamil'
-      ? `Write all spoken dialogue, title, opening hook, punchline, cliffhanger, and CTA in natural, speakable conversational Tamil script (speaker labels "J (Expression):" and "JK (Expression):"). Avoid textbook Tamil and avoid forced Tanglish (use English terms only if natural in context). Keep ACTION/FACT/SFX cues clear and concise.\n${buildJjkTamilComedyRule(input.comedyStyle, epNum)}`
-      : `Write crisp, natural, lively spoken English crafted for animated voice acting (J: ${input.voiceJ}, JK: ${input.voiceJK}). Keep J & JK as playful best friends (not a romantic couple) and alternate who drives the comedy vs lands the final punchline.`;
+      ? `Write all spoken dialogue, title, opening hook, punchline, cliffhanger, and CTA in natural, speakable conversational Tamil script (speaker labels matching ONLY the active cast: ${castNames.map((n) => `"${n} (Expression):"`).join(', ')}). Avoid textbook Tamil and avoid forced Tanglish (use English terms only if natural in context). Keep ACTION/FACT/SFX cues clear and concise.\n${buildJjkTamilComedyRule(input.comedyStyle, epNum)}`
+      : `Write crisp, natural, lively spoken English crafted for animated voice acting (${voicesSummary}). Keep J & JK as playful best friends (not a romantic couple) and alternate who drives the comedy vs lands the final punchline.`;
 
   const categoryRule = isWorldTravel
     ? `ALL-IN-ONE WORLD EXPLORER FORMAT (combine ALL of these in ONE cohesive episode about ONE place — ${location}):
@@ -322,14 +348,13 @@ Episode Brief:
 - Target Audience: ${input.targetAudience}
 - Target Duration: ${targetSec} seconds (${targetMinsLabel})
 - Combined Tone / Style: ${input.comedyStyle}
-- Characters Included: ${input.characters.join(', ')}
-- Locked Voices: J (${input.voiceJ}), JK (${input.voiceJK})
+- Characters Included (STRICTLY ONLY THESE): ${castNames.join(', ')}
+- Locked Voices: ${voicesSummary}
 ${prevEnding ? `- Previous Episode Ending (CONTINUE DIRECTLY FROM THIS): ${prevEnding}` : '- Previous Episode Ending: None (Series premiere starting in India — Tamil Nadu)'}
 ${plannedNext ? `- Planned Next Episode Destination: ${plannedNext}` : ''}
 
-Character references (preserve strictly):
-${LOCKED_CHARACTER_SPECS.J}
-${LOCKED_CHARACTER_SPECS.JK}`;
+Character Profiles, Relationships, Catchphrases & Locked Visual References (preserve strictly; NEVER introduce unselected characters):
+${castBlock}`;
 
   let parsed: Partial<GeneratedScriptResult> | null = null;
   let actualProvider: AIProvider = provider;
@@ -431,17 +456,32 @@ ${LOCKED_CHARACTER_SPECS.JK}`;
     parsed = parseLooseJson<Partial<GeneratedScriptResult>>(rawText, 'Gemini', 'script');
   }
 
+  const draftTitle = String(parsed.title || input.title).trim().slice(0, 160);
+  const draftScript = normalizeScriptNewlines(String(parsed.fullScript || '')).slice(0, 45000);
+  const draftEnding = String(parsed.endingPunchline || '').trim().slice(0, 1500);
+  const draftVisuals = String(parsed.visualActions || '').trim().slice(0, 8000);
+
+  // Mandatory Scene Continuity Engine validation & minimal repair
+  const continuity = await checkAndRepairPlainScriptContinuity({
+    title: draftTitle,
+    language: input.language,
+    fullScript: draftScript,
+    endingPunchline: draftEnding,
+    visualActions: draftVisuals,
+    provider: actualProvider,
+  }).catch(() => null);
+
   return {
-    title: String(parsed.title || input.title).trim().slice(0, 160),
+    title: draftTitle,
     hookFormula: String(parsed.hookFormula || 'Travel Vlog Hook').trim().slice(0, 120),
     openingHook: String(parsed.openingHook || '').trim().slice(0, 1000),
     introduction: String(parsed.introduction || '').trim().slice(0, 2000),
-    fullScript: normalizeScriptNewlines(String(parsed.fullScript || '')).slice(0, 45000),
+    fullScript: normalizeScriptNewlines(continuity?.fullScript || draftScript).slice(0, 45000),
     comedyBeats: String(parsed.comedyBeats || '').trim().slice(0, 8000),
-    visualActions: String(parsed.visualActions || '').trim().slice(0, 8000),
+    visualActions: draftVisuals,
     realFacts: String(parsed.realFacts || '').trim().slice(0, 6000),
-    endingPunchline: String(parsed.endingPunchline || '').trim().slice(0, 1500),
-    endingCliffhanger: String(parsed.endingCliffhanger || parsed.endingPunchline || '')
+    endingPunchline: (continuity?.endingPunchline || draftEnding).slice(0, 1500),
+    endingCliffhanger: String(parsed.endingCliffhanger || continuity?.endingPunchline || draftEnding)
       .trim()
       .slice(0, 1500),
     nextDestination: String(parsed.nextDestination || plannedNext || '').trim().slice(0, 160),
@@ -463,6 +503,8 @@ export interface PolishDialogueInput {
   previousEpisodeEnding?: string;
   voiceJ: string;
   voiceJK: string;
+  characters?: string[];
+  characterProfiles?: Partial<ServerCharacterProfile>[];
   polishNote?: string;
   draft: {
     title: string;
@@ -497,12 +539,22 @@ export async function polishScriptDialogue(
   const provider: AIProvider = input.provider || 'gemini';
   const targetSec = Math.min(360, Math.max(10, Math.round(input.targetDurationSec)));
 
+  const polishCast = resolveCastProfiles({
+    selectedCodes: input.characters,
+    characterProfiles: input.characterProfiles,
+    language: input.language,
+    voiceJ: input.voiceJ,
+    voiceJK: input.voiceJK,
+  });
+  const polishCastNames = polishCast.map((c) => c.name);
+  const polishVoices = buildVoicesSummary(polishCast, input.language);
+
   const systemInstruction = `You are a master animation comedy dialogue doctor polishing a script for YouTube channel "J & JK" (@J-and-JK).
 Your job:
-1. Sharpen J and JK's spoken dialogue so it sounds effortlessly funny, witty, rhythmic, and alive for voice acting (J: ${input.voiceJ}, JK: ${input.voiceJK}).
+1. Sharpen dialogue for ONLY the active cast (${polishCastNames.join(', ')}) so every character sounds distinct, funny, witty, rhythmic, and alive for voice acting (${polishVoices}).
 2. Preserve EVERY real educational/travel fact, every scene timestamp window, and the target runtime (~${targetSec}s). Keep EVERY single scene strictly <= ${MAX_FLOW_CLIP_SECONDS} seconds (never merge scenes into > ${MAX_FLOW_CLIP_SECONDS}s blocks, and keep each scene's dialogue concise enough to speak naturally inside its <= ${MAX_FLOW_CLIP_SECONDS}s clip!). If any draft scene is longer than ${MAX_FLOW_CLIP_SECONDS}s, rewrite it as consecutive standalone <= ${MAX_FLOW_CLIP_SECONDS}s scenes with matched action & dialogue.
 3. Preserve strict continuity with the previous episode ending and keep the ending cliffhanger bridging cleanly to the next stop.
-4. Keep J & JK as recurring best friends (not a romantic couple), alternating who initiates trouble vs who delivers the punchline so neither feels one-note.
+4. Keep J & JK as recurring best friends (not a romantic couple), alternating who initiates trouble vs who delivers the punchline. Keep Priyanka and Senior Crush strictly separate if both appear. Do NOT add unselected characters.
 5. ${
     input.language === 'Tamil'
       ? 'Keep spoken dialogue in natural, speakable conversational Tamil script (no stiff formal Tamil, no forced Tanglish—use English words only when natural in context) with snappy comedic rhythm.'
@@ -627,15 +679,28 @@ Call To Action: ${input.draft.callToAction}`;
     );
   }
 
+  const polishedScript = normalizeScriptNewlines(String(parsed.fullScript || input.draft.fullScript)).slice(
+    0,
+    45000,
+  );
+  const polishedEnding = String(parsed.endingPunchline || input.draft.endingPunchline)
+    .trim()
+    .slice(0, 1500);
+
+  // Mandatory continuity check after comedy/dialogue rewrite
+  const continuity = await checkAndRepairPlainScriptContinuity({
+    title: input.draft.title,
+    language: input.language,
+    fullScript: polishedScript,
+    endingPunchline: polishedEnding,
+    visualActions: input.draft.visualActions,
+    provider: actualProvider,
+  }).catch(() => null);
+
   return {
     openingHook: String(parsed.openingHook || input.draft.openingHook).trim().slice(0, 1000),
-    fullScript: normalizeScriptNewlines(String(parsed.fullScript || input.draft.fullScript)).slice(
-      0,
-      45000,
-    ),
-    endingPunchline: String(parsed.endingPunchline || input.draft.endingPunchline)
-      .trim()
-      .slice(0, 1500),
+    fullScript: normalizeScriptNewlines(continuity?.fullScript || polishedScript).slice(0, 45000),
+    endingPunchline: (continuity?.endingPunchline || polishedEnding).slice(0, 1500),
     endingCliffhanger: String(parsed.endingCliffhanger || input.draft.endingCliffhanger || '')
       .trim()
       .slice(0, 1500),
@@ -655,6 +720,7 @@ export interface ScenePromptInput {
   targetDurationSec: number;
   comedyStyle: string;
   characters: string[];
+  characterProfiles?: Partial<ServerCharacterProfile>[];
   voiceJ: string;
   voiceJK: string;
   approvedScript: {
@@ -761,18 +827,31 @@ export function enforceMandatoryPromptHeader(
   const durationLine = `Clip duration: ${safeSec} seconds (Google Flow max ${MAX_FLOW_CLIP_SECONDS}s per generated clip).`;
   const hasDurationRuleLine = /google flow max 10s per generated clip/i.test(normalized);
 
-  const voiceLine =
-    language === 'English'
-      ? `Voice consistency: J uses ${voiceJ} voice; JK uses ${voiceJK} voice.`
-      : `Voice consistency (Tamil): J uses ${voiceJ} preset; JK uses ${voiceJK} preset.`;
-
+  const voiceParts: string[] = [];
   const charBlock: string[] = [];
-  if (characters.some((c) => c === 'J' || c.toLowerCase().startsWith('j '))) {
-    charBlock.push(LOCKED_CHARACTER_SPECS.J);
+  for (const ch of characters) {
+    const profile = getCanonicalCharacter(ch);
+    if (profile) {
+      charBlock.push(profile.visualTraits);
+      const voice =
+        profile.code === 'J'
+          ? voiceJ
+          : profile.code === 'JK'
+            ? voiceJK
+            : language === 'Tamil'
+              ? profile.tamilVoice
+              : profile.englishVoice;
+      voiceParts.push(`${profile.name}: ${voice}`);
+    }
   }
-  if (characters.some((c) => c === 'JK' || c.toLowerCase().includes('jk'))) {
-    charBlock.push(LOCKED_CHARACTER_SPECS.JK);
-  }
+  const voiceLine =
+    voiceParts.length > 0
+      ? language === 'English'
+        ? `Voice consistency: ${voiceParts.join('; ')}.`
+        : `Voice consistency (Tamil): ${voiceParts.join('; ')}.`
+      : language === 'English'
+        ? `Voice consistency: J uses ${voiceJ} voice; JK uses ${voiceJK} voice.`
+        : `Voice consistency (Tamil): J uses ${voiceJ} preset; JK uses ${voiceJK} preset.`;
 
   if (hasHeader) {
     if (hasDurationRuleLine || durationSec === undefined) {
@@ -805,23 +884,40 @@ export async function generateScenePrompts(input: ScenePromptInput): Promise<Gen
   const maxClipSec = MAX_FLOW_CLIP_SECONDS;
   const recommendedScenes = calculateRecommendedSceneCount(totalSec);
 
+  const sceneCast = resolveCastProfiles({
+    selectedCodes: input.characters,
+    characterProfiles: input.characterProfiles,
+    language: input.language,
+    voiceJ: input.voiceJ,
+    voiceJK: input.voiceJK,
+  });
+  const sceneCastNames = sceneCast.map((c) => c.name);
+  const sceneCastBlock = buildCharacterPromptBlock(sceneCast, input.language, {
+    includeVisuals: true,
+    includeCatchphrases: false,
+  });
+  const sceneVoicesSummary = buildVoicesSummary(sceneCast, input.language);
+
   const systemInstruction = `You are a senior 2D cartoon animation director creating precise Google Flow video generation prompts for "J & JK Creators".
 CRITICAL GOOGLE FLOW PRODUCTION RULES:
 1. HARD 10-SECOND LIMIT PER SCENE CLIP: Google Flow generates a MAXIMUM of ${MAX_FLOW_CLIP_SECONDS} seconds per clip. Every single item in your JSON array MUST be ONE complete, self-contained Google Flow scene with durationSec strictly between ${minClipSec} and ${maxClipSec} seconds (NEVER > ${MAX_FLOW_CLIP_SECONDS}).
 2. NEVER write a single "videoPrompt" requesting more than ${MAX_FLOW_CLIP_SECONDS} seconds (no "12s", "15 seconds", "20-second clip", "30s scene", etc.).
 3. 1-TO-1 MATCH WITH SCRIPT SCENES (AUDIO + CHARACTER SYNC): Convert each scene from the approved script into its own complete <=${MAX_FLOW_CLIP_SECONDS}s prompt where the character pose, expression, lip-sync, and short spoken dialogue belong together naturally. If a legacy script happens to have a scene longer than ${MAX_FLOW_CLIP_SECONDS}s, author fresh, separate, standalone <=${MAX_FLOW_CLIP_SECONDS}s scenes (each with its own clear action and matching short dialogue — never mid-sentence cuts!) so you reach ~${recommendedScenes} total scenes covering ~${totalSec}s.
-4. Preserve 100% character consistency for J and JK. NEVER alter their face, hair, clothing, colors, accessories, or body proportions.
+4. Preserve 100% character consistency for ONLY the selected cast (${sceneCastNames.join(', ')}). NEVER alter any character's face, hair, clothing, colors, accessories, or body proportions. NEVER include unselected characters.
 5. Every scene's "videoPrompt" MUST begin with these EXACT 4 lines verbatim:
 ${MANDATORY_PROMPT_HEADER}
-6. Immediately after those 4 lines, write: "Clip duration: <durationSec> seconds (Google Flow max 10s per generated clip)." followed by concise, production-ready details (16:9 clean 2D flat-shaded cartoon animation style, exact character lock for whichever of J/JK appears, setting/background, camera framing & movement, step-by-step character pose/expression matching the spoken dialogue, exact spoken dialogue for ONLY this <=10s scene with lip-sync & voice preset, and sound effects/lighting). Keep each "videoPrompt" crisp (~400–800 chars) so all scenes stay complete.
-7. Keep each scene's spoken dialogue short enough to speak naturally inside its <=${MAX_FLOW_CLIP_SECONDS}s durationSec (${input.language === 'Tamil' ? 'natural Tamil script dialogue' : 'natural English dialogue'}).`;
+6. Immediately after those 4 lines, write: "Clip duration: <durationSec> seconds (Google Flow max 10s per generated clip)." followed by concise, production-ready details (16:9 clean 2D flat-shaded cartoon animation style, exact character lock for whichever selected cast members appear, setting/background, camera framing & movement, step-by-step character pose/expression matching the spoken dialogue, exact spoken dialogue for ONLY this <=10s scene with lip-sync & voice preset, and sound effects/lighting). Keep each "videoPrompt" crisp (~400–800 chars) so all scenes stay complete.
+7. Keep each scene's spoken dialogue short enough to speak naturally inside its <=${MAX_FLOW_CLIP_SECONDS}s durationSec (${input.language === 'Tamil' ? 'natural Tamil script dialogue' : 'natural English dialogue'}).
+8. STRICT SCENE CONTINUITY: Track every character's indoor/outdoor position, held props, clothing condition (wet stays wet until changed), door/window status, and weather across clips. Never teleport characters or write indoor dialogue assuming they are outdoors.
+${loadSceneContinuitySkill().slice(0, 1800)}`;
 
   const prompt = `Approved Script to convert into ~${recommendedScenes} standalone Google Flow scene prompts (total ~${totalSec}s; STRICT MAXIMUM ${MAX_FLOW_CLIP_SECONDS} SECONDS PER SCENE — add more standalone scenes instead of any scene > ${MAX_FLOW_CLIP_SECONDS}s):
 Title: ${input.approvedScript.title}
 Category: ${input.category}
 Language: ${input.language}
 Comedy Style: ${input.comedyStyle}
-Voice Presets: J = ${input.voiceJ}, JK = ${input.voiceJK}
+Allowed Cast (EXPLICITLY list only appearing characters in each scene's "characters" array): ${sceneCastNames.join(', ')}
+Voice Presets: ${sceneVoicesSummary}
 Opening Hook: ${input.approvedScript.openingHook}
 Introduction: ${input.approvedScript.introduction}
 Full Script:
@@ -831,9 +927,8 @@ Visual Actions: ${input.approvedScript.visualActions}
 Ending Punchline: ${input.approvedScript.endingPunchline}
 CTA: ${input.approvedScript.callToAction}
 
-Locked Character Visual References:
-${LOCKED_CHARACTER_SPECS.J}
-${LOCKED_CHARACTER_SPECS.JK}`;
+Locked Character Visual References (preserve strictly; keep Priyanka and Senior Crush separate if both are selected):
+${sceneCastBlock}`;
 
   const response = await withRetry(() =>
     ai.models.generateContent({
@@ -1110,6 +1205,7 @@ export interface GenerateStoryIdeaInput {
   targetDurationSec: number;
   comedyStyle: string;
   characters: string[];
+  characterProfiles?: Partial<ServerCharacterProfile>[];
   previousTitles?: string[];
   topicHint?: string;
   provider?: AIProvider;
@@ -1133,7 +1229,6 @@ export async function generateStoryIdea(
 ): Promise<GeneratedStoryIdeaResult> {
   const provider: AIProvider = input.provider || 'gemini';
   const avoidList = (input.previousTitles || []).filter(Boolean).slice(0, 15);
-  const castText = input.characters.length > 0 ? input.characters.join(' and ') : 'J and JK';
   const epNum = input.episodeNumber && input.episodeNumber >= 1 ? Math.round(input.episodeNumber) : 1;
   const location = (input.location || '').trim() || 'India — Tamil Nadu (Chennai & Mahabalipuram)';
   const prevEnding = (input.previousEpisodeEnding || '').trim();
@@ -1159,10 +1254,20 @@ export async function generateStoryIdea(
 ${buildJjkTamilComedyRule(input.comedyStyle, Math.floor(Math.random() * 10) + epNum)}`
       : 'Write both title and story idea in crisp, natural, punchy English. Keep J & JK as best friends (never romantic) and vary who kicks off the comedic mess vs who lands the twist.';
 
+  const ideaCast = resolveCastProfiles({
+    selectedCodes: input.characters,
+    characterProfiles: input.characterProfiles,
+    language: input.language,
+  });
+  const ideaCastNames = ideaCast.map((c) => c.name);
+  const ideaCastBlock = buildCharacterPromptBlock(ideaCast, input.language, {
+    includeVisuals: false,
+    includeCatchphrases: true,
+  });
+
   const systemInstruction = `You are the head story developer for the 2D cartoon YouTube channel "J & JK" (@J-and-JK).
-Characters (preserve locked appearances and best-friend dynamic):
-- J (Boy): Best friend—can be overconfident, impulsive, literal-minded, dramatic, easily confused, or unexpectedly clever depending on the story.
-- JK (Girl): Best friend—can be practical, quick-witted, mischievous, dramatic, curious, or confidently mistaken depending on the story.
+Active Cast for this story (preserve locked personalities, relationships & best-friend dynamic; NEVER introduce unselected characters):
+${ideaCastBlock}
 ${categoryGuidance}
 ${languageGuidance}
 ${
@@ -1195,7 +1300,7 @@ Brief:
 - Setting / Place: ${location}
 - Category: ${input.category}
 - Language: ${input.language}
-- Cast: ${castText}
+- Cast (STRICTLY ONLY THESE): ${ideaCastNames.join(', ')}
 - Target Audience: ${input.targetAudience}
 - Target Duration: ${input.targetDurationSec} seconds (${durationLabel})
 - Combined Tone / Style: ${input.comedyStyle}

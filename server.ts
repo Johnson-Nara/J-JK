@@ -52,6 +52,11 @@ function getMemesModule() {
   return (memesModulePromise ??= import('./server/memes.ts'));
 }
 
+let comedyEngineModulePromise: Promise<typeof import('./server/comedyEngine.ts')> | null = null;
+function getComedyEngineModule() {
+  return (comedyEngineModulePromise ??= import('./server/comedyEngine.ts'));
+}
+
 let multerLibPromise: Promise<typeof multer> | null = null;
 function getMulterLib(): Promise<typeof multer> {
   if (!multerLibPromise) {
@@ -627,6 +632,23 @@ const categoryEnum = z.enum([
 ]);
 const providerEnum = z.enum(['gemini', 'openai', 'anthropic']);
 
+const characterProfileSchema = z.object({
+  code: z.string().min(1).max(40),
+  name: z.string().max(80).optional(),
+  category: z.enum(['Main', 'Supporting']).optional(),
+  role: z.string().max(120).optional(),
+  relationship: z.string().max(300).optional(),
+  personality: z.string().max(500).optional(),
+  comedyStyle: z.string().max(500).optional(),
+  catchphrase: z.string().max(160).optional(),
+  visualTraits: z.string().max(1200).optional(),
+  englishVoice: z.string().max(60).optional(),
+  tamilVoice: z.string().max(60).optional(),
+  referenceImageUrl: z.string().max(500).optional(),
+  poseSheetUrl: z.string().max(500).optional(),
+  enabled: z.boolean().optional(),
+});
+
 const ideaSchema = z.object({
   category: categoryEnum,
   language: z.enum(['English', 'Tamil']),
@@ -634,6 +656,7 @@ const ideaSchema = z.object({
   targetDurationSec: z.number().min(10).max(360).default(270),
   comedyStyle: z.string().min(1).max(160).default('All-in-One Travel Blend (Adventure + Vlog + Documentary + Real Facts + Comedy)'),
   characters: z.array(z.string().min(1).max(64)).min(1).max(10).default(['J', 'JK']),
+  characterProfiles: z.array(characterProfileSchema).max(12).optional(),
   previousTitles: z.array(z.string().max(160)).max(20).optional(),
   topicHint: z.string().max(240).optional(),
   provider: providerEnum.optional().default('gemini'),
@@ -674,6 +697,7 @@ const scriptSchema = z.object({
   targetDurationSec: z.number().min(10).max(360),
   comedyStyle: z.string().min(1).max(160),
   characters: z.array(z.string().min(1).max(64)).min(1).max(10),
+  characterProfiles: z.array(characterProfileSchema).max(12).optional(),
   voiceJ: z.string().min(1).max(60),
   voiceJK: z.string().min(1).max(60),
   provider: providerEnum.optional().default('gemini'),
@@ -713,6 +737,8 @@ const polishSchema = z.object({
   previousEpisodeEnding: z.string().max(2000).optional(),
   voiceJ: z.string().min(1).max(60),
   voiceJK: z.string().min(1).max(60),
+  characters: z.array(z.string().min(1).max(64)).max(10).optional(),
+  characterProfiles: z.array(characterProfileSchema).max(12).optional(),
   polishNote: z.string().max(400).optional(),
   draft: z.object({
     title: z.string().min(1).max(160),
@@ -758,6 +784,7 @@ const scenePromptsSchema = z.object({
   targetDurationSec: z.number().min(10).max(360),
   comedyStyle: z.string().min(1).max(160),
   characters: z.array(z.string()).max(10),
+  characterProfiles: z.array(characterProfileSchema).max(12).optional(),
   voiceJ: z.string().min(1).max(60),
   voiceJK: z.string().min(1).max(60),
   approvedScript: z.object({
@@ -1298,9 +1325,57 @@ const shortScriptSchema = z.object({
   targetDurationSec: z.number().min(20).max(60).default(20),
   voiceJ: z.string().min(1).max(100),
   voiceJK: z.string().min(1).max(100),
+  characters: z.array(z.string().min(1).max(64)).max(10).optional(),
+  characterProfiles: z.array(characterProfileSchema).max(12).optional(),
   channelHandle: z.string().max(100).optional(),
   provider: z.enum(['gemini', 'gemini-lite', 'openai', 'anthropic']).optional(),
   recentTitles: z.array(z.string().max(100)).max(20).optional(),
+});
+
+app.post(
+  '/api/uploads/character-ref',
+  requireAuth,
+  (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    uploadThumbnailSingle(req, res, (err: unknown) => {
+      if (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Character image upload failed.' });
+        return;
+      }
+      next();
+    });
+  },
+  (req: AuthenticatedRequest, res: Response) => {
+    const file = req.file;
+    const uid = req.authUser?.uid;
+    if (!file || !uid || !isSafeId(uid)) {
+      res.status(400).json({ error: 'No image file uploaded.' });
+      return;
+    }
+    const url = `/api/character-refs/${encodeURIComponent(uid)}/${encodeURIComponent(file.filename)}`;
+    res.json({
+      filename: file.filename,
+      originalName: file.originalname,
+      mimeType: file.mimetype,
+      sizeBytes: file.size,
+      url,
+    });
+  },
+);
+
+app.get('/api/character-refs/:uid/:filename', (req: Request, res: Response) => {
+  const uid = String(req.params.uid || '');
+  const filename = String(req.params.filename || '');
+  if (!isSafeId(uid) || !isSafeFilename(filename)) {
+    res.status(400).json({ error: 'Invalid image path.' });
+    return;
+  }
+  const filePath = safeResolve(THUMBNAILS_DIR, uid, filename);
+  if (!fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Character reference image not found.' });
+    return;
+  }
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.sendFile(filePath);
 });
 
 app.post('/api/ai/short-script', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -1565,6 +1640,241 @@ app.get('/api/youtube/video-status/:videoId', requireAuth, async (req: Authentic
   }
 });
 
+// ---------- J & JK Comedy Story Engine (6 Modular Agent Skills) ----------
+
+const comedyFormatEnum = z.enum([
+  'youtube_shorts',
+  'short_episode',
+  'long_episode',
+  'travel_episode',
+]);
+
+const comedyConceptSchema = z.object({
+  id: z.string().min(1).max(32),
+  title: z.string().min(1).max(160),
+  angle: z.string().max(100).default('Situational Comedy'),
+  storyIdea: z.string().min(3).max(1200),
+  mainConflict: z.string().max(800).default(''),
+  characterMotivations: z.string().max(800).default(''),
+  comedyApproach: z.string().max(400).default(''),
+  unexpectedTwist: z.string().max(800).default(''),
+  endingPunchline: z.string().max(800).default(''),
+  suggestedCast: z.array(z.string().max(40)).max(10).default(['J', 'JK']),
+});
+
+const comedyStorySchema = z.object({
+  title: z.string().min(1).max(160),
+  format: comedyFormatEnum,
+  language: z.enum(['English', 'Tamil']),
+  targetDurationSec: z.number().min(15).max(360),
+  comedyStyle: z.string().max(180).default('Situational Comedy'),
+  cast: z.array(z.string().max(40)).min(1).max(10),
+  beats: z.object({
+    hook: z.string().max(1000).default(''),
+    setup: z.string().max(1200).default(''),
+    interaction: z.string().max(1200).default(''),
+    conflict: z.string().max(1200).default(''),
+    escalation: z.string().max(1500).default(''),
+    twist: z.string().max(1200).default(''),
+    punchline: z.string().max(1000).default(''),
+    ending: z.string().max(1000).default(''),
+  }),
+  fullScript: z.string().min(1).max(35000),
+  endingSummary: z.string().max(1500).default(''),
+  realFacts: z.string().max(4000).default(''),
+  nextDestination: z.string().max(200).default(''),
+  callToAction: z.string().max(800).default(''),
+  scenes: z
+    .array(
+      z.object({
+        sceneNumber: z.number().int().min(1).max(60),
+        title: z.string().max(120),
+        startSec: z.number().min(0).max(600),
+        endSec: z.number().min(0).max(600),
+        durationSec: z.number().min(1).max(10),
+        location: z.string().max(240),
+        characters: z.array(z.string().max(50)).max(10),
+        speaker: z.string().max(60),
+        voicePreset: z.string().max(80),
+        actions: z.string().max(800),
+        expressions: z.string().max(400),
+        cameraFraming: z.string().max(300),
+        dialogue: z.string().max(1000),
+        soundEffects: z.string().max(300),
+        transition: z.string().max(150),
+        videoPrompt: z.string().max(3000),
+      }),
+    )
+    .max(40),
+});
+
+app.get('/api/comedy-engine/skills', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  const { getLoadedSkillsMetadata } = await getComedyEngineModule();
+  res.json({ skills: getLoadedSkillsMetadata() });
+});
+
+app.post('/api/comedy-engine/ideas', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const schema = z.object({
+    simpleIdea: z.string().min(3).max(500),
+    language: z.enum(['English', 'Tamil']),
+    format: comedyFormatEnum.default('youtube_shorts'),
+    targetDurationSec: z.number().min(20).max(300).optional(),
+    comedyStyle: z.string().max(180).optional(),
+    category: z.string().max(80).optional(),
+    selectedCharacters: z.array(z.string().max(40)).max(10).optional(),
+    characterProfiles: z.array(characterProfileSchema).max(12).optional(),
+    provider: providerEnum.optional().default('gemini'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid idea generator input.' });
+    return;
+  }
+  const { generateComedyConcepts } = await getComedyEngineModule();
+  const { formatGeminiError } = await getGeminiModule();
+  try {
+    const result = await generateComedyConcepts(parsed.data);
+    res.json(result);
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Failed to generate comedy story concepts.');
+    console.error('[POST /api/comedy-engine/ideas]', msg);
+    const status = /429|quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)
+      ? 429
+      : /credit|billing/i.test(msg)
+        ? 402
+        : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/comedy-engine/develop', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const schema = z.object({
+    simpleIdea: z.string().min(3).max(500),
+    concept: comedyConceptSchema,
+    language: z.enum(['English', 'Tamil']),
+    format: comedyFormatEnum.default('youtube_shorts'),
+    targetDurationSec: z.number().min(20).max(300).optional(),
+    comedyStyle: z.string().max(180).optional(),
+    category: z.string().max(80).optional(),
+    selectedCharacters: z.array(z.string().max(40)).max(10).optional(),
+    characterProfiles: z.array(characterProfileSchema).max(12).optional(),
+    provider: providerEnum.optional().default('gemini'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid story development input.' });
+    return;
+  }
+  const { developComedyStory } = await getComedyEngineModule();
+  const { formatGeminiError } = await getGeminiModule();
+  try {
+    const story = await developComedyStory(parsed.data);
+    res.json({ story });
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Failed to develop comedy story.');
+    console.error('[POST /api/comedy-engine/develop]', msg);
+    const status = /429|quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)
+      ? 429
+      : /credit|billing/i.test(msg)
+        ? 402
+        : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/comedy-engine/review', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const schema = z.object({
+    story: comedyStorySchema,
+    characterProfiles: z.array(characterProfileSchema).max(12).optional(),
+    provider: providerEnum.optional().default('gemini'),
+    skipRewrite: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid story review input.' });
+    return;
+  }
+  const { reviewAndImproveComedyStory } = await getComedyEngineModule();
+  const { formatGeminiError } = await getGeminiModule();
+  try {
+    const review = await reviewAndImproveComedyStory(parsed.data);
+    res.json({ review });
+  } catch (err) {
+    const msg = formatGeminiError(err, 'AI Story Doctor review failed.');
+    console.error('[POST /api/comedy-engine/review]', msg);
+    const status = /429|quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)
+      ? 429
+      : /credit|billing/i.test(msg)
+        ? 402
+        : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/comedy-engine/transform', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const schema = z.object({
+    story: comedyStorySchema,
+    action: z.enum([
+      'improve_comedy',
+      'rewrite_dialogue',
+      'change_ending',
+      'add_character',
+      'remove_character',
+    ]),
+    targetCharacterCode: z.string().max(40).optional(),
+    note: z.string().max(500).optional(),
+    characterProfiles: z.array(characterProfileSchema).max(12).optional(),
+    provider: providerEnum.optional().default('gemini'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid transform input.' });
+    return;
+  }
+  const { transformComedyScript } = await getComedyEngineModule();
+  const { formatGeminiError } = await getGeminiModule();
+  try {
+    const story = await transformComedyScript(parsed.data);
+    res.json({ story });
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Script transformation failed.');
+    console.error('[POST /api/comedy-engine/transform]', msg);
+    const status = /429|quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)
+      ? 429
+      : /credit|billing/i.test(msg)
+        ? 402
+        : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/comedy-engine/continuity', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const schema = z.object({
+    story: comedyStorySchema,
+    provider: providerEnum.optional().default('gemini'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid continuity check input.' });
+    return;
+  }
+  const { runContinuityCheckForStory } = await getComedyEngineModule();
+  const { formatGeminiError } = await getGeminiModule();
+  try {
+    const story = await runContinuityCheckForStory(parsed.data);
+    res.json({ story, report: story.continuityReport });
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Scene continuity check failed.');
+    console.error('[POST /api/comedy-engine/continuity]', msg);
+    const status = /429|quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)
+      ? 429
+      : /credit|billing/i.test(msg)
+        ? 402
+        : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
 // Ensure unmatched /api/* requests always return JSON 404 instead of SPA HTML 200
 app.use('/api', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'API endpoint not found.' });
@@ -1707,6 +2017,7 @@ async function startServer() {
           void getGeminiModule();
           void getShortsModule();
           void getMemesModule();
+          void getComedyEngineModule();
         }, 250).unref();
       });
     }

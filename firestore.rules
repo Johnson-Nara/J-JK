@@ -107,18 +107,26 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ])
         && d.keys().hasOnly([
-          'ownerId', 'code', 'name', 'role', 'referenceImageUrl',
-          'visualTraits', 'englishVoice', 'tamilVoice', 'isLockedOriginal',
-          'createdAt', 'updatedAt'
+          'ownerId', 'code', 'name', 'category', 'role', 'relationship',
+          'personality', 'comedyStyle', 'catchphrase', 'referenceImageUrl',
+          'poseSheetUrl', 'visualTraits', 'englishVoice', 'tamilVoice',
+          'enabled', 'isLockedOriginal', 'createdAt', 'updatedAt'
         ])
         && isValidId(d.ownerId) && d.ownerId == request.auth.uid
         && isStr(d.code, 1, 32)
         && isStr(d.name, 1, 80)
-        && isStr(d.role, 1, 80)
+        && (!('category' in d) || d.category in ['Main', 'Supporting'])
+        && isStr(d.role, 1, 120)
+        && isOptStr(d, 'relationship', 300)
+        && isOptStr(d, 'personality', 500)
+        && isOptStr(d, 'comedyStyle', 500)
+        && isOptStr(d, 'catchphrase', 160)
         && isStr(d.referenceImageUrl, 1, 500)
+        && isOptStr(d, 'poseSheetUrl', 500)
         && isStr(d.visualTraits, 1, 1200)
         && isStr(d.englishVoice, 1, 60)
         && isStr(d.tamilVoice, 1, 60)
+        && (!('enabled' in d) || d.enabled is bool)
         && d.isLockedOriginal is bool
         && d.createdAt is timestamp
         && d.updatedAt is timestamp;
@@ -475,7 +483,7 @@ service cloud.firestore {
       allow delete: if isVerified() && isValidId(channelDocId) && isOwnerField(existing().ownerId);
     }
 
-    // 4. characters (Original locked J & JK sheets cannot be deleted or redesigned)
+    // 4. characters (Permanent J & JK Universe characters cannot be deleted; owner can update bio, voices, enabled state & uploaded reference sheets)
     match /characters/{characterId} {
       allow get: if isSignedIn() && isValidId(characterId) && isOwnerField(existing().ownerId);
       allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
@@ -490,16 +498,22 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action A: Update voice preset on locked original character (preserve visual identity)
+          // Action A: Update permanent character details, voices, enabled toggle, or reference image
           (existing().isLockedOriginal == true
             && incoming().isLockedOriginal == true
-            && incoming().diff(existing()).affectedKeys().hasOnly(['tamilVoice', 'englishVoice', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'category', 'role', 'relationship', 'personality', 'comedyStyle',
+              'catchphrase', 'referenceImageUrl', 'poseSheetUrl', 'visualTraits',
+              'tamilVoice', 'englishVoice', 'enabled', 'updatedAt'
+            ]))
           ||
           // Action B: Update custom supporting character
           (existing().isLockedOriginal == false
             && incoming().isLockedOriginal == false
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'role', 'visualTraits', 'englishVoice', 'tamilVoice', 'updatedAt'
+              'name', 'category', 'role', 'relationship', 'personality', 'comedyStyle',
+              'catchphrase', 'referenceImageUrl', 'poseSheetUrl', 'visualTraits',
+              'englishVoice', 'tamilVoice', 'enabled', 'updatedAt'
             ]))
         );
       allow delete: if isVerified() && isValidId(characterId)

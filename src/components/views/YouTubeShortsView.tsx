@@ -30,6 +30,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { StatusText } from '@/components/StatusText';
+import { CharacterCastSelector } from '@/components/studio/CharacterCastSelector';
 import {
   apiGenerateShortScript,
   apiGetRenderJob,
@@ -57,6 +58,7 @@ import {
   DEFAULT_TARGET_HANDLE,
   ORIGINAL_CHARACTERS,
   type CharacterDoc,
+  type CharacterSelectionMode,
   type ProviderStatusMap,
   type ShortClipPrompt,
   type ShortSourceClip,
@@ -91,7 +93,7 @@ const SHORT_VIBES = [
   'Bible Short Thought',
 ];
 
-const SHORT_DURATIONS = [20, 30, 40, 50, 60] as const;
+const SHORT_DURATIONS = [20, 30, 40, 45, 50, 60] as const;
 const MIN_SHORT_SEC = 20;
 const MAX_SHORT_SEC = 60;
 const MAX_SHORT_CLIPS = 6;
@@ -233,6 +235,8 @@ export function YouTubeShortsView({
   const [language, setLanguage] = useState<StoryLanguage>(defaultLang);
   const [targetDurationSec, setTargetDurationSec] = useState<number>(20);
   const [vibe, setVibe] = useState<string>(SHORT_VIBES[0]);
+  const [castMode, setCastMode] = useState<CharacterSelectionMode>('main');
+  const [selectedChars, setSelectedChars] = useState<string[]>(['J', 'JK']);
   const [shortModel, setShortModel] = useState<ShortAIModel>('gemini');
   const [topic, setTopic] = useState<string>('');
   const [title, setTitle] = useState<string>('');
@@ -573,6 +577,23 @@ export function YouTubeShortsView({
         targetDurationSec: clampedDur,
         voiceJ,
         voiceJK,
+        characters: selectedChars,
+        characterProfiles: characters.map((c) => ({
+          code: c.code,
+          name: c.name,
+          category: c.category,
+          role: c.role,
+          relationship: c.relationship,
+          personality: c.personality,
+          comedyStyle: c.comedyStyle,
+          catchphrase: c.catchphrase,
+          visualTraits: c.visualTraits,
+          englishVoice: c.englishVoice,
+          tamilVoice: c.tamilVoice,
+          referenceImageUrl: c.referenceImageUrl,
+          poseSheetUrl: c.poseSheetUrl,
+          enabled: c.enabled,
+        })),
         channelHandle,
         provider: shortModel,
         recentTitles,
@@ -1425,6 +1446,15 @@ export function YouTubeShortsView({
                   </Select>
                 </div>
               </div>
+
+              <CharacterCastSelector
+                characters={characters}
+                mode={castMode}
+                selectedCodes={selectedChars}
+                onModeChange={setCastMode}
+                onSelectedCodesChange={setSelectedChars}
+                compact
+              />
 
               <div className="space-y-1.5">
                 <Label>Topic or joke idea (optional)</Label>

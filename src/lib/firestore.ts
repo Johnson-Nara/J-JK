@@ -196,6 +196,7 @@ export async function loadOrSeedOriginalCharacters(uid: string): Promise<Charact
     const missing = ORIGINAL_CHARACTERS.filter(
       (orig) => !existing.some((e) => e.code === orig.code && e.isLockedOriginal),
     );
+    let combined: CharacterDoc[] = existing;
     if (missing.length > 0) {
       const batch = writeBatch(db);
       const seeded: CharacterDoc[] = [];
@@ -204,12 +205,19 @@ export async function loadOrSeedOriginalCharacters(uid: string): Promise<Charact
         const data = {
           ownerId: uid,
           code: orig.code,
-          name: orig.name,
-          role: orig.role,
-          referenceImageUrl: orig.sheetUrl,
+          name: clampStr(orig.name, 80),
+          category: orig.category,
+          role: clampStr(orig.role, 120),
+          relationship: clampStr(orig.relationship, 300),
+          personality: clampStr(orig.personality, 500),
+          comedyStyle: clampStr(orig.comedyStyle, 500),
+          catchphrase: clampStr(orig.catchphrase, 160),
+          referenceImageUrl: clampStr(orig.sheetUrl, 500),
+          poseSheetUrl: clampStr(orig.poseSheetUrl || orig.sheetUrl, 500),
           visualTraits: clampStr(orig.visualTraits, 1200),
-          englishVoice: orig.defaultEnglishVoice,
-          tamilVoice: orig.defaultTamilVoice,
+          englishVoice: clampStr(orig.defaultEnglishVoice, 60),
+          tamilVoice: clampStr(orig.defaultTamilVoice, 60),
+          enabled: true,
           isLockedOriginal: true,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -219,12 +227,12 @@ export async function loadOrSeedOriginalCharacters(uid: string): Promise<Charact
       }
       await batch.commit();
       writeLocalFlag(jkVoiceMigrationKey(uid));
-      return [...seeded, ...existing];
+      combined = [...existing, ...seeded];
     }
 
     const voiceMigKey = jkVoiceMigrationKey(uid);
     if (!readLocalFlag(voiceMigKey)) {
-      const jkChar = existing.find((c) => c.code === 'JK' && c.isLockedOriginal);
+      const jkChar = combined.find((c) => c.code === 'JK' && c.isLockedOriginal);
       if (jkChar) {
         const jkPatch: UpdateData<DocumentData> = {};
         const nextJK: CharacterDoc = { ...jkChar };
@@ -239,14 +247,33 @@ export async function loadOrSeedOriginalCharacters(uid: string): Promise<Charact
         if (Object.keys(jkPatch).length > 0) {
           jkPatch.updatedAt = serverTimestamp();
           await updateDoc(doc(db, colPath, jkChar.id), jkPatch).catch(() => {});
-          writeLocalFlag(voiceMigKey);
-          return existing.map((c) => (c.id === jkChar.id ? nextJK : c));
+          combined = combined.map((c) => (c.id === jkChar.id ? nextJK : c));
         }
       }
       writeLocalFlag(voiceMigKey);
     }
 
-    return existing;
+    const orderMap = new Map(ORIGINAL_CHARACTERS.map((c, idx) => [c.code, idx]));
+    return combined
+      .map((c) => {
+        const canonical = ORIGINAL_CHARACTERS.find((o) => o.code === c.code);
+        if (!canonical) return c;
+        return {
+          ...c,
+          category: c.category || canonical.category,
+          relationship: c.relationship || canonical.relationship,
+          personality: c.personality || canonical.personality,
+          comedyStyle: c.comedyStyle || canonical.comedyStyle,
+          catchphrase: c.catchphrase || canonical.catchphrase,
+          poseSheetUrl: c.poseSheetUrl || canonical.poseSheetUrl || c.referenceImageUrl,
+          enabled: c.enabled ?? true,
+        };
+      })
+      .sort((a, b) => {
+        const oa = orderMap.get(a.code as (typeof ORIGINAL_CHARACTERS)[number]['code']) ?? 99;
+        const ob = orderMap.get(b.code as (typeof ORIGINAL_CHARACTERS)[number]['code']) ?? 99;
+        return oa - ob;
+      });
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, colPath);
   }
@@ -261,6 +288,55 @@ export async function updateCharacterVoice(
     const clean: UpdateData<DocumentData> = { updatedAt: serverTimestamp() };
     if (voices.englishVoice) clean.englishVoice = clampStr(voices.englishVoice, 60);
     if (voices.tamilVoice) clean.tamilVoice = clampStr(voices.tamilVoice, 60);
+    await updateDoc(doc(db, 'characters', characterId), clean);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateCharacterDetails(
+  characterId: string,
+  updates: Partial<
+    Pick<
+      CharacterDoc,
+      | 'name'
+      | 'category'
+      | 'role'
+      | 'relationship'
+      | 'personality'
+      | 'comedyStyle'
+      | 'catchphrase'
+      | 'referenceImageUrl'
+      | 'poseSheetUrl'
+      | 'visualTraits'
+      | 'englishVoice'
+      | 'tamilVoice'
+      | 'enabled'
+    >
+  >,
+): Promise<void> {
+  const path = `characters/${characterId}`;
+  try {
+    const clean: UpdateData<DocumentData> = { updatedAt: serverTimestamp() };
+    if (updates.name !== undefined) clean.name = clampStr(updates.name.trim(), 80);
+    if (updates.category !== undefined) clean.category = updates.category;
+    if (updates.role !== undefined) clean.role = clampStr(updates.role.trim(), 120);
+    if (updates.relationship !== undefined) clean.relationship = clampStr(updates.relationship.trim(), 300);
+    if (updates.personality !== undefined) clean.personality = clampStr(updates.personality.trim(), 500);
+    if (updates.comedyStyle !== undefined) clean.comedyStyle = clampStr(updates.comedyStyle.trim(), 500);
+    if (updates.catchphrase !== undefined) clean.catchphrase = clampStr(updates.catchphrase.trim(), 160);
+    if (updates.referenceImageUrl !== undefined) {
+      clean.referenceImageUrl = clampStr(updates.referenceImageUrl.trim(), 500);
+    }
+    if (updates.poseSheetUrl !== undefined) {
+      clean.poseSheetUrl = clampStr(updates.poseSheetUrl.trim(), 500);
+    }
+    if (updates.visualTraits !== undefined) {
+      clean.visualTraits = clampStr(updates.visualTraits.trim(), 1200);
+    }
+    if (updates.englishVoice !== undefined) clean.englishVoice = clampStr(updates.englishVoice.trim(), 60);
+    if (updates.tamilVoice !== undefined) clean.tamilVoice = clampStr(updates.tamilVoice.trim(), 60);
+    if (updates.enabled !== undefined) clean.enabled = Boolean(updates.enabled);
     await updateDoc(doc(db, 'characters', characterId), clean);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);

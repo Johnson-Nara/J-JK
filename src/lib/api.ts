@@ -262,6 +262,23 @@ export async function deleteMediaFile(
 
 // ---------- Gemini AI Calls ----------
 
+export interface CharacterProfilePayload {
+  code: string;
+  name?: string;
+  category?: 'Main' | 'Supporting';
+  role?: string;
+  relationship?: string;
+  personality?: string;
+  comedyStyle?: string;
+  catchphrase?: string;
+  visualTraits?: string;
+  englishVoice?: string;
+  tamilVoice?: string;
+  referenceImageUrl?: string;
+  poseSheetUrl?: string;
+  enabled?: boolean;
+}
+
 export interface GenerateStoryIdeaPayload {
   category: StoryCategory;
   language: StoryLanguage;
@@ -269,6 +286,7 @@ export interface GenerateStoryIdeaPayload {
   targetDurationSec: number;
   comedyStyle: string;
   characters: string[];
+  characterProfiles?: CharacterProfilePayload[];
   previousTitles?: string[];
   topicHint?: string;
   provider?: AIProvider;
@@ -302,6 +320,7 @@ export interface GenerateScriptPayload {
   targetDurationSec: number;
   comedyStyle: string;
   characters: string[];
+  characterProfiles?: CharacterProfilePayload[];
   voiceJ: string;
   voiceJK: string;
   provider?: AIProvider;
@@ -342,6 +361,8 @@ export interface PolishScriptPayload {
   previousEpisodeEnding?: string;
   voiceJ: string;
   voiceJK: string;
+  characters?: string[];
+  characterProfiles?: CharacterProfilePayload[];
   polishNote?: string;
   draft: {
     title: string;
@@ -398,6 +419,7 @@ export async function apiGenerateScenes(payload: {
   targetDurationSec: number;
   comedyStyle: string;
   characters: string[];
+  characterProfiles?: CharacterProfilePayload[];
   voiceJ: string;
   voiceJK: string;
   approvedScript: {
@@ -908,6 +930,30 @@ export async function apiUploadThumbnail(file: File): Promise<{
   });
 }
 
+export async function apiUploadCharacterRef(
+  file: File,
+  characterCode: string,
+  kind: 'reference' | 'pose',
+): Promise<{
+  filename: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  url: string;
+}> {
+  return uploadFetchJsonWithRetry('/api/uploads/character-ref', (token) => {
+    const form = new FormData();
+    form.append('thumbnail', file);
+    form.append('characterCode', characterCode);
+    form.append('kind', kind);
+    return {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+    };
+  });
+}
+
 // ---------- FFmpeg Rendering ----------
 
 export interface RenderJobDTO {
@@ -1083,6 +1129,8 @@ export async function apiGenerateShortScript(payload: {
   targetDurationSec: number;
   voiceJ: string;
   voiceJK: string;
+  characters?: string[];
+  characterProfiles?: CharacterProfilePayload[];
   channelHandle?: string;
   provider?: ShortAIModel;
   recentTitles?: string[];
@@ -1164,4 +1212,234 @@ export async function apiPublishYouTubeCommunityPost(
     3,
   );
 }
+
+// ---------- J & JK Comedy Story Engine (6 Modular Agent Skills) ----------
+
+export type ComedyStoryFormatDTO =
+  | 'youtube_shorts'
+  | 'short_episode'
+  | 'long_episode'
+  | 'travel_episode';
+
+export type ComedyTransformActionDTO =
+  | 'improve_comedy'
+  | 'rewrite_dialogue'
+  | 'change_ending'
+  | 'add_character'
+  | 'remove_character';
+
+export interface ComedySkillMetadataDTO {
+  id: string;
+  name: string;
+  file: string;
+  loaded: boolean;
+  chars: number;
+}
+
+export interface ComedyConceptDTO {
+  id: string;
+  title: string;
+  angle: string;
+  storyIdea: string;
+  mainConflict: string;
+  characterMotivations: string;
+  comedyApproach: string;
+  unexpectedTwist: string;
+  endingPunchline: string;
+  suggestedCast: string[];
+}
+
+export interface ComedyStoryBeatsDTO {
+  hook: string;
+  setup: string;
+  interaction: string;
+  conflict: string;
+  escalation: string;
+  twist: string;
+  punchline: string;
+  ending: string;
+}
+
+export interface ComedySceneDTO {
+  sceneNumber: number;
+  title: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  location: string;
+  characters: string[];
+  speaker: string;
+  voicePreset: string;
+  actions: string;
+  expressions: string;
+  cameraFraming: string;
+  dialogue: string;
+  soundEffects: string;
+  transition: string;
+  videoPrompt: string;
+}
+
+export interface ContinuityCharacterStateDTO {
+  name: string;
+  position: string;
+  action: string;
+  held_objects: string[];
+  clothing_condition?: string;
+}
+
+export interface ContinuityEnvironmentStateDTO {
+  weather: string;
+  time_of_day?: string;
+  door_status: string;
+  balcony_status: string;
+}
+
+export interface ContinuitySceneStateDTO {
+  scene_id: number;
+  location: string;
+  characters: ContinuityCharacterStateDTO[];
+  environment: ContinuityEnvironmentStateDTO;
+}
+
+export interface ContinuityIssueDTO {
+  scene_id: number;
+  category: 'location' | 'dialogue' | 'action' | 'object' | 'weather';
+  severity: 'critical' | 'warning';
+  problem: string;
+  fix_applied?: string;
+}
+
+export interface ContinuityReportDTO {
+  continuity_status: 'PASS' | 'FAIL';
+  location_errors: number;
+  dialogue_errors: number;
+  action_errors: number;
+  object_errors: number;
+  weather_errors: number;
+  repaired_scenes: number[];
+  issues: ContinuityIssueDTO[];
+  states: ContinuitySceneStateDTO[];
+  production_ready: boolean;
+  summary: string;
+  checked_at: string;
+}
+
+export interface ComedyStoryDTO {
+  title: string;
+  format: ComedyStoryFormatDTO;
+  language: StoryLanguage;
+  targetDurationSec: number;
+  comedyStyle: string;
+  cast: string[];
+  beats: ComedyStoryBeatsDTO;
+  fullScript: string;
+  endingSummary: string;
+  realFacts: string;
+  nextDestination: string;
+  callToAction: string;
+  scenes: ComedySceneDTO[];
+  continuityReport?: ContinuityReportDTO;
+  usedProvider?: AIProvider;
+  usedModel?: string;
+  fallbackNotice?: string;
+}
+
+export interface StoryDoctorRubricDTO {
+  storyLogic: number;
+  comedyQuality: number;
+  characterConsistency: number;
+  dialogueQuality: number;
+  storyProgression: number;
+  twistAndPunchline: number;
+  animationSuitability: number;
+}
+
+export interface StoryDoctorReviewDTO {
+  rubric: StoryDoctorRubricDTO;
+  totalScore: number;
+  verdict: 'excellent' | 'solid' | 'needs_rewrite';
+  summary: string;
+  strengths: string[];
+  weaknesses: string[];
+  meaninglessScenes: number[];
+  rewriteApplied: boolean;
+  initialScore?: number;
+  initialWeaknesses?: string[];
+  improvedStory?: ComedyStoryDTO;
+  usedProvider?: AIProvider;
+  usedModel?: string;
+  fallbackNotice?: string;
+}
+
+export async function apiComedyGetSkills(): Promise<ComedySkillMetadataDTO[]> {
+  const data = await authedGet<{ skills: ComedySkillMetadataDTO[] }>('/api/comedy-engine/skills');
+  return data.skills;
+}
+
+export async function apiComedyGenerateIdeas(payload: {
+  simpleIdea: string;
+  language: StoryLanguage;
+  format: ComedyStoryFormatDTO;
+  targetDurationSec?: number;
+  comedyStyle?: string;
+  category?: string;
+  selectedCharacters?: string[];
+  characterProfiles?: CharacterProfilePayload[];
+  provider?: AIProvider;
+}): Promise<{
+  concepts: ComedyConceptDTO[];
+  skillsUsed: string[];
+  usedProvider: AIProvider;
+  usedModel: string;
+  fallbackNotice?: string;
+}> {
+  return authedJsonPost('/api/comedy-engine/ideas', payload);
+}
+
+export async function apiComedyDevelopStory(payload: {
+  simpleIdea: string;
+  concept: ComedyConceptDTO;
+  language: StoryLanguage;
+  format: ComedyStoryFormatDTO;
+  targetDurationSec?: number;
+  comedyStyle?: string;
+  category?: string;
+  selectedCharacters?: string[];
+  characterProfiles?: CharacterProfilePayload[];
+  provider?: AIProvider;
+}): Promise<ComedyStoryDTO> {
+  const data = await authedJsonPost<{ story: ComedyStoryDTO }>('/api/comedy-engine/develop', payload);
+  return data.story;
+}
+
+export async function apiComedyReviewStory(payload: {
+  story: ComedyStoryDTO;
+  characterProfiles?: CharacterProfilePayload[];
+  provider?: AIProvider;
+  skipRewrite?: boolean;
+}): Promise<StoryDoctorReviewDTO> {
+  const data = await authedJsonPost<{ review: StoryDoctorReviewDTO }>('/api/comedy-engine/review', payload);
+  return data.review;
+}
+
+export async function apiComedyTransformStory(payload: {
+  story: ComedyStoryDTO;
+  action: ComedyTransformActionDTO;
+  targetCharacterCode?: string;
+  note?: string;
+  characterProfiles?: CharacterProfilePayload[];
+  provider?: AIProvider;
+}): Promise<ComedyStoryDTO> {
+  const data = await authedJsonPost<{ story: ComedyStoryDTO }>('/api/comedy-engine/transform', payload);
+  return data.story;
+}
+
+export async function apiComedyCheckContinuity(payload: {
+  story: ComedyStoryDTO;
+  provider?: AIProvider;
+}): Promise<{ story: ComedyStoryDTO; report: ContinuityReportDTO }> {
+  return authedJsonPost('/api/comedy-engine/continuity', payload);
+}
+
+
 

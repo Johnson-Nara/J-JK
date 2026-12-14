@@ -12,6 +12,8 @@ import {
   Settings,
   Smartphone,
   Tags,
+  Users,
+  Wand2,
   X,
 } from 'lucide-react';
 import { Toaster, toast } from 'sonner';
@@ -33,6 +35,8 @@ import { ScheduleView } from '@/components/views/ScheduleView';
 import { HistoryView } from '@/components/views/HistoryView';
 import { SettingsView } from '@/components/views/SettingsView';
 import { YouTubeShortsView } from '@/components/views/YouTubeShortsView';
+import { CharacterLibraryView } from '@/components/views/CharacterLibraryView';
+import { ComedyStoryEngineView } from '@/components/views/ComedyStoryEngineView';
 import { MemeGeneratorView, type MemeToShortSeed } from '@/components/views/MemeGeneratorView';
 import { ApprovalModal } from '@/components/views/ApprovalModal';
 import { auth, signInWithGoogleAccount, signOutGoogleAccount } from '@/lib/firebase';
@@ -120,6 +124,8 @@ import {
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'studio', label: 'Studio', icon: LayoutDashboard },
+  { id: 'comedy-engine', label: 'Comedy Engine', icon: Wand2 },
+  { id: 'characters', label: 'Character Library', icon: Users },
   { id: 'shorts', label: 'YouTube Shorts', icon: Smartphone },
   { id: 'memes', label: 'Funny Memes', icon: Laugh },
   { id: 'script-scenes', label: 'Script & Scenes', icon: FileText },
@@ -608,6 +614,22 @@ export function App() {
         targetDurationSec: story.targetDurationSec,
         comedyStyle: story.comedyStyle,
         characters: story.characterIds,
+        characterProfiles: characters.map((c) => ({
+          code: c.code,
+          name: c.name,
+          category: c.category,
+          role: c.role,
+          relationship: c.relationship,
+          personality: c.personality,
+          comedyStyle: c.comedyStyle,
+          catchphrase: c.catchphrase,
+          visualTraits: c.visualTraits,
+          englishVoice: c.englishVoice,
+          tamilVoice: c.tamilVoice,
+          referenceImageUrl: c.referenceImageUrl,
+          poseSheetUrl: c.poseSheetUrl,
+          enabled: c.enabled,
+        })),
         voiceJ: story.voiceJ,
         voiceJK: story.voiceJK,
         provider,
@@ -679,6 +701,21 @@ export function App() {
         previousEpisodeEnding: workspace.story.previousEpisodeEnding,
         voiceJ: workspace.story.voiceJ,
         voiceJK: workspace.story.voiceJK,
+        characters: workspace.story.characterIds,
+        characterProfiles: characters.map((c) => ({
+          code: c.code,
+          name: c.name,
+          category: c.category,
+          role: c.role,
+          relationship: c.relationship,
+          personality: c.personality,
+          comedyStyle: c.comedyStyle,
+          catchphrase: c.catchphrase,
+          visualTraits: c.visualTraits,
+          englishVoice: c.englishVoice,
+          tamilVoice: c.tamilVoice,
+          enabled: c.enabled,
+        })),
         polishNote,
         draft: {
           title: draft.title,
@@ -857,6 +894,22 @@ export function App() {
         targetDurationSec: workspace.story.targetDurationSec,
         comedyStyle: workspace.story.comedyStyle,
         characters: workspace.story.characterIds,
+        characterProfiles: characters.map((c) => ({
+          code: c.code,
+          name: c.name,
+          category: c.category,
+          role: c.role,
+          relationship: c.relationship,
+          personality: c.personality,
+          comedyStyle: c.comedyStyle,
+          catchphrase: c.catchphrase,
+          visualTraits: c.visualTraits,
+          englishVoice: c.englishVoice,
+          tamilVoice: c.tamilVoice,
+          referenceImageUrl: c.referenceImageUrl,
+          poseSheetUrl: c.poseSheetUrl,
+          enabled: c.enabled,
+        })),
         voiceJ: workspace.story.voiceJ,
         voiceJK: workspace.story.voiceJK,
         approvedScript: {
@@ -2293,6 +2346,40 @@ export function App() {
               onCreateStory={handleCreateStory}
               onOpenStory={(id, tab) => void handleSelectStory(id, tab)}
               onDeleteStory={handleDeleteDraft}
+              characters={characters}
+            />
+          )}
+
+          {nav === 'comedy-engine' && (
+            <ComedyStoryEngineView
+              uid={user.uid}
+              profile={profile}
+              characters={characters}
+              providerStatus={providerStatus}
+              onEpisodeSaved={async (created) => {
+                setStories((prev) => [created, ...prev]);
+                await openWorkspaceForStory(user.uid, created);
+                setNav('script-scenes');
+              }}
+              onShortSaved={() => {
+                setNav('shorts');
+              }}
+            />
+          )}
+
+          {nav === 'characters' && (
+            <CharacterLibraryView
+              characters={characters}
+              onCharacterUpdated={(updated) => {
+                setCharacters((prev) =>
+                  prev.map((c) => (c.id === updated.id ? updated : c)),
+                );
+              }}
+              notify={(message, tone) => {
+                if (tone === 'error') toast.error(message);
+                else if (tone === 'success') toast.success(message);
+                else toast(message);
+              }}
             />
           )}
 

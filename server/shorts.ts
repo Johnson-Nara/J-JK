@@ -13,6 +13,17 @@ import {
   markProviderCooldown,
   parseLooseJson,
 } from './providers.ts';
+import {
+  buildCharacterPromptBlock,
+  buildVoicesSummary,
+  formatVoiceForLanguage,
+  resolveCastProfiles,
+  type ServerCharacterProfile,
+} from './characters.ts';
+import {
+  checkAndRepairStructuredContinuity,
+  type ContinuityReport,
+} from './continuity.ts';
 
 export type ShortModelId = 'gemini' | 'gemini-lite' | 'openai' | 'anthropic';
 
@@ -90,6 +101,7 @@ export interface GeneratedShortScriptResult {
   tags: string[];
   hashtags: string[];
   clips: ShortClipPromptResult[];
+  continuityReport?: ContinuityReport;
   generatedBy?: ShortModelId;
   generatedByLabel?: string;
   fallbackNotice?: string;
@@ -102,6 +114,8 @@ export interface GenerateShortScriptInput {
   targetDurationSec: number;
   voiceJ: string;
   voiceJK: string;
+  characters?: string[];
+  characterProfiles?: Partial<ServerCharacterProfile>[];
   channelHandle?: string;
   provider?: ShortModelId;
   recentTitles?: string[];
@@ -268,6 +282,8 @@ function buildLockedShortVideoPrompt(params: {
   propChanges: string;
   sfxAndAmbience: string;
   prevClipEndState?: string;
+  castBlockLines?: string[];
+  voicesSummary?: string;
 }): string {
   const safeDur = Math.min(MAX_SHORT_CLIP_SECONDS, Math.max(3, Math.round(params.durationSec)));
   const isContinuation = params.clipNumber > 1;
@@ -298,10 +314,11 @@ function buildLockedShortVideoPrompt(params: {
     `- Art Style & Palette: ${params.sceneLock.artStyleAndPalette}`,
     `- Persistent Props on Set: ${params.sceneLock.keyProps}`,
     '',
-    'LOCKED CHARACTERS, OUTFITS & SCREEN POSITIONS (DO NOT SWAP SIDES):',
+    'LOCKED CHARACTERS, OUTFITS & SCREEN POSITIONS (DO NOT SWAP OR REDESIGN):',
     `- Placement: ${params.sceneLock.characterPlacement}`,
-    `- ${LOCKED_CHARACTER_SPECS.J}`,
-    `- ${LOCKED_CHARACTER_SPECS.JK}`,
+    ...(params.castBlockLines && params.castBlockLines.length > 0
+      ? params.castBlockLines.map((line) => `- ${line}`)
+      : [`- ${LOCKED_CHARACTER_SPECS.J}`, `- ${LOCKED_CHARACTER_SPECS.JK}`]),
     '',
     isContinuation
       ? `FRAME CONTINUITY FROM CLIP ${params.clipNumber - 1} (SEAMLESS CUT — SAME EXACT PLACE):`
@@ -318,7 +335,7 @@ function buildLockedShortVideoPrompt(params: {
     params.visualAction,
     '',
     'VOICES, SPOKEN DIALOGUE & LIP-SYNC (EXACT VOICE MATCH):',
-    `- Locked Voices: J = ${params.voiceJ} | JK = ${params.voiceJK}`,
+    `- Locked Voices: ${params.voicesSummary || `J = ${params.voiceJ} | JK = ${params.voiceJK}`}`,
     `- Speaker(s) in Clip ${params.clipNumber}: ${params.speaker} (${params.voicePreset})`,
     '- Spoken dialogue (match lip-sync strictly to the speaking character):',
     formatDialogueBlock(params.dialogue),
@@ -460,36 +477,45 @@ export async function generateShortScript(
       ? `Write spoken dialogue, title, hook, fullScript, and punchline in crisp, natural, speakable conversational Tamil SCRIPT (தமிழ் எழுத்துக்கள் — e.g. 'டேய் ஜே!', 'என்னாச்சு?'). NEVER write Romanized Tanglish words (never 'enoda', 'saptiya', 'pannungalen') and NEVER use textbook formal Tamil; use English words only when naturally spoken or familiar tech/product terms. ${bestFriendRoleRule} Keep 100% original (zero copied movie dialogues or memes) and clean for broad YouTube audiences. Write ALL visual/background/camera/continuity/prop fields (sceneLock, visualAction, cameraFraming, startFrameState, endFrameState, propChanges, sfxAndAmbience) in concrete, vivid English for Google Flow.`
       : `Write spoken dialogue, title, hook, fullScript, punchline, and all visual/background/camera fields in crisp, vivid English. ${bestFriendRoleRule} Keep 100% original and clean for broad YouTube audiences.`;
 
+  const shortCast = resolveCastProfiles({
+    selectedCodes: input.characters,
+    characterProfiles: input.characterProfiles,
+    language: input.language,
+    voiceJ: input.voiceJ,
+    voiceJK: input.voiceJK,
+  });
+  const shortCastNames = shortCast.map((c) => c.name);
+  const shortCastBlock = buildCharacterPromptBlock(shortCast, input.language, {
+    includeVisuals: true,
+    includeCatchphrases: true,
+  });
+  const shortCastLines = shortCast.map(
+    (c) => `${c.name}: ${c.visualTraits} (Voice: ${formatVoiceForLanguage(c, input.language)})`,
+  );
+  const shortVoicesSummary = buildVoicesSummary(shortCast, input.language);
+
   const systemInstruction = `You are the YouTube Shorts comedy writer and continuity supervisor for the 2D cartoon channel "J & JK" (${channelHandle}).
 Create a COMPLETELY STANDALONE, self-contained vertical YouTube Short (9:16 portrait, 1080x1920) that is strictly ${targetSec} seconds (between 20s and 60s max — NEVER over 60 seconds!).
 
 CRITICAL RULES:
-1. STANDALONE (NO EPISODE CONTINUITY): DO NOT affect, continue, spoil, or reference the main World Explorer episode plot/continuity/cliffhangers. This is a bonus standalone mini-gag featuring J & JK in an everyday funny situation.
+1. STANDALONE (NO EPISODE CONTINUITY): DO NOT affect, continue, spoil, or reference the main World Explorer episode plot/continuity/cliffhangers. This is a bonus standalone mini-gag featuring ONLY the selected cast (${shortCastNames.join(', ')}) in an everyday funny situation.
 2. TOPIC DIVERSITY (NO REPETITIVE WI-FI JOKES): Do NOT write a Wi-Fi, router, or 99% download joke unless the user explicitly picked a Phone/Wi-Fi vibe or wrote a Wi-Fi topic. Mix comedy styles purposefully (2–3 styles max per Short: Chennai conversational banter, village warmth when suitable, cinema-style exaggeration/parody without copying real films, situational comedy, sarcasm, misunderstanding, visual slapstick, or wordplay).
 3. PROPER & COMPLETE ENDING (CRITICAL): Every Short MUST feel 100% finished with a clear beginning (hook), escalating middle, twist/reversal, and a decisive final punchline/karma payoff in the last clip. NEVER end on a cliffhanger, "to be continued", an unresolved action, or a vague reaction like "What?!" / "Oh no!".
 4. STRICT DURATION LIMIT: Total runtime MUST match ${targetSec} seconds (within 20–60 seconds). Keep total spoken words around ${maxWords} words or fewer so voice acting finishes comfortably inside ${targetSec}s.
 5. EXACT GOOGLE FLOW CLIP SPLIT (<= 10s per clip): Produce EXACTLY ${clipCount} clip(s): ${windowDesc}. No single clip may request more than 10 seconds.
 6. SINGLE LOCKED BACKGROUND ACROSS ALL ${clipCount} CLIPS (CRITICAL FOR GOOGLE FLOW!):
    - Google Flow generates each clip (Clip 1 through Clip ${clipCount}) as SEPARATE stateless video generations with ZERO memory of each other.
-   - Therefore, the ENTIRE Short MUST take place in ONE single, static, concrete location (same exact room/spot, same wall colors, same wall decor/window/curtains, same floor, same furniture colors & positions, same time of day & lighting direction, same table props, same left/right seating positions of J and JK).
-   - Fill out "sceneLock" with specific, unmistakable visual details (exact colors, materials, shapes, left-to-right placement — keep each field to 1–2 concise complete sentences under 220 characters; NEVER generic words like "a nice room"). Our server automatically injects this EXACT verbatim sceneLock into EVERY clip's Google Flow prompt so clips never jump to a different background or place!
-   - IMPORTANT FOR "sceneLock.keyProps": Describe ONLY the fixed/permanent set containers & decor (e.g., "Two round white ceramic plates on the dark teak table — left plate in front of J, right plate in front of JK — plus a red tissue box centered between them"). Do NOT put temporary consumed/stolen states (like "holds 1 whole samosa") inside "sceneLock.keyProps" so later clips never contradict earlier clips! Put full/eaten/empty/held prop states strictly inside each clip's "startFrameState", "propChanges", and "endFrameState".
-   - NEVER move characters to a different room, outdoor area, or opposite side of the room between clips!
+   - Therefore, the ENTIRE Short MUST take place in ONE single, static, concrete location (same exact room/spot, same wall colors, same wall decor/window/curtains, same floor, same furniture colors & positions, same time of day & lighting direction, same table props, same left/right positions).
+   - Fill out "sceneLock" with specific, unmistakable visual details (exact colors, materials, shapes, left-to-right placement — keep each field to 1–2 concise complete sentences under 220 characters).
+   - Put temporary consumed/held prop states strictly inside each clip's "startFrameState", "propChanges", and "endFrameState".
 7. EXACT FRAME-TO-FRAME & PROP CONTINUITY:
    - Specify "startFrameState", "propChanges", and "endFrameState" for every clip.
-   - Each clip N (N >= 2)'s "startFrameState" MUST pick up at the EXACT split-second where Clip N-1's "endFrameState" stopped — matching character poses, gaze, left/right positions, and exact updated prop states.
-   - Keep "cameraFraming" on the SAME front-facing room axis as "sceneLock.cameraAnchor" (only gentle hold, subtle push-in, or slight reaction zoom — NEVER a 180-degree reverse cut or unrelated angle that hides the recognizable background anchors!).
-8. USE THE EXACT SAME LOCKED CHARACTERS & VOICES (FOCUS ON J & JK ONLY — NO EXTRA SPEAKING CHARACTERS):
-   - ${LOCKED_CHARACTER_SPECS.J}
-     Locked Voice for J: ${input.voiceJ}
-   - ${LOCKED_CHARACTER_SPECS.JK}
-     Locked Voice for JK: ${input.voiceJK}
-   - Keep BOTH J (LEFT) and JK (RIGHT) clearly visible inside the vertical 9:16 frame whenever possible.
+   - Each clip N (N >= 2)'s "startFrameState" MUST pick up at the EXACT split-second where Clip N-1's "endFrameState" stopped.
+8. STRICT CAST LOCK (ONLY THESE ${shortCast.length} CHARACTER(S): ${shortCastNames.join(', ')} — NEVER INTRODUCE UNSELECTED CHARACTERS!):
+${shortCastBlock}
 9. CLEAR SPEAKER LABELS IN DIALOGUE:
-   - Format every clip's "dialogue" with explicit speaker prefixes on separate lines when both speak, e.g.:
-     J: '...'
-     JK: '...'
-   - If both speak inside one clip, set "speaker" to "J & JK" and "voicePreset" to "J: ${input.voiceJ} | JK: ${input.voiceJK}".
+   - Format every clip's "dialogue" with explicit speaker prefixes on separate lines matching the selected cast names (e.g. "${shortCastNames[0]}: '...'" ).
+   - Set "speaker" to the character name(s) speaking in that clip.
 10. ${languageRule}
 11. Make the opening 2 seconds an instant visual + verbal scroll-stopper, build comedic escalation smoothly across all ${clipCount} clips, and end on a strong, complete comedy payoff that leaves viewers laughing.`;
 
@@ -842,6 +868,8 @@ Return JSON with keys:
       propChanges,
       sfxAndAmbience,
       prevClipEndState: idx > 0 ? prevEndState : undefined,
+      castBlockLines: shortCastLines,
+      voicesSummary: shortVoicesSummary,
     });
 
     prevEndState = endFrameState;
@@ -904,17 +932,50 @@ Return JSON with keys:
     ),
   ).slice(0, 18);
 
+  const mappedForContinuity = normalizedClips.map((c) => ({
+    sceneNumber: c.clipNumber,
+    title: c.title,
+    durationSec: c.durationSec,
+    location: sceneLock.locationName,
+    characters: c.speaker.split(/&|,/).map((s) => s.trim()).filter(Boolean),
+    speaker: c.speaker,
+    actions: c.visualAction,
+    visualAction: c.visualAction,
+    dialogue: c.dialogue,
+  }));
+
+  const continuityResult = await checkAndRepairStructuredContinuity({
+    title: baseTitle,
+    language: input.language,
+    fullScript: (parsed.fullScript || '').trim().slice(0, 4000),
+    scenes: mappedForContinuity,
+    provider: usedModel === 'openai' || usedModel === 'anthropic' ? usedModel : 'gemini',
+  }).catch(() => null);
+
+  const finalClips = continuityResult
+    ? normalizedClips.map((clip, i) => {
+        const repaired = continuityResult.scenes[i];
+        if (!repaired) return clip;
+        return {
+          ...clip,
+          dialogue: repaired.dialogue || clip.dialogue,
+          visualAction: repaired.visualAction || clip.visualAction,
+        };
+      })
+    : normalizedClips;
+
   return {
     title: baseTitle,
     hook: (parsed.hook || '').trim().slice(0, 400),
-    fullScript: (parsed.fullScript || '').trim().slice(0, 4000),
+    fullScript: (continuityResult?.fullScript || parsed.fullScript || '').trim().slice(0, 4000),
     punchline: (parsed.punchline || '').trim().slice(0, 400),
     estimatedDurationSec: Math.min(MAX_SHORT_SECONDS, Math.max(MIN_SHORT_SECONDS, targetSec)),
     seoTitle,
     description: description.slice(0, 3000),
     tags,
     hashtags,
-    clips: normalizedClips,
+    clips: finalClips,
+    ...(continuityResult ? { continuityReport: continuityResult.report } : {}),
     generatedBy: usedModel,
     generatedByLabel: SHORT_MODEL_LABELS[usedModel],
     fallbackNotice,
