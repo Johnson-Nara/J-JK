@@ -591,7 +591,7 @@ async function executeResumableUpload(
       throw new Error('Rendered video file is empty. Please re-render the video before uploading.');
     }
     const defaultAudioLanguage = params.language === 'Tamil' ? 'ta' : 'en';
-    const cleanTitle = sanitizeYouTubeText(params.title, 100) || 'J & JK Episode';
+    const cleanTitle = sanitizeYouTubeText(params.title, 100) || 'Triple Circuit Episode';
     const cleanDescription = sanitizeYouTubeText(params.description, 5000);
     const cleanTags = sanitizeYouTubeTags(params.tags);
 

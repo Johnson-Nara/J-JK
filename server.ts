@@ -57,6 +57,26 @@ function getComedyEngineModule() {
   return (comedyEngineModulePromise ??= import('./server/comedyEngine.ts'));
 }
 
+let customMediaModulePromise: Promise<typeof import('./server/customStory/mediaProcessor.ts')> | null = null;
+function getCustomMediaModule() {
+  return (customMediaModulePromise ??= import('./server/customStory/mediaProcessor.ts'));
+}
+
+let customAnalysisModulePromise: Promise<typeof import('./server/customStory/analysisEngine.ts')> | null = null;
+function getCustomAnalysisModule() {
+  return (customAnalysisModulePromise ??= import('./server/customStory/analysisEngine.ts'));
+}
+
+let customStoryEngineModulePromise: Promise<typeof import('./server/customStory/storyEngine.ts')> | null = null;
+function getCustomStoryEngineModule() {
+  return (customStoryEngineModulePromise ??= import('./server/customStory/storyEngine.ts'));
+}
+
+let customPipelineModulePromise: Promise<typeof import('./server/customStory/pipeline.ts')> | null = null;
+function getCustomPipelineModule() {
+  return (customPipelineModulePromise ??= import('./server/customStory/pipeline.ts'));
+}
+
 let multerLibPromise: Promise<typeof multer> | null = null;
 function getMulterLib(): Promise<typeof multer> {
   if (!multerLibPromise) {
@@ -653,9 +673,9 @@ const ideaSchema = z.object({
   category: categoryEnum,
   language: z.enum(['English', 'Tamil']),
   targetAudience: z.string().min(1).max(120).default('Family & All Ages'),
-  targetDurationSec: z.number().min(10).max(360).default(270),
-  comedyStyle: z.string().min(1).max(160).default('All-in-One Travel Blend (Adventure + Vlog + Documentary + Real Facts + Comedy)'),
-  characters: z.array(z.string().min(1).max(64)).min(1).max(10).default(['J', 'JK']),
+  targetDurationSec: z.number().min(10).max(360).default(120),
+  comedyStyle: z.string().min(1).max(160).default('Chennai Conversational Comedy'),
+  characters: z.array(z.string().min(1).max(64)).min(1).max(10).default(['J', 'RAM', 'SIVA']),
   characterProfiles: z.array(characterProfileSchema).max(12).optional(),
   previousTitles: z.array(z.string().max(160)).max(20).optional(),
   topicHint: z.string().max(240).optional(),
@@ -1425,6 +1445,34 @@ app.post('/api/shorts/promote-render', requireAuth, async (req: AuthenticatedReq
   }
 });
 
+const enhanceShortSchema = z.object({
+  shortId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  renderFilename: z.string().min(1).max(200),
+  quality: z.enum(['hd', '4k']),
+});
+
+app.post('/api/shorts/enhance-render', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const parsed = enhanceShortSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid enhance request.' });
+    return;
+  }
+  try {
+    const { enhanceShortRender } = await getShortsModule();
+    const result = await enhanceShortRender(
+      req.authUser!.uid,
+      parsed.data.shortId,
+      parsed.data.renderFilename,
+      parsed.data.quality,
+    );
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to enhance Short video quality.',
+    });
+  }
+});
+
 // ---------- J & JK Funny Meme Comic Routes (Dynamic 2–8 Panels, Free Resources) ----------
 
 const memeComicSchema = z.object({
@@ -1640,14 +1688,18 @@ app.get('/api/youtube/video-status/:videoId', requireAuth, async (req: Authentic
   }
 });
 
-// ---------- J & JK Comedy Story Engine (6 Modular Agent Skills) ----------
+// ---------- Triple Circuit Comedy Story Engine (Modular Agent Skills + Master Prompt) ----------
 
 const comedyFormatEnum = z.enum([
   'youtube_shorts',
+  'instagram_reels',
   'short_episode',
   'long_episode',
   'travel_episode',
+  'custom_video',
 ]);
+
+const videoAspectEnum = z.enum(['9:16', '16:9']);
 
 const comedyConceptSchema = z.object({
   id: z.string().min(1).max(32),
@@ -1659,15 +1711,47 @@ const comedyConceptSchema = z.object({
   comedyApproach: z.string().max(400).default(''),
   unexpectedTwist: z.string().max(800).default(''),
   endingPunchline: z.string().max(800).default(''),
-  suggestedCast: z.array(z.string().max(40)).max(10).default(['J', 'JK']),
+  suggestedCast: z.array(z.string().max(40)).max(10).default(['J', 'RAM', 'SIVA']),
+  contentCategories: z.array(z.string().max(80)).max(8).optional(),
+});
+
+const environmentReferenceSchema = z.object({
+  locationId: z.string().max(40).default('LOC_1'),
+  name: z.string().max(120).default('Story Setting'),
+  roomTypeAndDimensions: z.string().max(300).default(''),
+  wallFloorCeiling: z.string().max(350).default(''),
+  furnitureAndLayout: z.string().max(350).default(''),
+  doorsWindowsCurtains: z.string().max(300).default(''),
+  decorAndProps: z.string().max(350).default(''),
+  lightsAndAtmosphere: z.string().max(300).default(''),
+  timeOfDayAndWeather: z.string().max(200).default(''),
+  cameraOrientation: z.string().max(300).default(''),
+  colorPalette: z.string().max(250).default(''),
+  completeDescription: z.string().max(2000).default(''),
+  environmentImagePrompt: z.string().max(2000).default(''),
 });
 
 const comedyStorySchema = z.object({
   title: z.string().min(1).max(160),
   format: comedyFormatEnum,
+  aspectRatio: videoAspectEnum.default('9:16'),
   language: z.enum(['English', 'Tamil']),
-  targetDurationSec: z.number().min(15).max(360),
+  targetDurationSec: z.number().min(10).max(360),
   comedyStyle: z.string().max(180).default('Situational Comedy'),
+  contentCategories: z.array(z.string().max(80)).max(12).default(['Friendship Comedy']),
+  conceptSummary: z.string().max(1000).default(''),
+  storyOutline: z.string().max(2500).default(''),
+  characterRoles: z
+    .array(
+      z.object({
+        code: z.string().max(40),
+        name: z.string().max(80),
+        roleInStory: z.string().max(300),
+        voicePreset: z.string().max(80),
+      }),
+    )
+    .max(12)
+    .default([]),
   cast: z.array(z.string().max(40)).min(1).max(10),
   beats: z.object({
     hook: z.string().max(1000).default(''),
@@ -1684,6 +1768,7 @@ const comedyStorySchema = z.object({
   realFacts: z.string().max(4000).default(''),
   nextDestination: z.string().max(200).default(''),
   callToAction: z.string().max(800).default(''),
+  environmentReferences: z.array(environmentReferenceSchema).max(10).default([]),
   scenes: z
     .array(
       z.object({
@@ -1692,20 +1777,79 @@ const comedyStorySchema = z.object({
         startSec: z.number().min(0).max(600),
         endSec: z.number().min(0).max(600),
         durationSec: z.number().min(1).max(10),
+        locationId: z.string().max(40).default('LOC_1'),
         location: z.string().max(240),
         characters: z.array(z.string().max(50)).max(10),
         speaker: z.string().max(60),
         voicePreset: z.string().max(80),
+        previousClipContinuity: z.string().max(600).default(''),
+        startingFrameDescription: z.string().max(600).default(''),
+        startingFrameImagePrompt: z.string().max(2000).default(''),
+        endingFrameDescription: z.string().max(600).default(''),
+        characterPositions: z.string().max(600).default(''),
         actions: z.string().max(800),
         expressions: z.string().max(400),
         cameraFraming: z.string().max(300),
         dialogue: z.string().max(1000),
         soundEffects: z.string().max(300),
+        voiceAndAudio: z.string().max(600).default(''),
         transition: z.string().max(150),
-        videoPrompt: z.string().max(3000),
+        continuityRequirements: z.string().max(600).default(''),
+        trimAndMergeNote: z.string().max(400).default(''),
+        videoPrompt: z.string().max(12000),
       }),
     )
     .max(40),
+  clipMergingGuide: z.string().max(4000).default(''),
+  youtubeSeo: z
+    .object({
+      seoTitle: z.string().max(150).default(''),
+      description: z.string().max(5000).default(''),
+      keywords: z.array(z.string().max(80)).max(25).default([]),
+      hashtags: z.array(z.string().max(60)).max(15).default([]),
+      thumbnailImagePrompt: z.string().max(3000).default(''),
+    })
+    .default({
+      seoTitle: '',
+      description: '',
+      keywords: [],
+      hashtags: [],
+      thumbnailImagePrompt: '',
+    }),
+  validationReport: z
+    .object({
+      clipDurationOk: z.boolean().default(true),
+      totalDurationOk: z.boolean().default(true),
+      environmentConsistencyOk: z.boolean().default(true),
+      startingFramePromptsOk: z.boolean().default(true),
+      seventeenFieldPromptsOk: z.boolean().default(true),
+      characterLockOk: z.boolean().default(true),
+      continuityPassed: z.boolean().default(true),
+      storyArcOk: z.boolean().default(true),
+      passed: z.boolean().default(true),
+      checks: z
+        .array(
+          z.object({
+            id: z.string().max(60),
+            label: z.string().max(200),
+            passed: z.boolean(),
+            detail: z.string().max(400),
+          }),
+        )
+        .default([]),
+    })
+    .default({
+      clipDurationOk: true,
+      totalDurationOk: true,
+      environmentConsistencyOk: true,
+      startingFramePromptsOk: true,
+      seventeenFieldPromptsOk: true,
+      characterLockOk: true,
+      continuityPassed: true,
+      storyArcOk: true,
+      passed: true,
+      checks: [],
+    }),
 });
 
 app.get('/api/comedy-engine/skills', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
@@ -1718,9 +1862,12 @@ app.post('/api/comedy-engine/ideas', requireAuth, async (req: AuthenticatedReque
     simpleIdea: z.string().min(3).max(500),
     language: z.enum(['English', 'Tamil']),
     format: comedyFormatEnum.default('youtube_shorts'),
-    targetDurationSec: z.number().min(20).max(300).optional(),
+    aspectRatio: videoAspectEnum.optional(),
+    targetDurationSec: z.number().min(15).max(300).optional(),
     comedyStyle: z.string().max(180).optional(),
     category: z.string().max(80).optional(),
+    contentCategories: z.array(z.string().max(80)).max(16).optional(),
+    autoSelectCategory: z.boolean().optional(),
     selectedCharacters: z.array(z.string().max(40)).max(10).optional(),
     characterProfiles: z.array(characterProfileSchema).max(12).optional(),
     provider: providerEnum.optional().default('gemini'),
@@ -1753,9 +1900,12 @@ app.post('/api/comedy-engine/develop', requireAuth, async (req: AuthenticatedReq
     concept: comedyConceptSchema,
     language: z.enum(['English', 'Tamil']),
     format: comedyFormatEnum.default('youtube_shorts'),
-    targetDurationSec: z.number().min(20).max(300).optional(),
+    aspectRatio: videoAspectEnum.optional(),
+    targetDurationSec: z.number().min(15).max(300).optional(),
     comedyStyle: z.string().max(180).optional(),
     category: z.string().max(80).optional(),
+    contentCategories: z.array(z.string().max(80)).max(16).optional(),
+    autoSelectCategory: z.boolean().optional(),
     selectedCharacters: z.array(z.string().max(40)).max(10).optional(),
     characterProfiles: z.array(characterProfileSchema).max(12).optional(),
     provider: providerEnum.optional().default('gemini'),
@@ -1872,6 +2022,712 @@ app.post('/api/comedy-engine/continuity', requireAuth, async (req: Authenticated
         ? 402
         : 500;
     res.status(status).json({ error: msg });
+  }
+});
+
+// ---------- Custom Story Generator Endpoints (Video / Meme / Audio / Text -> J & JK Story) ----------
+const customLangEnum = z.enum(['Tamil', 'English', 'Tamil-English']);
+
+const referenceSummarySchema = z.object({
+  whatIsHappening: z.string().min(1).max(3000),
+  whoIsInvolved: z.array(z.string().max(200)).max(20),
+  characterWants: z.array(z.string().max(300)).max(20),
+  mainConflict: z.string().max(1500),
+  whyItIsFunny: z.string().max(1500),
+  comedyDevelopment: z.string().max(1500),
+  unexpectedElement: z.string().max(1000),
+  endingPunchline: z.string().max(1000),
+  coreComedyConcept: z.string().min(1).max(1500),
+  comedyTechnique: z.string().max(500),
+  dialogueSummary: z.string().max(3000),
+  visualActions: z.array(z.string().max(400)).max(30),
+  importantElements: z.array(z.string().max(400)).max(30),
+  originalityNote: z.string().max(1000),
+});
+
+const customConceptSchema = comedyConceptSchema.extend({
+  description: z.string().max(1200).default(''),
+  characterMotivations: z.string().max(1000).default(''),
+  endingIdea: z.string().max(1000).default(''),
+});
+
+let customUploadMiddlewarePromise: Promise<ReturnType<typeof multer>['single']> | null = null;
+async function getCustomUploadMiddleware() {
+  if (!customUploadMiddlewarePromise) {
+    customUploadMiddlewarePromise = getMulterLib().then((multerLib) => {
+      const storage = multerLib.memoryStorage();
+      const instance = multerLib({
+        storage,
+        limits: {
+          fileSize: 80 * 1024 * 1024, // 80 MB max (validated further per media type)
+          files: 1,
+        },
+      });
+      return instance.single.bind(instance);
+    });
+  }
+  const single = await customUploadMiddlewarePromise;
+  return single('file');
+}
+
+// Chunked binary upload sessions for reliable proxy/mobile media analysis (up to 80 MB)
+interface CustomRefUploadSession {
+  refId: string;
+  uid: string;
+  mode: 'video' | 'image' | 'audio';
+  ext: string;
+  originalName: string;
+  mimeType: string;
+  totalSize: number;
+  chunkSize: number;
+  totalChunks: number;
+  workDir: string;
+  savedPath: string;
+  receivedChunks: Set<number>;
+  createdAt: number;
+}
+
+const customRefSessions = new Map<string, CustomRefUploadSession>();
+const CUSTOM_REF_SESSION_TTL_MS = 30 * 60 * 1000;
+
+function pruneExpiredCustomRefSessions() {
+  const now = Date.now();
+  for (const [id, session] of customRefSessions.entries()) {
+    if (now - session.createdAt > CUSTOM_REF_SESSION_TTL_MS) {
+      customRefSessions.delete(id);
+      fs.rm(session.workDir, { recursive: true, force: true }, () => {});
+    }
+  }
+}
+
+app.post('/api/custom-story/upload/init', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  pruneExpiredCustomRefSessions();
+
+  const schema = z.object({
+    originalName: z.string().min(1).max(260),
+    mimeType: z.string().max(120).optional().default(''),
+    totalSize: z.number().int().min(1).max(80 * 1024 * 1024),
+    chunkSize: z.number().int().min(256 * 1024).max(4 * 1024 * 1024).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid upload metadata.' });
+    return;
+  }
+
+  const uid = req.authUser?.uid || '';
+  if (!isSafeId(uid)) {
+    res.status(401).json({ error: 'Unauthorized upload.' });
+    return;
+  }
+
+  const { classifyUploadedFile, createRefWorkDir } = await getCustomMediaModule();
+  try {
+    const { mode, ext } = classifyUploadedFile(
+      parsed.data.originalName,
+      parsed.data.mimeType,
+      parsed.data.totalSize,
+    );
+    const chunkSize = parsed.data.chunkSize ?? 2 * 1024 * 1024;
+    const totalChunks = Math.ceil(parsed.data.totalSize / chunkSize);
+    if (totalChunks > 64) {
+      res.status(400).json({ error: 'File exceeds maximum chunk count.' });
+      return;
+    }
+
+    const refId = `ref_${crypto.randomBytes(8).toString('hex')}`;
+    const workDir = createRefWorkDir(uid, refId);
+    const savedPath = safeResolve(workDir, `source${ext}`);
+
+    const fh = await fs.promises.open(savedPath, 'w');
+    await fh.truncate(parsed.data.totalSize);
+    await fh.close();
+
+    customRefSessions.set(refId, {
+      refId,
+      uid,
+      mode,
+      ext,
+      originalName: parsed.data.originalName,
+      mimeType: parsed.data.mimeType,
+      totalSize: parsed.data.totalSize,
+      chunkSize,
+      totalChunks,
+      workDir,
+      savedPath,
+      receivedChunks: new Set<number>(),
+      createdAt: Date.now(),
+    });
+
+    res.json({ refId, chunkSize, totalChunks });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to initialize upload.' });
+  }
+});
+
+app.post(
+  '/api/custom-story/upload/chunk',
+  requireAuth,
+  express.raw({ type: '*/*', limit: 4 * 1024 * 1024 }),
+  async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const refId = String(req.query.refId || '').trim();
+    const chunkIndex = Number(String(req.query.chunkIndex ?? '').trim());
+
+    if (!isSafeId(refId) || !Number.isInteger(chunkIndex) || chunkIndex < 0) {
+      res.status(400).json({ error: 'Invalid upload chunk parameters.' });
+      return;
+    }
+    const session = customRefSessions.get(refId);
+    if (!session || session.uid !== req.authUser?.uid) {
+      res.status(404).json({ error: 'Upload session expired or not found. Please retry.' });
+      return;
+    }
+    if (chunkIndex >= session.totalChunks) {
+      res.status(400).json({ error: 'Chunk index out of range.' });
+      return;
+    }
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      res.status(400).json({ error: 'Empty chunk received.' });
+      return;
+    }
+
+    const offset = chunkIndex * session.chunkSize;
+    const expectedLen = Math.min(session.chunkSize, session.totalSize - offset);
+    if (req.body.length !== expectedLen) {
+      res.status(400).json({
+        error: `Chunk ${chunkIndex + 1} size mismatch (expected ${expectedLen}, got ${req.body.length}).`,
+      });
+      return;
+    }
+
+    let fh: fs.promises.FileHandle | null = null;
+    try {
+      fh = await fs.promises.open(session.savedPath, 'r+');
+      await fh.write(req.body, 0, req.body.length, offset);
+      session.receivedChunks.add(chunkIndex);
+      res.json({ ok: true, received: session.receivedChunks.size, totalChunks: session.totalChunks });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to store upload chunk.' });
+    } finally {
+      await fh?.close().catch(() => {});
+    }
+  },
+);
+
+app.post('/api/custom-story/upload/complete', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const schema = z.object({
+    refId: z.string().min(4).max(128),
+    pastedText: z.string().max(4000).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid complete request.' });
+    return;
+  }
+
+  const session = customRefSessions.get(parsed.data.refId);
+  if (!session || session.uid !== req.authUser?.uid) {
+    res.status(404).json({ error: 'Upload session expired or not found. Please retry.' });
+    return;
+  }
+  if (session.receivedChunks.size < session.totalChunks) {
+    res.status(400).json({
+      error: `Upload incomplete (${session.receivedChunks.size}/${session.totalChunks} chunks received).`,
+    });
+    return;
+  }
+
+  customRefSessions.delete(session.refId);
+  const { cleanupRefDir } = await getCustomMediaModule();
+  const { runCustomMediaAnalysisPipeline } = await getCustomPipelineModule();
+  const { formatGeminiError } = await getGeminiModule();
+
+  try {
+    const analysis = await runCustomMediaAnalysisPipeline({
+      refId: session.refId,
+      mode: session.mode,
+      ext: session.ext,
+      savedPath: session.savedPath,
+      workDir: session.workDir,
+      originalFilename: session.originalName,
+      mimeType: session.mimeType,
+      sizeBytes: session.totalSize,
+      pastedNotes: parsed.data.pastedText,
+    });
+    res.json({ analysis });
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Failed to analyze uploaded reference media.');
+    console.error('[POST /api/custom-story/upload/complete]', msg);
+    const status = /unsupported|exceeds|corrupt|invalid|no usable/i.test(msg)
+      ? 400
+      : /429|quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)
+        ? 429
+        : 500;
+    res.status(status).json({ error: msg });
+  } finally {
+    cleanupRefDir(session.workDir);
+  }
+});
+
+app.post('/api/custom-story/analyze', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const isMultipart = (req.headers['content-type'] || '').toLowerCase().includes('multipart/form-data');
+  const {
+    classifyUploadedFile,
+    cleanupRefDir,
+    createRefWorkDir,
+    extractAudioFromVideo,
+    normalizeAudioMime,
+    normalizeImageMime,
+    probeMediaFile,
+    sampleVideoFrames,
+  } = await getCustomMediaModule();
+  const {
+    analyzeMemeOrComicImage,
+    analyzeVideoFrames,
+    transcribeAudioFile,
+    understandReferenceContent,
+  } = await getCustomAnalysisModule();
+  const { formatGeminiError } = await getGeminiModule();
+
+  if (!isMultipart) {
+    const schema = z.object({
+      pastedText: z.string().min(3, 'Enter a dialogue, joke, or story idea.').max(8000),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid text input.' });
+      return;
+    }
+    try {
+      const summary = await understandReferenceContent({
+        inputMode: 'text',
+        transcriptText: '',
+        ocrText: '',
+        visualSummary: '',
+        visualComedy: '',
+        visualActions: [],
+        pastedText: parsed.data.pastedText,
+      });
+      res.json({
+        analysis: {
+          refId: `ref_${crypto.randomBytes(6).toString('hex')}`,
+          inputMode: 'text',
+          createdAt: new Date().toISOString(),
+          media: null,
+          audioExtraction: {
+            attempted: false,
+            succeeded: false,
+            hasAudioStream: false,
+            message: 'Text input mode — no audio extraction needed.',
+          },
+          transcription: {
+            attempted: false,
+            succeeded: false,
+            speechDetected: false,
+            detectedLanguage: /[\u0B80-\u0BFF]/.test(parsed.data.pastedText)
+              ? /[a-zA-Z]{2,}/.test(parsed.data.pastedText)
+                ? 'Tamil-English (Mixed)'
+                : 'Tamil'
+              : 'English',
+            fullText: parsed.data.pastedText,
+            segments: [],
+            notes: 'Using user-provided text/dialogue directly.',
+          },
+          ocr: {
+            attempted: false,
+            succeeded: false,
+            textFound: false,
+            detectedLanguage: 'None',
+            extractedText: '',
+            notes: 'Text input mode — OCR not required.',
+          },
+          visualAnalysis: {
+            attempted: false,
+            succeeded: false,
+            framesAnalyzed: 0,
+            visualSummary: '',
+            charactersVisible: [],
+            expressions: [],
+            actions: [],
+            sceneChanges: [],
+            visualComedy: '',
+            notes: 'Text input mode — no visual media uploaded.',
+          },
+          summary,
+          warnings: [],
+        },
+      });
+    } catch (err) {
+      const msg = formatGeminiError(err, 'Reference analysis failed.');
+      console.error('[POST /api/custom-story/analyze text]', msg);
+      res.status(/429|quota|rate limit/i.test(msg) ? 429 : 500).json({ error: msg });
+    }
+    return;
+  }
+
+  // Multipart media upload path
+  let uploadHandler;
+  try {
+    uploadHandler = await getCustomUploadMiddleware();
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Upload middleware failed.' });
+    return;
+  }
+
+  uploadHandler(req, res, async (uploadErr: unknown) => {
+    if (uploadErr) {
+      const msg = uploadErr instanceof Error ? uploadErr.message : 'File upload failed.';
+      res.status(/too large/i.test(msg) ? 413 : 400).json({ error: msg });
+      return;
+    }
+
+    const file = (req as Request & { file?: Express.Multer.File }).file;
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      res.status(400).json({ error: 'Please upload a valid video, image, or audio file.' });
+      return;
+    }
+
+    const refId = `ref_${crypto.randomBytes(6).toString('hex')}`;
+    const uid = req.authUser?.uid || 'user';
+    const workDir = createRefWorkDir(uid, refId);
+    const warnings: string[] = [];
+
+    try {
+      const { mode, ext } = classifyUploadedFile(file.originalname, file.mimetype, file.buffer.length);
+      const savedPath = safeResolve(workDir, `source${ext}`);
+      fs.writeFileSync(savedPath, file.buffer);
+
+      const pastedNotes = typeof req.body?.pastedText === 'string' ? req.body.pastedText.trim().slice(0, 4000) : '';
+
+      if (mode === 'image') {
+        const imgMime = normalizeImageMime(ext, file.mimetype);
+        const { ocr, visual } = await analyzeMemeOrComicImage(savedPath, imgMime);
+        if (!ocr.textFound) {
+          warnings.push('No readable text detected in this image — story ideas will be inspired by the visual context.');
+        }
+
+        const summary = await understandReferenceContent({
+          inputMode: 'image',
+          transcriptText: '',
+          ocrText: ocr.extractedText,
+          visualSummary: visual.visualSummary,
+          visualComedy: visual.visualComedy,
+          visualActions: visual.actions,
+          pastedText: pastedNotes,
+        });
+
+        res.json({
+          analysis: {
+            refId,
+            inputMode: 'image',
+            createdAt: new Date().toISOString(),
+            media: {
+              originalFilename: file.originalname,
+              mimeType: imgMime,
+              sizeBytes: file.buffer.length,
+              ext,
+              hasVideo: false,
+              hasAudio: false,
+            },
+            audioExtraction: {
+              attempted: false,
+              succeeded: false,
+              hasAudioStream: false,
+              message: 'Image upload — no audio track.',
+            },
+            transcription: {
+              attempted: false,
+              succeeded: false,
+              speechDetected: false,
+              detectedLanguage: ocr.detectedLanguage,
+              fullText: '',
+              segments: [],
+              notes: 'Image upload — speech transcription not required.',
+            },
+            ocr,
+            visualAnalysis: visual,
+            summary,
+            warnings,
+          },
+        });
+        return;
+      }
+
+      if (mode === 'audio') {
+        const media = await probeMediaFile(savedPath, file.originalname, file.mimetype, file.buffer.length, ext);
+        const audioMime = normalizeAudioMime(ext, file.mimetype);
+        const transcription = await transcribeAudioFile(savedPath, audioMime);
+        if (!transcription.speechDetected) {
+          warnings.push(transcription.notes);
+        }
+
+        const summary = await understandReferenceContent({
+          inputMode: 'audio',
+          transcriptText: transcription.fullText,
+          ocrText: '',
+          visualSummary: '',
+          visualComedy: '',
+          visualActions: [],
+          pastedText: pastedNotes,
+        });
+
+        res.json({
+          analysis: {
+            refId,
+            inputMode: 'audio',
+            createdAt: new Date().toISOString(),
+            media,
+            audioExtraction: {
+              attempted: false,
+              succeeded: true,
+              hasAudioStream: true,
+              mimeType: audioMime,
+              sizeBytes: file.buffer.length,
+              message: 'Audio file uploaded directly.',
+            },
+            transcription,
+            ocr: {
+              attempted: false,
+              succeeded: false,
+              textFound: false,
+              detectedLanguage: 'None',
+              extractedText: '',
+              notes: 'Audio upload — OCR not required.',
+            },
+            visualAnalysis: {
+              attempted: false,
+              succeeded: false,
+              framesAnalyzed: 0,
+              visualSummary: '',
+              charactersVisible: [],
+              expressions: [],
+              actions: [],
+              sceneChanges: [],
+              visualComedy: '',
+              notes: 'Audio upload — no video frames.',
+            },
+            summary,
+            warnings,
+          },
+        });
+        return;
+      }
+
+      // Video mode: probe -> extract audio -> transcribe (if present) -> sample frames -> visual analysis -> reference summary
+      const media = await probeMediaFile(savedPath, file.originalname, file.mimetype, file.buffer.length, ext);
+      if (!media.hasVideo) {
+        throw new Error('The uploaded file does not contain a readable video stream.');
+      }
+
+      const audioExtraction = await extractAudioFromVideo(savedPath, workDir, media.hasAudio);
+      if (!audioExtraction.hasAudioStream) {
+        warnings.push('No audio track detected in this video. Analyzed visual frames only.');
+      } else if (!audioExtraction.succeeded) {
+        warnings.push(audioExtraction.message);
+      }
+
+      let transcription = {
+        attempted: false,
+        succeeded: false,
+        speechDetected: false,
+        detectedLanguage: audioExtraction.hasAudioStream ? 'Unknown' : 'No audio',
+        fullText: '',
+        segments: [] as Array<{ speaker: string; timestamp: string; text: string }>,
+        notes: audioExtraction.hasAudioStream
+          ? 'Skipped transcription because audio extraction did not succeed.'
+          : 'No audio stream present in the uploaded video.',
+      };
+
+      if (audioExtraction.succeeded && audioExtraction.extractedPath) {
+        transcription = await transcribeAudioFile(
+          audioExtraction.extractedPath,
+          audioExtraction.mimeType || 'audio/mp3',
+        );
+        if (!transcription.speechDetected) {
+          warnings.push(transcription.notes);
+        }
+      }
+
+      const frames = await sampleVideoFrames(savedPath, workDir, media.durationSec);
+      const visualAnalysis = await analyzeVideoFrames(frames, transcription.fullText);
+      if (!visualAnalysis.succeeded) {
+        warnings.push(visualAnalysis.notes);
+      }
+
+      const summary = await understandReferenceContent({
+        inputMode: 'video',
+        transcriptText: transcription.fullText,
+        ocrText: '',
+        visualSummary: visualAnalysis.visualSummary,
+        visualComedy: visualAnalysis.visualComedy,
+        visualActions: visualAnalysis.actions,
+        pastedText: pastedNotes,
+      });
+
+      res.json({
+        analysis: {
+          refId,
+          inputMode: 'video',
+          createdAt: new Date().toISOString(),
+          media,
+          audioExtraction: {
+            attempted: audioExtraction.attempted,
+            succeeded: audioExtraction.succeeded,
+            hasAudioStream: audioExtraction.hasAudioStream,
+            mimeType: audioExtraction.mimeType,
+            sizeBytes: audioExtraction.sizeBytes,
+            message: audioExtraction.message,
+          },
+          transcription,
+          ocr: {
+            attempted: false,
+            succeeded: false,
+            textFound: false,
+            detectedLanguage: 'None',
+            extractedText: '',
+            notes: 'Video upload — speech & visual frames analyzed.',
+          },
+          visualAnalysis,
+          summary,
+          warnings,
+        },
+      });
+    } catch (err) {
+      const msg = formatGeminiError(err, 'Failed to analyze uploaded reference media.');
+      console.error('[POST /api/custom-story/analyze]', msg);
+      const status = /unsupported|exceeds|corrupt|invalid|no usable/i.test(msg)
+        ? 400
+        : /429|quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)
+          ? 429
+          : 500;
+      res.status(status).json({ error: msg });
+    } finally {
+      cleanupRefDir(workDir);
+    }
+  });
+});
+
+app.post('/api/custom-story/ideas', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const schema = z.object({
+    referenceSummary: referenceSummarySchema,
+    language: customLangEnum.default('Tamil'),
+    format: z
+      .enum(['youtube_shorts', 'short_episode', 'long_episode', 'travel_episode'])
+      .default('youtube_shorts'),
+    durationSec: z.number().int().min(15).max(300).default(45),
+    comedyStyle: z.string().min(1).max(120).default('Mixed Comedy'),
+    dialogueMode: z.enum(['inspired', 'use_reference', 'exact_dialogue']).optional().default('inspired'),
+    referenceDialogue: z.string().max(6000).optional(),
+    characterProfiles: z.array(characterProfileSchema).max(12).optional(),
+    provider: providerEnum.optional().default('gemini'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid idea generation input.' });
+    return;
+  }
+  const { generateCustomStoryConcepts } = await getCustomStoryEngineModule();
+  const { formatGeminiError } = await getGeminiModule();
+  try {
+    const result = await generateCustomStoryConcepts(parsed.data);
+    res.json(result);
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Failed to generate 5 story ideas.');
+    console.error('[POST /api/custom-story/ideas]', msg);
+    res.status(/429|quota|rate limit/i.test(msg) ? 429 : 500).json({ error: msg });
+  }
+});
+
+app.post('/api/custom-story/develop', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const schema = z.object({
+    concept: customConceptSchema,
+    referenceSummary: referenceSummarySchema,
+    language: customLangEnum.default('Tamil'),
+    format: z
+      .enum(['youtube_shorts', 'short_episode', 'long_episode', 'travel_episode'])
+      .default('youtube_shorts'),
+    durationSec: z.number().int().min(15).max(300).default(45),
+    comedyStyle: z.string().min(1).max(120).default('Mixed Comedy'),
+    dialogueMode: z.enum(['inspired', 'use_reference', 'exact_dialogue']).optional().default('inspired'),
+    referenceDialogue: z.string().max(6000).optional(),
+    characterProfiles: z.array(characterProfileSchema).max(12).optional(),
+    provider: providerEnum.optional().default('gemini'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid story develop input.' });
+    return;
+  }
+  const { developCustomStory } = await getCustomStoryEngineModule();
+  const { formatGeminiError } = await getGeminiModule();
+  try {
+    const story = await developCustomStory(parsed.data);
+    res.json({ story });
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Failed to develop full comedy story.');
+    console.error('[POST /api/custom-story/develop]', msg);
+    res.status(/429|quota|rate limit/i.test(msg) ? 429 : 500).json({ error: msg });
+  }
+});
+
+app.post('/api/custom-story/review', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const schema = z.object({
+    story: comedyStorySchema,
+    autoImprove: z.boolean().optional().default(true),
+    characterProfiles: z.array(characterProfileSchema).max(12).optional(),
+    provider: providerEnum.optional().default('gemini'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid review input.' });
+    return;
+  }
+  const { reviewCustomStory } = await getCustomStoryEngineModule();
+  const { formatGeminiError } = await getGeminiModule();
+  try {
+    const result = await reviewCustomStory(parsed.data);
+    res.json(result);
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Story Doctor review failed.');
+    console.error('[POST /api/custom-story/review]', msg);
+    res.status(/429|quota|rate limit/i.test(msg) ? 429 : 500).json({ error: msg });
+  }
+});
+
+app.post('/api/custom-story/transform', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const schema = z.object({
+    story: comedyStorySchema,
+    action: z.enum([
+      'improve_comedy',
+      'rewrite_dialogue',
+      'change_ending',
+      'improve_twist',
+      'add_character',
+      'remove_character',
+    ]),
+    targetCharacterCode: z.string().max(40).optional(),
+    note: z.string().max(500).optional(),
+    characterProfiles: z.array(characterProfileSchema).max(12).optional(),
+    provider: providerEnum.optional().default('gemini'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid transform input.' });
+    return;
+  }
+  const { transformCustomStory } = await getCustomStoryEngineModule();
+  const { formatGeminiError } = await getGeminiModule();
+  try {
+    const story = await transformCustomStory(parsed.data);
+    res.json({ story });
+  } catch (err) {
+    const msg = formatGeminiError(err, 'Script transformation failed.');
+    console.error('[POST /api/custom-story/transform]', msg);
+    res.status(/429|quota|rate limit/i.test(msg) ? 429 : 500).json({ error: msg });
   }
 });
 
@@ -2006,7 +2862,7 @@ async function startServer() {
   };
 
   httpServer.on('listening', () => {
-    console.log(`J & JK Creators server listening on http://${host}:${port}`);
+    console.log(`Triple Circuit Studio server listening on http://${host}:${port}`);
     if (!isProd) {
       // Begin warming Vite immediately once port 3000 is open so the first browser load is fast
       void ensureViteReady().finally(() => {

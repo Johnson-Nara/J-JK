@@ -6,7 +6,6 @@ import {
   ArrowUp,
   Check,
   CheckCircle2,
-  Compass,
   Copy,
   Edit3,
   Film,
@@ -44,7 +43,11 @@ import { AudioSamplePlayer, type RenderedAudioSample } from '@/components/AudioS
 import { CharacterLightbox } from '@/components/CharacterLightbox';
 import { NumberedBeatList, ScriptReader } from '@/components/ScriptReader';
 import { apiSynthesizeVoicePreview, unlockAudioContext } from '@/lib/api';
-import { findOverLimitPromptDurations, sanitizeClientFlowPrompt } from '@/lib/flowClipRules';
+import {
+  findOverLimitPromptDurations,
+  sanitizeClientFlowPrompt,
+  sanitizeCompleteFlowPrompt,
+} from '@/lib/flowClipRules';
 import { planSceneDeduplication } from '@/lib/sceneDedup';
 import {
   estimateSpeechSeconds,
@@ -55,9 +58,9 @@ import {
 } from '@/lib/utils';
 import {
   AI_MODEL_OPTIONS,
-  ASSET_DUO_SHEET,
   ASSET_J_SHEET,
-  ASSET_JK_SHEET,
+  ASSET_MEERA_SHEET,
+  ASSET_SIVA_SHEET,
   MANDATORY_PROMPT_HEADER,
   MAX_FLOW_CLIP_SECONDS,
   type AIProvider,
@@ -165,7 +168,7 @@ export function ScriptScenesView({
   const [playingSceneVoice, setPlayingSceneVoice] = useState<string | null>(null);
   const [sceneVoiceSamples, setSceneVoiceSamples] = useState<Record<string, RenderedAudioSample>>({});
   const [sceneVoiceErrors, setSceneVoiceErrors] = useState<Record<string, string>>({});
-  const [refSheetModal, setRefSheetModal] = useState<'J' | 'JK' | 'DUO' | null>(null);
+  const [refSheetModal, setRefSheetModal] = useState<'J' | 'SIVA' | 'MEERA' | null>(null);
   const batchInputRef = useRef<HTMLInputElement | null>(null);
   const autosaveTimer = useRef<number | null>(null);
   const skipNextAutosave = useRef(true);
@@ -265,7 +268,7 @@ export function ScriptScenesView({
   const readyForRender = scenes.length > 0 && missingScenes.length === 0 && unapprovedClips.length === 0;
 
   const handleCopyPrompt = async (scene: SceneDoc) => {
-    await navigator.clipboard.writeText(scene.videoPrompt);
+    await navigator.clipboard.writeText(sanitizeCompleteFlowPrompt(scene.videoPrompt));
     setCopiedId(scene.id);
     toast.success(`Scene ${scene.sceneNumber} prompt copied.`);
     setTimeout(() => setCopiedId((curr) => (curr === scene.id ? null : curr)), 1800);
@@ -291,8 +294,10 @@ export function ScriptScenesView({
       return;
     }
     unlockAudioContext();
-    const speakerIsJK = (scene.speaker || '').toUpperCase().includes('JK') && !(scene.speaker || '').startsWith('J ');
-    const chosenPreset = speakerIsJK ? story.voiceJK : story.voiceJ;
+    const spUpper = (scene.speaker || '').toUpperCase();
+    const speakerIsFemale =
+      /\b(MEERA|PRIYANKA|SENIOR|CRUSH|JK)\b/.test(spUpper) && !spUpper.startsWith('J:');
+    const chosenPreset = speakerIsFemale ? story.voiceJK : story.voiceJ;
     const voiceName = chosenPreset.split(' ')[0].trim();
     setPlayingSceneVoice(scene.id);
     setSceneVoiceErrors((prev) => {
@@ -309,7 +314,7 @@ export function ScriptScenesView({
       const url = URL.createObjectURL(result.blob);
       const rendered: RenderedAudioSample = {
         id: `${scene.id}-${voiceName}-${Date.now()}`,
-        label: `Scene ${scene.sceneNumber} · ${scene.speaker || (speakerIsJK ? 'JK' : 'J')} (${chosenPreset})`,
+        label: `Scene ${scene.sceneNumber} · ${scene.speaker || (speakerIsFemale ? 'Meera' : 'J')} (${chosenPreset})`,
         text: scene.dialogue,
         blob: result.blob,
         url,
@@ -375,21 +380,6 @@ export function ScriptScenesView({
             {story.title}
           </h1>
           <p className="mt-1 text-xs text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1">
-            {story.episodeNumber ? (
-              <>
-                <span className="font-mono font-semibold text-foreground">Ep {story.episodeNumber}</span>
-                <span aria-hidden="true">·</span>
-              </>
-            ) : null}
-            {story.location ? (
-              <>
-                <span className="inline-flex items-center gap-1 text-foreground font-medium">
-                  <Compass className="h-3 w-3 text-violet-700" />
-                  {story.location}
-                </span>
-                <span aria-hidden="true">·</span>
-              </>
-            ) : null}
             <span>{story.category}</span>
             <span aria-hidden="true">·</span>
             <span>{story.language}</span>
@@ -400,7 +390,7 @@ export function ScriptScenesView({
             <span aria-hidden="true">·</span>
             <span className="font-mono">J: {story.voiceJ}</span>
             <span aria-hidden="true">·</span>
-            <span className="font-mono">JK: {story.voiceJK}</span>
+            <span className="font-mono">Meera: {story.voiceJK}</span>
           </p>
         </div>
 
@@ -408,11 +398,11 @@ export function ScriptScenesView({
           <Button variant="outline" size="sm" onClick={() => setRefSheetModal('J')}>
             J Sheet
           </Button>
-          <Button variant="outline" size="sm" onClick={() => setRefSheetModal('JK')}>
-            JK Sheet
+          <Button variant="outline" size="sm" onClick={() => setRefSheetModal('SIVA')}>
+            Siva Sheet
           </Button>
-          <Button variant="outline" size="sm" onClick={() => setRefSheetModal('DUO')}>
-            Duo Sheet
+          <Button variant="outline" size="sm" onClick={() => setRefSheetModal('MEERA')}>
+            Meera Sheet
           </Button>
           <Button
             size="sm"
@@ -530,17 +520,6 @@ export function ScriptScenesView({
                 Ready to write a {formatDurationLabel(story.targetDurationSec)} {story.language} script with{' '}
                 {getModelLabel(selectedModel)}
               </p>
-              {story.location && (
-                <p className="text-xs text-muted-foreground">
-                  Destination: <span className="font-medium text-foreground">{story.location}</span>
-                  {story.episodeNumber ? ` · Episode ${story.episodeNumber}` : ''}
-                </p>
-              )}
-              {story.previousEpisodeEnding && (
-                <p className="text-xs text-muted-foreground max-w-xl mx-auto">
-                  Continues from prior ending: &ldquo;{story.previousEpisodeEnding}&rdquo;
-                </p>
-              )}
               <p className="text-xs text-muted-foreground max-w-lg mx-auto">
                 Idea: &ldquo;{story.idea}&rdquo;
               </p>
@@ -553,50 +532,24 @@ export function ScriptScenesView({
             </div>
           ) : (
             <div className="space-y-6">
-              {/* Episode Continuity & Model Attribution */}
-              {(story.location ||
-                story.previousEpisodeEnding ||
-                scriptDraft.scriptModel ||
-                scriptDraft.polishedBy) && (
-                <div className="rounded-lg border border-border bg-[#FAFAFC] px-4 py-3 text-xs space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
-                      {story.episodeNumber ? (
-                        <span className="font-mono font-semibold text-foreground">
-                          Episode {story.episodeNumber}
-                        </span>
-                      ) : null}
-                      {story.location ? (
-                        <span className="inline-flex items-center gap-1 font-medium text-foreground">
-                          <Compass className="h-3.5 w-3.5 text-violet-700" />
-                          {story.location}
-                        </span>
-                      ) : null}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
-                      {scriptDraft.scriptModel && (
-                        <span>
-                          Written by{' '}
-                          <span className="font-medium text-foreground">
-                            {getModelLabel(scriptDraft.scriptModel)}
-                          </span>
-                        </span>
-                      )}
-                      {scriptDraft.polishedBy && (
-                        <>
-                          <span className="text-border" aria-hidden="true">|</span>
-                          <span className="text-violet-700 font-medium">
-                            Dialogue polished by {getModelLabel(scriptDraft.polishedBy)}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                  {story.previousEpisodeEnding && (
-                    <p className="text-muted-foreground leading-relaxed">
-                      <span className="font-medium text-foreground">Continues from previous ending: </span>
-                      {story.previousEpisodeEnding}
-                    </p>
+              {/* Model Attribution */}
+              {(scriptDraft.scriptModel || scriptDraft.polishedBy) && (
+                <div className="rounded-lg border border-border bg-[#FAFAFC] px-4 py-2.5 text-xs flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+                  {scriptDraft.scriptModel && (
+                    <span>
+                      Written by{' '}
+                      <span className="font-medium text-foreground">
+                        {getModelLabel(scriptDraft.scriptModel)}
+                      </span>
+                    </span>
+                  )}
+                  {scriptDraft.polishedBy && (
+                    <>
+                      <span className="text-border" aria-hidden="true">|</span>
+                      <span className="text-violet-700 font-medium">
+                        Dialogue polished by {getModelLabel(scriptDraft.polishedBy)}
+                      </span>
+                    </>
                   )}
                 </div>
               )}
@@ -659,7 +612,7 @@ export function ScriptScenesView({
                 <Input
                   value={polishNote}
                   onChange={(e) => setPolishNote(e.target.value)}
-                  placeholder="Optional note (e.g., sharper JK deadpan, funnier ending, tighter Tamil slang)"
+                  placeholder="Optional note (e.g., sharper Siva sarcasm, funnier Ram panic, tighter Tamil slang)"
                   className="h-8 bg-white text-xs flex-1"
                 />
                 <Button
@@ -825,48 +778,6 @@ export function ScriptScenesView({
                 </div>
               </div>
 
-              {(editingScript ||
-                story.category === 'World Explorer Comedy' ||
-                scriptDraft.endingCliffhanger.trim().length > 0 ||
-                scriptDraft.nextDestination.trim().length > 0) && (
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 border-t border-border pt-5">
-                  <div className="lg:col-span-2 space-y-1.5">
-                    <Label>Ending cliffhanger &amp; next episode bridge (carried into next story)</Label>
-                    {editingScript ? (
-                      <Textarea
-                        rows={2}
-                        value={scriptDraft.endingCliffhanger}
-                        placeholder="Exact moment where J & JK end this episode so the next episode resumes here..."
-                        onChange={(e) =>
-                          setScriptDraft({ ...scriptDraft, endingCliffhanger: e.target.value, status: 'draft' })
-                        }
-                      />
-                    ) : (
-                      <p className="text-sm leading-relaxed text-foreground">
-                        {scriptDraft.endingCliffhanger ||
-                          'Will use the ending punchline to bridge into the next episode.'}
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <Label>Next episode destination</Label>
-                    {editingScript ? (
-                      <Input
-                        value={scriptDraft.nextDestination}
-                        placeholder="e.g., India — Tamil Nadu (Madurai & Thanjavur)"
-                        onChange={(e) =>
-                          setScriptDraft({ ...scriptDraft, nextDestination: e.target.value, status: 'draft' })
-                        }
-                      />
-                    ) : (
-                      <p className="text-sm font-medium text-violet-800">
-                        {scriptDraft.nextDestination || 'Choose when creating next episode'}
-                      </p>
-                    )}
-                  </div>
-                </div>
-              )}
             </div>
           )}
         </CardContent>
@@ -881,7 +792,7 @@ export function ScriptScenesView({
             </h2>
             <p className="text-xs text-muted-foreground mt-0.5">
               Each standalone scene is max {MAX_FLOW_CLIP_SECONDS}s for Google Flow so audio and
-              character animation match cleanly. Copy each prompt with your original J &amp; JK sheet
+              character animation match cleanly. Copy each prompt with your character reference sheets
               and upload the finished clip.
             </p>
           </div>
@@ -1315,7 +1226,7 @@ export function ScriptScenesView({
                               </Button>
                             </div>
                             <pre className="rounded-lg border border-border bg-[#F8F8FB] p-3.5 font-mono text-[11.5px] leading-relaxed text-foreground whitespace-pre-wrap max-h-48 overflow-y-auto">
-                              {scene.videoPrompt}
+                              {sanitizeCompleteFlowPrompt(scene.videoPrompt)}
                             </pre>
                           </div>
                         </>
@@ -1483,18 +1394,18 @@ export function ScriptScenesView({
           onOpenChange={(o) => !o && setRefSheetModal(null)}
           title={
             refSheetModal === 'J'
-              ? 'J (Boy) — Original Model Sheet'
-              : refSheetModal === 'JK'
-                ? 'JK (Girl) — Original Model Sheet'
-                : 'J & JK — Duo Reference Sheet'
+              ? 'J — Original Model Sheet'
+              : refSheetModal === 'SIVA'
+                ? 'Siva — Updated Model Sheet'
+                : 'Meera — Character Model Sheet'
           }
           subtitle="Upload this exact reference image alongside your copied prompt to lock face, hair, and outfit consistency."
           imageUrl={
             refSheetModal === 'J'
               ? ASSET_J_SHEET
-              : refSheetModal === 'JK'
-                ? ASSET_JK_SHEET
-                : ASSET_DUO_SHEET
+              : refSheetModal === 'SIVA'
+                ? ASSET_SIVA_SHEET
+                : ASSET_MEERA_SHEET
           }
         />
       )}

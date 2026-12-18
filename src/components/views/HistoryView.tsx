@@ -212,13 +212,13 @@ export function HistoryView({
         </CardContent>
       </Card>
 
-      {/* Episode history list */}
+      {/* Story history list */}
       {filteredStories.length === 0 ? (
         <Card>
           <CardContent className="p-10 text-center text-sm text-muted-foreground">
             {stories.length === 0
-              ? 'No episodes created yet. Start your first J & JK episode from the Studio page.'
-              : 'No episodes match the current filters.'}
+              ? 'No stories created yet. Start your first Triple Circuit story from the Studio page.'
+              : 'No stories match the current filters.'}
           </CardContent>
         </Card>
       ) : (
@@ -374,7 +374,7 @@ export function HistoryView({
                         <p className="font-semibold text-foreground">Story Brief &amp; Output</p>
                         <p className="text-muted-foreground leading-relaxed">{story.idea}</p>
                         <p className="font-mono text-muted-foreground">
-                          Voices: J ({story.voiceJ}) · JK ({story.voiceJK})
+                          Voices: J ({story.voiceJ}) · Meera/Female ({story.voiceJK})
                         </p>
                         {finalVid ? (
                           <p className="font-mono text-foreground">
@@ -418,7 +418,7 @@ export function HistoryView({
                           </>
                         ) : (
                           <p className="text-muted-foreground">
-                            No metadata generated yet for this episode.
+                            No metadata generated yet for this story.
                           </p>
                         )}
                       </div>
@@ -502,7 +502,7 @@ export function HistoryView({
             <DialogTitle>Delete story draft?</DialogTitle>
             <DialogDescription>
               This removes <span className="font-medium text-foreground">{deleteTarget?.title}</span>{' '}
-              from your studio history. Published episodes are locked and cannot be deleted.
+              from your studio history. Published stories are locked and cannot be deleted.
             </DialogDescription>
           </DialogHeader>
           <div className="mt-4 flex flex-col-reverse sm:flex-row sm:justify-end gap-2">

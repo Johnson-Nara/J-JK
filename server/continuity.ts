@@ -312,7 +312,7 @@ export async function checkAndRepairStructuredContinuity<
   );
 
   const systemInstruction = [
-    'You are the mandatory J & JK Scene Continuity Checker & Minimal Repair Supervisor.',
+    'You are the mandatory Triple Circuit Scene Continuity Checker & Minimal Repair Supervisor.',
     skill,
     params.language === 'Tamil'
       ? 'Keep ALL repaired Tamil dialogue in natural spoken Chennai-style Tamil script (தமிழ் எழுத்துக்கள்). Never output Romanized Tanglish.'
@@ -522,7 +522,7 @@ export async function checkAndRepairPlainScriptContinuity(params: {
   const heuristicHints = runHeuristicContinuityHints(`${params.fullScript}\n${params.visualActions || ''}`);
 
   const systemInstruction = [
-    'You are the mandatory J & JK Scene Continuity Checker for scripts.',
+    'You are the mandatory Triple Circuit Scene Continuity Checker for scripts.',
     skill,
     params.language === 'Tamil'
       ? 'Keep ALL repaired Tamil dialogue in natural spoken Chennai-style Tamil script (தமிழ் எழுத்துக்கள்). Never output Romanized Tanglish.'

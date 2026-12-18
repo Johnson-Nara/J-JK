@@ -256,12 +256,12 @@ export function ApprovalModal({
         storySummary: story.idea,
         lessonOrTakeaway: '',
         scriptureReference: '',
-        callToAction: `Subscribe to ${targetChannelHandle} for more J & JK cartoon episodes!`,
-        tagsText: 'J and JK, cartoon comedy, animated short',
-        keywordsText: 'J and JK comedy, animated short',
+        callToAction: `Subscribe to ${targetChannelHandle} for more Triple Circuit stories!`,
+        tagsText: 'Triple Circuit, Three Engineers, Tamil comedy, cartoon comedy, animated short',
+        keywordsText: 'Triple Circuit comedy, Three Engineers, animated short',
         longTailText: '',
-        hashtagsText: '#JandJK #CartoonComedy #Animation',
-        thumbnailPrompt: `Refer the Uploaded image, don't change the character face  appearences. 16:9 bold clean 2D cartoon YouTube thumbnail featuring J and JK reacting to "${story.title}". Bright uncluttered background, crisp silhouettes, no watermark.`,
+        hashtagsText: '#TripleCircuit #CartoonComedy #Animation',
+        thumbnailPrompt: `Refer the Uploaded image, don't change the character face  appearences. 16:9 bold clean 2D cartoon YouTube thumbnail featuring John (J), Ram, and Siva reacting to "${story.title}". Bright uncluttered background, crisp silhouettes, no watermark.`,
         thumbnailTextIdea: '',
         searchIntent: '',
         promiseAlignment: '',
@@ -366,7 +366,7 @@ export function ApprovalModal({
   if (!finalVideo) {
     uploadBlockers.push({
       key: 'no-video',
-      label: 'Render the final episode video in the Video Editor first.',
+      label: 'Render the final video in the Video Editor first.',
     });
   } else if (finalMedia && !finalMedia.exists) {
     uploadBlockers.push({
@@ -474,7 +474,7 @@ export function ApprovalModal({
             !thumbnail.height ||
             Math.abs(thumbnail.width / thumbnail.height - 16 / 9) < 0.15,
         },
-        { label: 'Preserves original J & JK character faces', pass: thumbnail.approved },
+        { label: 'Preserves original Triple Circuit character faces', pass: thumbnail.approved },
       ]
     : [];
 
@@ -853,7 +853,7 @@ export function ApprovalModal({
                 <TabsContent value="thumbnail" className="space-y-5">
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <Label>Thumbnail prompt (locked J &amp; JK appearance)</Label>
+                      <Label>Thumbnail prompt (locked Triple Circuit character appearance)</Label>
                       <button
                         type="button"
                         onClick={() => {
@@ -886,7 +886,7 @@ export function ApprovalModal({
                     )}
                     <p className="text-[11px] text-muted-foreground">
                       Direct AI image generation requires a paid image model integration; copy this
-                      prompt with your saved J &amp; JK sheet and upload the 16:9 image below.
+                      prompt with your saved character sheets and upload the 16:9 image below.
                     </p>
                   </div>
 

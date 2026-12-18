@@ -1,4 +1,11 @@
-import { ASSET_DUO_SHEET, DEFAULT_TARGET_HANDLE } from '@/types/studio';
+import {
+  ASSET_J_SHEET,
+  ASSET_RAM_SHEET,
+  ASSET_SIVA_SHEET,
+  DEFAULT_CHANNEL_NAME,
+  DEFAULT_CHANNEL_TAGLINE,
+  DEFAULT_TARGET_HANDLE,
+} from '@/types/studio';
 
 export function GoogleSignInButton({
   onClick,
@@ -58,7 +65,7 @@ export function StudioLoginGate({
     <div className="min-h-screen bg-[#F6F6F9] flex flex-col">
       <header className="w-full border-b border-border bg-white px-6 lg:px-10 h-16 flex items-center justify-between gap-8">
         <span className="font-display text-lg font-bold tracking-tight text-foreground whitespace-nowrap shrink-0">
-          J &amp; JK Creators
+          {DEFAULT_CHANNEL_NAME}
         </span>
         <span className="hidden sm:inline text-xs font-mono text-muted-foreground whitespace-nowrap shrink-0">
           Upload Target: {DEFAULT_TARGET_HANDLE}
@@ -68,17 +75,29 @@ export function StudioLoginGate({
 
       <main className="flex-1 flex flex-col items-center justify-center px-6 py-10 lg:py-14">
         <div className="w-full max-w-5xl rounded-xl border border-border bg-white overflow-hidden flex flex-col">
-          <div className="bg-white flex items-center justify-center p-4 sm:p-6 lg:p-8">
+          <div className="bg-white grid grid-cols-1 md:grid-cols-3 gap-4 p-4 sm:p-6">
             <img
-              src={ASSET_DUO_SHEET}
-              alt="Original J and JK character duo reference sheet"
+              src={ASSET_J_SHEET}
+              alt="John (J) character reference sheet"
               referrerPolicy="no-referrer"
-              className="w-full max-h-[540px] object-contain rounded-lg"
+              className="w-full max-h-[320px] object-contain rounded-lg border border-border/60"
+            />
+            <img
+              src={ASSET_RAM_SHEET}
+              alt="Ram character reference sheet"
+              referrerPolicy="no-referrer"
+              className="w-full max-h-[320px] object-contain rounded-lg border border-border/60"
+            />
+            <img
+              src={ASSET_SIVA_SHEET}
+              alt="Siva character reference sheet"
+              referrerPolicy="no-referrer"
+              className="w-full max-h-[320px] object-contain rounded-lg border border-border/60"
             />
           </div>
           <div className="border-t border-border px-6 py-4 flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground bg-[#FAFAFC]">
             <span>
-              Original saved J &amp; JK duo reference · Preserved verbatim across every episode
+              {DEFAULT_CHANNEL_NAME} · {DEFAULT_CHANNEL_TAGLINE} (John, Ram &amp; Siva)
             </span>
             <span className="font-mono text-foreground">
               {DEFAULT_TARGET_HANDLE} · 16:9 H.264 / AAC

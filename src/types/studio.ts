@@ -1,30 +1,51 @@
-export const DEFAULT_TARGET_HANDLE = '@J-and-JK';
-export const DEFAULT_TARGET_CHANNEL_URL = 'https://www.youtube.com/@J-and-JK';
+export const DEFAULT_CHANNEL_NAME = 'Triple Circuit';
+export const DEFAULT_TARGET_HANDLE = '@Triple_Circuit';
+export const DEFAULT_TARGET_CHANNEL_URL = 'https://www.youtube.com/@Triple_Circuit';
+export const DEFAULT_CHANNEL_TAGLINE = 'Three Engineers. Three Minds. Unlimited Fun!';
+export const DEFAULT_CHANNEL_DESCRIPTION = `⚡ Welcome to Triple Circuit!
+
+Three Engineers. Three Minds. Unlimited Fun!
+
+Join John, Ram and Siva as they turn everyday situations into hilarious adventures filled with friendship, engineering humour and unexpected twists.
+
+🎬 Funny animated stories
+😂 Relatable Tamil comedy
+⚙️ Engineering and office life
+🤝 Friendship and everyday adventures
+🔥 Entertainment and comedy Shorts
+
+Life may have complicated circuits, but laughter is always the best connection!
+
+Subscribe and become part of the Triple Circuit family! ❤️
+
+Disclaimer: This channel features fictional animated characters and stories created for entertainment purposes.`;
 
 export const ASSET_DUO_SHEET =
   '/assets/aistudio/Gemini_Generated_Image_bvsnbybvsnbybvsn_-_Copy_c441f9ce.png';
 export const ASSET_J_SHEET = '/assets/aistudio/J__2__1e188ffb.png';
 export const ASSET_JK_SHEET = '/assets/aistudio/JK__2__49b9e01b.png';
 export const ASSET_RAM_SHEET = '/assets/aistudio/Ram_character_3c9fd0a3.png';
-export const ASSET_SIVA_SHEET = '/assets/aistudio/Siva_Character_aa956643.png';
+export const ASSET_SIVA_SHEET = '/assets/aistudio/Siva_Characters_8effd08a.png';
+export const ASSET_MEERA_SHEET = '/assets/aistudio/Meera_Characters_8ab63776.png';
 export const ASSET_PRIYANKA_SHEET = '/assets/aistudio/Priyanka_Character_8748583b.png';
 export const ASSET_SENIOR_CRUSH_SHEET = '/assets/aistudio/Senior_Crush_Character_d42b7a5a.png';
 export const ASSET_AARI_SHEET = '/assets/aistudio/Aari_Character_ffbff61f.png';
 export const ASSET_MEME_REFERENCE = '/assets/aistudio/image_39d11d3b.png';
 
-export const MAX_FLOW_CLIP_SECONDS = 10;
+export const MAX_FLOW_CLIP_SECONDS = 8;
 export const MAX_EPISODE_CLIPS = 60;
 
-export const MANDATORY_PROMPT_HEADER = [
-  "Refer the Uploaded image, don't change the character face  appearences",
-  'No water mark',
-  'Neet and clean animation video',
-  'Script and character actions need to match perfectly',
-].join('\n');
+export const MANDATORY_PROMPT_HEADER =
+  'Clean 2D cartoon comedy animation with adult characters matching the attached reference images, no watermark.';
+
+export const CLIP_CONTINUITY_MASTER_PROMPT = `Continue seamlessly from the attached previous clip's last frame and character reference sheets.
+Clean 2D cartoon comedy with adult characters, natural movement, and accurate lip-sync for the assigned speaker only (route voice tracks in your editor).
+Format: 2 to 8 seconds max per clip, clean 1080p HD, no unwanted overlays.`;
 
 export type NavSection =
   | 'studio'
   | 'comedy-engine'
+  | 'custom-story'
   | 'characters'
   | 'shorts'
   | 'memes'
@@ -93,12 +114,13 @@ export type StoryStatus =
   | 'published'
   | 'upload_failed';
 
-export type CharacterCode = 'J' | 'JK' | 'RAM' | 'SIVA' | 'PRIYANKA' | 'SENIOR_CRUSH' | 'AARI';
+export type CharacterCode = 'J' | 'RAM' | 'SIVA' | 'MEERA' | 'PRIYANKA' | 'SENIOR_CRUSH' | 'AARI';
 export type CharacterCategory = 'Main' | 'Supporting';
 export type CharacterSelectionMode =
   | 'all'
   | 'main'
   | 'j_friends'
+  | 'siva_meera'
   | 'jk_friends'
   | 'custom'
   | 'random';
@@ -108,12 +130,12 @@ export const CHARACTER_SELECTION_MODES: Array<{
   label: string;
   description: string;
 }> = [
-  { id: 'main', label: 'Main Characters Only (J & JK)', description: 'Classic best-friend duo episode' },
-  { id: 'all', label: 'All Characters', description: 'All enabled J & JK Universe characters' },
-  { id: 'j_friends', label: 'J + Selected Friends', description: 'Lead with J plus chosen friends' },
-  { id: 'jk_friends', label: 'JK + Selected Friends', description: 'Lead with JK plus chosen friends' },
+  { id: 'main', label: 'Three Engineers (John/J, Ram & Siva)', description: 'John (J), Ram & Siva engineering trio' },
+  { id: 'all', label: 'All Characters', description: 'All enabled Triple Circuit characters' },
+  { id: 'j_friends', label: 'John (J) + Selected Friends', description: 'Lead with John (J) plus chosen friends' },
+  { id: 'siva_meera', label: 'Siva & Meera + Friends', description: 'Lead with Siva & Meera plus friends' },
   { id: 'custom', label: 'Custom Character Selection', description: 'Pick any exact cast combination' },
-  { id: 'random', label: 'Random Character Combination', description: 'Fresh surprise cast with J & JK' },
+  { id: 'random', label: 'Random Character Combination', description: 'Fresh surprise cast with John (J)' },
 ];
 
 export interface OriginalCharacterSpec {
@@ -136,19 +158,19 @@ export interface OriginalCharacterSpec {
 export const ORIGINAL_CHARACTERS: OriginalCharacterSpec[] = [
   {
     code: 'J',
-    name: 'J',
+    name: 'John (J)',
     category: 'Main',
-    role: 'Main Protagonist · Expressive / Playful',
-    relationship: 'Main male character & JK’s lifelong best friend',
-    personality: 'Funny, friendly, adventurous, teenager-style energy, sometimes overconfident.',
-    comedyStyle: 'Playful banter, impulsive plans, dramatic reactions, nervous around Senior Crush.',
+    role: 'Lead Engineer · Expressive / Playful',
+    relationship: 'John (nicknamed J) — one of the Three Engineers alongside Ram & Siva; close friend of Meera, Priyanka, Senior Friend & Aari.',
+    personality: 'Intelligent, practical engineer who occasionally overthinks and gets unlucky in humorous situations; expressive and resourceful.',
+    comedyStyle: 'Engineering & office life humour, overthinking everyday problems, unlucky domino effects, playful banter with Ram & Siva.',
     catchphrase: 'Wait—trust me, I got a plan!',
     sheetUrl: ASSET_J_SHEET,
     poseSheetUrl: ASSET_J_SHEET,
     defaultEnglishVoice: 'Fenrir',
     defaultTamilVoice: 'Fenrir (Tamil Conversational)',
     visualTraits:
-      'Messy dark brown hair, light trimmed beard and stubble, orange long-sleeve crewneck sweatshirt with small black palm tree emblem on chest, blue knee-length shorts, dark slide sandals with red stripe. Preserve original face, proportions, and colors.',
+      'Adult 2D cartoon man with messy dark brown hair, light trimmed beard and stubble, orange long-sleeve crewneck sweatshirt with small black palm tree emblem on chest, blue knee-length shorts, dark slide sandals with red stripe. Consistent 2D cartoon design and colors.',
     swatches: [
       { label: 'Sweatshirt', hex: '#F37A3A' },
       { label: 'Shorts', hex: '#4B74A8' },
@@ -157,42 +179,20 @@ export const ORIGINAL_CHARACTERS: OriginalCharacterSpec[] = [
     ],
   },
   {
-    code: 'JK',
-    name: 'JK',
-    category: 'Main',
-    role: 'Main Protagonist · Sharp / Witty',
-    relationship: 'Main female character & J’s best friend (not romantic)',
-    personality: 'Cute, energetic, funny, sharp, loyal, frequently teases J.',
-    comedyStyle: 'Quick-witted roasting, exposing J’s secret crush, playful arguments with Ram.',
-    catchphrase: 'Seriously, J? Again?!',
-    sheetUrl: ASSET_JK_SHEET,
-    poseSheetUrl: ASSET_JK_SHEET,
-    defaultEnglishVoice: 'Aoede',
-    defaultTamilVoice: 'Aoede (Tamil Playful)',
-    visualTraits:
-      'Long wavy dark brown hair, dark sunglasses resting on top of head, open peach/coral zip-up hoodie over black t-shirt, black biker shorts, pastel mint-green Crocs clogs. Preserve original face, proportions, and colors.',
-    swatches: [
-      { label: 'Hoodie', hex: '#F2A28D' },
-      { label: 'Top & Shorts', hex: '#2B2B2B' },
-      { label: 'Crocs', hex: '#B9D5B3' },
-      { label: 'Hair', hex: '#46382E' },
-    ],
-  },
-  {
     code: 'RAM',
     name: 'Ram',
     category: 'Supporting',
-    role: 'Trouble-Maker · Overconfident Friend',
-    relationship: 'J’s friend (loyal, loves teasing J & arguing with JK)',
-    personality: 'Funny, energetic, playful, mischievous, overconfident, creates unexpected problems.',
-    comedyStyle: 'Trouble-maker energy, silly mistakes, overconfidence comedy, funny arguments with JK.',
+    role: 'Overconfident Food-Loving Engineer',
+    relationship: 'One of the Three Engineers with John (J) & Siva (loyal, loves teasing John and debating with Siva)',
+    personality: 'Overconfident, funny, food-loving engineer who frequently creates unnecessary problems in office and daily life.',
+    comedyStyle: 'Food & snack obsession, overconfident bad ideas that backfire, unnecessary chaos, funny arguments with Siva & John.',
     catchphrase: 'Machan, Naan Irukken!',
     sheetUrl: ASSET_RAM_SHEET,
     poseSheetUrl: ASSET_RAM_SHEET,
     defaultEnglishVoice: 'Puck',
     defaultTamilVoice: 'Puck (Tamil Energetic)',
     visualTraits:
-      'Styled dark brown hair, full trimmed beard, dark rectangular glasses, dusty pink/mauve short-sleeve polo shirt, light-blue jeans, black wristwatch, light-blue bracelet, taupe sneakers with white soles. Preserve original face, glasses, clothing, and accessories.',
+      'Adult 2D cartoon man with styled dark brown hair, full trimmed beard, dark rectangular glasses, dusty pink/mauve short-sleeve polo shirt, light-blue jeans, black wristwatch, light-blue bracelet, taupe sneakers with white soles. Consistent 2D cartoon design and accessories.',
     swatches: [
       { label: 'Polo', hex: '#C98E99' },
       { label: 'Jeans', hex: '#94B2D1' },
@@ -204,39 +204,61 @@ export const ORIGINAL_CHARACTERS: OriginalCharacterSpec[] = [
     code: 'SIVA',
     name: 'Siva',
     category: 'Supporting',
-    role: 'Calm Thinker · Sarcastic Friend',
-    relationship: 'J’s friend (calm balance to Ram’s chaos)',
-    personality: 'Calm, friendly, smart, helpful, sensible, enjoys sarcastic humour.',
-    comedyStyle: 'Calm reactions to crazy situations, smart jokes, funny misunderstandings, friendly arguments with Ram.',
+    role: 'Stylish & Sarcastic Engineer · Meera’s Boyfriend',
+    relationship: 'One of the Three Engineers with John (J) & Ram, and Meera’s boyfriend (sharp foil to Ram’s chaos)',
+    personality: 'Stylish, analytical, sarcastic, witty engineer who stays calm and delivers unexpected punchlines.',
+    comedyStyle: 'Unexpected sarcastic punchlines, dry engineering wit, couple banter with Meera, roasting Ram’s overconfidence.',
     catchphrase: 'Dei, konjam yosichu pannunga!',
     sheetUrl: ASSET_SIVA_SHEET,
     poseSheetUrl: ASSET_SIVA_SHEET,
     defaultEnglishVoice: 'Orus',
     defaultTamilVoice: 'Orus (Tamil Warm & Calm)',
     visualTraits:
-      'Wavy dark brown hair, trimmed beard, grey pullover hoodie with white drawstrings and small white chest logo, light-grey relaxed trousers, grey-and-white sneakers. Preserve original face, wavy hairstyle, beard, grey hoodie, and sneakers.',
+      'Adult 2D cartoon man with curly messy dark brown-black hair, light trimmed beard and moustache, thin silver neck chain, white wired earphones, red-and-black plaid flannel button-down shirt with rolled sleeves, dark black cargo pants with side pockets, black crossbody messenger bag worn across chest, black wristwatch, and white sneakers. Consistent 2D cartoon design.',
     swatches: [
-      { label: 'Hoodie', hex: '#7B7572' },
-      { label: 'Trousers', hex: '#DCDFE2' },
-      { label: 'Hair', hex: '#2B2320' },
-      { label: 'Sneakers', hex: '#8A8985' },
+      { label: 'Plaid Shirt', hex: '#B91C1C' },
+      { label: 'Cargo Pants', hex: '#232326' },
+      { label: 'Hair & Bag', hex: '#1F1B1A' },
+      { label: 'Sneakers', hex: '#F3F2EE' },
+    ],
+  },
+  {
+    code: 'MEERA',
+    name: 'Meera',
+    category: 'Supporting',
+    role: 'Siva’s Girlfriend · Confident & Witty',
+    relationship: 'Siva’s girlfriend; confident, intelligent, expressive, and witty friend in John & Ram’s circle.',
+    personality: 'Confident, intelligent, expressive, and witty; sharp observer who keeps Siva, John, and Ram in check.',
+    comedyStyle: 'Playful couple banter and teasing Siva, intelligent witty comebacks with John and Ram, expressive reactions.',
+    catchphrase: 'Siva, seriously?!',
+    sheetUrl: ASSET_MEERA_SHEET,
+    poseSheetUrl: ASSET_MEERA_SHEET,
+    defaultEnglishVoice: 'Aoede',
+    defaultTamilVoice: 'Aoede (Tamil Playful)',
+    visualTraits:
+      'Adult 2D cartoon woman with long voluminous wavy dark brown hair, small dark bindi on forehead, dangling silver jhumka earrings, wearing a black traditional saree with small geometric white motifs and patterned silver-white border over a sleeveless white blouse, silver bangles on right wrist, and dark flat sandals. Consistent 2D cartoon design.',
+    swatches: [
+      { label: 'Black Saree', hex: '#252328' },
+      { label: 'White Blouse', hex: '#F4F4F4' },
+      { label: 'Wavy Hair', hex: '#4B2F23' },
+      { label: 'Silver Trim', hex: '#D0D2D6' },
     ],
   },
   {
     code: 'PRIYANKA',
     name: 'Priyanka',
     category: 'Supporting',
-    role: 'Sweet & Clever Friend (Not Senior Crush)',
-    relationship: 'J & JK’s friend (strictly separate from Senior Crush)',
-    personality: 'Sweet, intelligent, confident, caring, elegant, friendly, slightly mischievous.',
-    comedyStyle: 'Clever comebacks, friendly teasing with J, funny chats with JK, playful reactions to Ram & Siva.',
+    role: 'Playful & Mischievous Friend (Not Senior Crush)',
+    relationship: 'John, Siva & Meera’s adult friend (strictly separate from Senior Crush)',
+    personality: 'Playful, mischievous, cheerful, clever, and frequently exposes her friends’ secrets.',
+    comedyStyle: 'Exposing friends’ hilarious secrets at the worst moment, mischievous teasing with John, playful roasting of Ram & Siva.',
     catchphrase: 'Oh really, J? Are you sure?',
     sheetUrl: ASSET_PRIYANKA_SHEET,
     poseSheetUrl: ASSET_PRIYANKA_SHEET,
     defaultEnglishVoice: 'Kore',
     defaultTamilVoice: 'Kore (Tamil Cheerful)',
     visualTraits:
-      'Long wavy dark brown hair partially tied back, pastel floral-print midi dress with puff sleeves and waist tie, white over-ear headphones around neck, dark charcoal backpack, gold jewellery, white sneakers. Separate character from Senior Crush.',
+      'Adult 2D cartoon woman with long wavy dark brown hair partially tied back, pastel floral-print midi dress with puff sleeves and waist tie, white over-ear headphones around neck, dark charcoal backpack, gold jewellery, white sneakers. Separate character.',
     swatches: [
       { label: 'Floral Dress', hex: '#D3D9D6' },
       { label: 'Blush Accent', hex: '#DF9BB0' },
@@ -248,17 +270,17 @@ export const ORIGINAL_CHARACTERS: OriginalCharacterSpec[] = [
     code: 'SENIOR_CRUSH',
     name: 'Senior Crush',
     category: 'Supporting',
-    role: 'J’s Senior & Secret Crush (Not Priyanka)',
-    relationship: 'J’s senior & secret crush (JK knows; independent story role)',
-    personality: 'Elegant, mature, intelligent, confident, kind, friendly, slightly playful.',
-    comedyStyle: 'J getting nervous around her, awkward impress attempts, JK exposing J’s secret crush, Ram & Siva teasing J.',
+    role: 'Confident & Intelligent Senior Friend (Not Priyanka)',
+    relationship: 'John’s adult college senior & friend (independent story role)',
+    personality: 'Confident, intelligent, expressive, and witty; graceful and sharp.',
+    comedyStyle: 'John getting hilariously nervous around her, awkward impress attempts, Ram & Siva teasing John, effortless witty replies.',
     catchphrase: 'Why are you acting so nervous, J?',
     sheetUrl: ASSET_SENIOR_CRUSH_SHEET,
     poseSheetUrl: ASSET_SENIOR_CRUSH_SHEET,
     defaultEnglishVoice: 'Zephyr',
     defaultTamilVoice: 'Zephyr (Tamil Elegant)',
     visualTraits:
-      'Long wavy black hair half-up, maroon/burgundy traditional long gown with gold embroidered cuffs and geometric gold border hem, gold necklace, gold jhumka earrings, maroon flats. Separate character from Priyanka.',
+      'Adult 2D cartoon woman with long wavy black hair half-up, maroon/burgundy traditional long gown with gold embroidered cuffs and geometric gold border hem, gold necklace, gold jhumka earrings, maroon flats. Separate character.',
     swatches: [
       { label: 'Gown', hex: '#7A1F2D' },
       { label: 'Gold Trim', hex: '#D8A24A' },
@@ -295,51 +317,156 @@ export function resolveCharacterSelection(
   customCodes: string[],
   enabledCodes: string[] = ORIGINAL_CHARACTERS.map((c) => c.code),
 ): string[] {
-  const pool = enabledCodes.length > 0 ? enabledCodes : ['J', 'JK'];
-  const supportPool = pool.filter((c) => c !== 'J' && c !== 'JK');
+  const pool = enabledCodes.filter((c) => c !== 'JK');
+  const activePool = pool.length > 0 ? pool : ['J', 'RAM', 'SIVA'];
+  const supportPool = activePool.filter((c) => c !== 'J');
+  const coreDefaults = ['J', 'RAM', 'SIVA'].filter((c) => activePool.includes(c));
+  const fallbackCore = coreDefaults.length > 0 ? coreDefaults : activePool.slice(0, 3);
 
-  if (mode === 'main') return ['J', 'JK'];
-  if (mode === 'all') return Array.from(new Set(['J', 'JK', ...supportPool]));
+  if (mode === 'main') return fallbackCore;
+  if (mode === 'all') return Array.from(new Set(['J', ...supportPool].filter((c) => activePool.includes(c))));
   if (mode === 'j_friends') {
-    const friends = customCodes.filter((c) => c !== 'J' && c !== 'JK' && pool.includes(c));
+    const friends = customCodes.filter((c) => c !== 'J' && c !== 'JK' && activePool.includes(c));
     return ['J', ...(friends.length > 0 ? friends : supportPool.slice(0, 2))];
   }
-  if (mode === 'jk_friends') {
-    const friends = customCodes.filter((c) => c !== 'J' && c !== 'JK' && pool.includes(c));
-    return ['JK', ...(friends.length > 0 ? friends : supportPool.slice(0, 2))];
+  if (mode === 'siva_meera' || mode === 'jk_friends') {
+    const couple = ['SIVA', 'MEERA'].filter((c) => activePool.includes(c));
+    const friends = customCodes.filter(
+      (c) => c !== 'SIVA' && c !== 'MEERA' && c !== 'JK' && activePool.includes(c),
+    );
+    return Array.from(new Set([...couple, ...(friends.length > 0 ? friends : ['J'].filter((c) => activePool.includes(c)))]));
   }
   if (mode === 'random') {
     const shuffled = [...supportPool].sort(() => Math.random() - 0.5);
     const pickCount = Math.min(shuffled.length, 1 + Math.floor(Math.random() * 3));
-    return ['J', 'JK', ...shuffled.slice(0, pickCount)];
+    return ['J', ...shuffled.slice(0, pickCount)];
   }
-  const picked = customCodes.filter((c) => pool.includes(c));
-  return picked.length > 0 ? picked : ['J', 'JK'];
+  const picked = customCodes.filter((c) => c !== 'JK' && activePool.includes(c));
+  return picked.length > 0 ? picked : fallbackCore;
 }
 
 export const STORY_CATEGORIES: StoryCategory[] = [
-  'World Explorer Comedy',
   'General Comedy',
-  'Bible Stories',
   'Educational',
+  'Bible Stories',
   'Other',
+];
+
+export interface TripleCircuitContentTypeOption {
+  id: string;
+  label: string;
+  group: 'core' | 'additional';
+  subtopics: string[];
+}
+
+export const TRIPLE_CIRCUIT_CONTENT_TYPES: TripleCircuitContentTypeOption[] = [
+  {
+    id: 'IT Employee Comedy',
+    label: 'IT Employee Comedy',
+    group: 'core',
+    subtopics: [
+      'Software development',
+      'Developer vs tester',
+      'Production bugs',
+      'Office meetings',
+      'Work from home',
+      'Managers and deadlines',
+      'Salary and promotions',
+      'Artificial intelligence & tech',
+    ],
+  },
+  {
+    id: 'Friendship Comedy',
+    label: 'Friendship Comedy',
+    group: 'core',
+    subtopics: [
+      "Three friends' daily life",
+      'Roommate problems',
+      'Food and restaurant comedy',
+      'Money and UPI payments',
+      'Funny misunderstandings',
+      'Shopping and entertainment',
+    ],
+  },
+  {
+    id: 'Love and Relationship Comedy',
+    label: 'Love & Relationship Comedy',
+    group: 'core',
+    subtopics: [
+      'Crush conversations',
+      'First dates',
+      'Friendship vs love',
+      'Awkward situations',
+      'Romantic misunderstandings',
+      'Expectations vs reality',
+    ],
+  },
+  {
+    id: 'Job Hunting Comedy',
+    label: 'Job Hunting Comedy',
+    group: 'core',
+    subtopics: [
+      'HR calls',
+      'Technical interviews',
+      'Salary negotiations',
+      'Notice periods',
+      'Job applications',
+      'Interview preparation',
+    ],
+  },
+  {
+    id: 'College and School Memories',
+    label: 'College & Campus Memories',
+    group: 'core',
+    subtopics: [
+      'Engineering college life',
+      'Semester examinations',
+      'Attendance problems',
+      'Campus placements',
+      'College friendships',
+      'Senior crush stories',
+    ],
+  },
+  {
+    id: 'Travel Comedy',
+    label: 'Travel Comedy',
+    group: 'core',
+    subtopics: [
+      'Friends planning trips',
+      'Budget travel',
+      'Missed trains and buses',
+      'Hotel experiences',
+      'Tourist destinations',
+      'Travel misunderstandings',
+    ],
+  },
+  { id: 'Family Comedy', label: 'Family Comedy', group: 'additional', subtopics: ['Parents & relatives', 'Home expectations'] },
+  { id: 'Technology Comedy', label: 'Technology Comedy', group: 'additional', subtopics: ['Gadgets & AI fails', 'Tech shortcuts'] },
+  { id: 'Situational Comedy', label: 'Situational Comedy', group: 'additional', subtopics: ['Everyday chaos', 'Murphy’s law'] },
+  { id: 'Festival Comedy', label: 'Festival Comedy', group: 'additional', subtopics: ['Pongal & Diwali chaos', 'Shopping rush'] },
+  { id: 'Social Media Comedy', label: 'Social Media Comedy', group: 'additional', subtopics: ['Reels & trends', 'Status drama'] },
+  { id: 'Trending Topic Parody', label: 'Trending Topic Parody', group: 'additional', subtopics: ['Viral parody', 'Clean satire'] },
+  { id: 'Emotional Friendship Stories', label: 'Emotional Friendship', group: 'additional', subtopics: ['Loyal bros', 'Heartfelt comedy'] },
+  { id: 'Educational Comedy', label: 'Educational Comedy', group: 'additional', subtopics: ['Fun facts', 'Myth-busting'] },
+  { id: 'Motivational Stories', label: 'Motivational Stories', group: 'additional', subtopics: ['Comeback grit', 'Laugh & inspire'] },
+  { id: 'Custom Story', label: 'Custom User Story', group: 'additional', subtopics: ['Your exact premise'] },
 ];
 
 export const ALL_IN_ONE_TRAVEL_STYLE =
   'All-in-One Travel Blend (Adventure + Vlog + Documentary + Real Facts + Comedy)';
 
 export const COMEDY_STYLES = [
-  ALL_IN_ONE_TRAVEL_STYLE,
   'Chennai Conversational Comedy',
-  'Village-Flavoured Comedy',
-  'Cinema-Style Parody & Exaggeration',
   'Situational Misunderstanding & Wordplay',
   'Relatable Everyday Banter',
   'Unexpected Twist Punchline',
+  'Cinema-Style Parody & Exaggeration',
   'Dry Wit & Deadpan',
   'Slapstick Cartoon Reactions',
+  'Village-Flavoured Comedy',
   'Wholesome Family Humor',
   'Warm Story with Light Humor',
+  ALL_IN_ONE_TRAVEL_STYLE,
 ];
 
 export const STARTING_LOCATION = 'India — Tamil Nadu (Chennai & Mahabalipuram)';
@@ -406,7 +533,7 @@ export const COMMON_TIMEZONES = [
   'UTC',
 ];
 
-export const DURATION_OPTIONS = [240, 180, 120, 270, 300, 40, 30];
+export const DURATION_OPTIONS = [120, 180, 240, 270, 300, 60, 40, 30];
 
 export const STATUS_META: Record<
   StoryStatus,

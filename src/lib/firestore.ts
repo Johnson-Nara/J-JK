@@ -17,6 +17,7 @@ import {
 import type { User } from 'firebase/auth';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
+  ASSET_SIVA_SHEET,
   DEFAULT_TARGET_HANDLE,
   MAX_EPISODE_CLIPS,
   MAX_FLOW_CLIP_SECONDS,
@@ -92,6 +93,10 @@ function jkVoiceMigrationKey(uid: string): string {
   return `jjk_jk_voice_v2_aoede_${uid}`;
 }
 
+function tripleCircuitBiosMigrationKey(uid: string): string {
+  return `triple_circuit_bios_v5_${uid}`;
+}
+
 export async function ensureUserProfile(user: User): Promise<UserProfileDoc> {
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
@@ -104,14 +109,18 @@ export async function ensureUserProfile(user: User): Promise<UserProfileDoc> {
 
       const currentHandleLower = (existing.targetChannelHandle || '').trim().toLowerCase();
       if (
-        (currentHandleLower === '@a-verseforyou' || currentHandleLower === '@johnson-nara') &&
-        !readLocalFlag(`jjk_channel_handle_v3_${user.uid}`)
+        (currentHandleLower === '@j-and-jk' ||
+          currentHandleLower === '@a-verseforyou' ||
+          currentHandleLower === '@johnson-nara' ||
+          !currentHandleLower) &&
+        !readLocalFlag(`triple_circuit_handle_v4_${user.uid}`)
       ) {
         patch.targetChannelHandle = DEFAULT_TARGET_HANDLE;
         nextProfile.targetChannelHandle = DEFAULT_TARGET_HANDLE;
-        writeLocalFlag(`jjk_channel_handle_v3_${user.uid}`);
+        writeLocalFlag(`triple_circuit_handle_v4_${user.uid}`);
       }
 
+      const meeraOrig = ORIGINAL_CHARACTERS.find((o) => o.code === 'MEERA');
       const migKey = profileDefaultsMigrationKey(user.uid);
       if (!readLocalFlag(migKey)) {
         if (existing.defaultLanguage === 'English') {
@@ -119,8 +128,9 @@ export async function ensureUserProfile(user: User): Promise<UserProfileDoc> {
           nextProfile.defaultLanguage = 'Tamil';
         }
         if (!existing.tamilVoiceJK || existing.tamilVoiceJK === 'Autonoe (Tamil Expressive)') {
-          patch.tamilVoiceJK = ORIGINAL_CHARACTERS[1].defaultTamilVoice;
-          nextProfile.tamilVoiceJK = ORIGINAL_CHARACTERS[1].defaultTamilVoice;
+          const defaultFemTamil = meeraOrig?.defaultTamilVoice || 'Aoede (Tamil Playful)';
+          patch.tamilVoiceJK = defaultFemTamil;
+          nextProfile.tamilVoiceJK = defaultFemTamil;
         }
         writeLocalFlag(migKey);
       }
@@ -141,7 +151,9 @@ export async function ensureUserProfile(user: User): Promise<UserProfileDoc> {
       defaultTimezone: clampStr(detectBrowserTimezone(), 80),
       targetChannelHandle: DEFAULT_TARGET_HANDLE,
       tamilVoiceJ: ORIGINAL_CHARACTERS[0].defaultTamilVoice,
-      tamilVoiceJK: ORIGINAL_CHARACTERS[1].defaultTamilVoice,
+      tamilVoiceJK:
+        ORIGINAL_CHARACTERS.find((o) => o.code === 'MEERA')?.defaultTamilVoice ||
+        'Aoede (Tamil Playful)',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -230,31 +242,59 @@ export async function loadOrSeedOriginalCharacters(uid: string): Promise<Charact
       combined = [...existing, ...seeded];
     }
 
-    const voiceMigKey = jkVoiceMigrationKey(uid);
-    if (!readLocalFlag(voiceMigKey)) {
-      const jkChar = combined.find((c) => c.code === 'JK' && c.isLockedOriginal);
-      if (jkChar) {
-        const jkPatch: UpdateData<DocumentData> = {};
-        const nextJK: CharacterDoc = { ...jkChar };
-        if (jkChar.englishVoice === 'Autonoe') {
-          jkPatch.englishVoice = ORIGINAL_CHARACTERS[1].defaultEnglishVoice;
-          nextJK.englishVoice = ORIGINAL_CHARACTERS[1].defaultEnglishVoice;
-        }
-        if (jkChar.tamilVoice === 'Autonoe (Tamil Expressive)') {
-          jkPatch.tamilVoice = ORIGINAL_CHARACTERS[1].defaultTamilVoice;
-          nextJK.tamilVoice = ORIGINAL_CHARACTERS[1].defaultTamilVoice;
-        }
-        if (Object.keys(jkPatch).length > 0) {
-          jkPatch.updatedAt = serverTimestamp();
-          await updateDoc(doc(db, colPath, jkChar.id), jkPatch).catch(() => {});
-          combined = combined.map((c) => (c.id === jkChar.id ? nextJK : c));
-        }
+    // Disable legacy JK character in Firestore (cannot delete isLockedOriginal docs per rules)
+    const jkChar = combined.find((c) => c.code === 'JK');
+    if (jkChar && jkChar.enabled !== false) {
+      await updateDoc(doc(db, colPath, jkChar.id), {
+        enabled: false,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+
+    // Sync updated Triple Circuit cast bios + sheets when stale or once per v5 migration
+    const hasSyncedV5 = readLocalFlag(tripleCircuitBiosMigrationKey(uid));
+    let anySynced = false;
+    for (const code of ['J', 'RAM', 'SIVA', 'MEERA', 'PRIYANKA', 'SENIOR_CRUSH'] as const) {
+      const orig = ORIGINAL_CHARACTERS.find((o) => o.code === code);
+      const charDoc = combined.find((c) => c.code === code);
+      if (!orig || !charDoc) continue;
+      const staleBio =
+        (code === 'SIVA' &&
+          (charDoc.referenceImageUrl !== ASSET_SIVA_SHEET ||
+            !charDoc.relationship?.includes('Meera') ||
+            !charDoc.role?.includes('Engineer'))) ||
+        (code === 'J' &&
+          (!charDoc.name?.includes('John') || !charDoc.role?.includes('Engineer'))) ||
+        (code === 'RAM' && !charDoc.role?.includes('Engineer')) ||
+        (code === 'SENIOR_CRUSH' && charDoc.comedyStyle?.includes('JK')) ||
+        !hasSyncedV5;
+      if (staleBio) {
+        const charPatch = {
+          name: clampStr(orig.name, 80),
+          role: clampStr(orig.role, 120),
+          relationship: clampStr(orig.relationship, 300),
+          personality: clampStr(orig.personality, 500),
+          comedyStyle: clampStr(orig.comedyStyle, 500),
+          catchphrase: clampStr(orig.catchphrase, 160),
+          referenceImageUrl: clampStr(orig.sheetUrl, 500),
+          poseSheetUrl: clampStr(orig.poseSheetUrl || orig.sheetUrl, 500),
+          visualTraits: clampStr(orig.visualTraits, 1200),
+        };
+        await updateDoc(doc(db, colPath, charDoc.id), {
+          ...charPatch,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        combined = combined.map((c) => (c.id === charDoc.id ? { ...c, ...charPatch } : c));
+        anySynced = true;
       }
-      writeLocalFlag(voiceMigKey);
+    }
+    if (anySynced && !hasSyncedV5) {
+      writeLocalFlag(tripleCircuitBiosMigrationKey(uid));
     }
 
     const orderMap = new Map(ORIGINAL_CHARACTERS.map((c, idx) => [c.code, idx]));
     return combined
+      .filter((c) => c.code !== 'JK')
       .map((c) => {
         const canonical = ORIGINAL_CHARACTERS.find((o) => o.code === c.code);
         if (!canonical) return c;
@@ -1385,13 +1425,18 @@ export async function saveYouTubeShort(
   const ref = doc(db, 'youtube_shorts', docId);
   try {
     const fields = {
-      title: clampStr(payload.title || 'J & JK Quick Short', 140),
+      title: clampStr(payload.title || 'Triple Circuit Quick Short', 140),
       topic: clampStr(payload.topic || '', 300),
       vibe: clampStr(payload.vibe || '', 80),
       language: payload.language === 'English' ? ('English' as const) : ('Tamil' as const),
       targetDurationSec: Math.min(60, Math.max(20, Math.round(Number(payload.targetDurationSec) || 20))),
       voiceJ: clampStr(payload.voiceJ || ORIGINAL_CHARACTERS[0].defaultTamilVoice, 100),
-      voiceJK: clampStr(payload.voiceJK || ORIGINAL_CHARACTERS[1].defaultTamilVoice, 100),
+      voiceJK: clampStr(
+        payload.voiceJK ||
+          ORIGINAL_CHARACTERS.find((o) => o.code === 'MEERA')?.defaultTamilVoice ||
+          'Aoede (Tamil Playful)',
+        100,
+      ),
       hook: clampStr(payload.hook || '', 500),
       fullScript: clampStr(payload.fullScript || '', 5000),
       punchline: clampStr(payload.punchline || '', 500),
@@ -1463,7 +1508,7 @@ export async function saveMemeComic(
   const ref = doc(db, 'meme_comics', docId);
   try {
     const fields = {
-      title: clampStr(payload.title || 'J & JK Funny Comic', 120),
+      title: clampStr(payload.title || 'Triple Circuit Funny Comic', 120),
       topic: clampStr(payload.topic || '', 280),
       category: clampStr(payload.category || 'Everyday Relatable', 80),
       punchlineSummary: clampStr(payload.punchlineSummary || '', 260),

@@ -1,10 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Compass,
   Copy,
   ExternalLink,
   Link2,
@@ -46,21 +45,19 @@ import { apiGenerateStoryIdea, apiSynthesizeVoicePreview, unlockAudioContext } f
 import { formatDurationLabel, formatTimestamp } from '@/lib/utils';
 import {
   AI_MODEL_OPTIONS,
-  ALL_IN_ONE_TRAVEL_STYLE,
-  ASSET_DUO_SHEET,
+  ASSET_SIVA_SHEET,
   COMEDY_STYLES,
+  DEFAULT_CHANNEL_NAME,
   DEFAULT_TARGET_HANDLE,
   DURATION_OPTIONS,
   ENGLISH_VOICE_PRESETS_J,
   ENGLISH_VOICE_PRESETS_JK,
   ORIGINAL_CHARACTERS,
-  STARTING_LOCATION,
   STATUS_META,
   STORY_CATEGORIES,
   TAMIL_VOICE_PRESETS_J,
   TAMIL_VOICE_PRESETS_JK,
   TARGET_AUDIENCES,
-  WORLD_JOURNEY_STOPS,
   type AIProvider,
   type CharacterDoc,
   type CharacterSelectionMode,
@@ -95,11 +92,6 @@ interface StudioViewProps {
       characterIds: string[];
       voiceJ: string;
       voiceJK: string;
-      episodeNumber?: number;
-      location?: string;
-      previousStoryId?: string;
-      previousEpisodeEnding?: string;
-      nextDestination?: string;
       scriptModel?: AIProvider;
     },
     autoGenerateScript: boolean,
@@ -123,35 +115,13 @@ export function StudioView({
   onOpenStory,
   onDeleteStory,
 }: StudioViewProps) {
-  const worldStories = useMemo(
-    () =>
-      stories
-        .filter((s) => s.category === 'World Explorer Comedy' || Boolean(s.episodeNumber))
-        .sort((a, b) => (b.episodeNumber || 0) - (a.episodeNumber || 0)),
-    [stories],
-  );
-  const latestContinuityStory = worldStories[0] || stories[0] || null;
-  const suggestedEpisodeNumber = useMemo(() => {
-    const maxEp = worldStories.reduce((m, s) => Math.max(m, s.episodeNumber || 0), 0);
-    return maxEp > 0 ? maxEp + 1 : 1;
-  }, [worldStories]);
-
-  const suggestedLocation = useMemo(() => {
-    if (worldStories.length === 0) return STARTING_LOCATION;
-    const latest = worldStories[0];
-    if (latest.nextDestination?.trim()) return latest.nextDestination.trim();
-    const visited = new Set(worldStories.map((s) => (s.location || '').toLowerCase()));
-    const nextUnvisited = WORLD_JOURNEY_STOPS.find((stop) => !visited.has(stop.toLowerCase()));
-    return nextUnvisited || STARTING_LOCATION;
-  }, [worldStories]);
-
   const [title, setTitle] = useState('');
   const [idea, setIdea] = useState('');
-  const [category, setCategory] = useState<StoryCategory>('World Explorer Comedy');
+  const [category, setCategory] = useState<StoryCategory>('General Comedy');
   const [language, setLanguage] = useState<StoryLanguage>(profile.defaultLanguage || 'Tamil');
   const [targetAudience, setTargetAudience] = useState(TARGET_AUDIENCES[0]);
-  const [targetDurationSec, setTargetDurationSec] = useState<number>(270);
-  const [comedyStyle, setComedyStyle] = useState(ALL_IN_ONE_TRAVEL_STYLE);
+  const [targetDurationSec, setTargetDurationSec] = useState<number>(120);
+  const [comedyStyle, setComedyStyle] = useState(COMEDY_STYLES[0]);
   const [deleteTarget, setDeleteTarget] = useState<StoryDoc | null>(null);
   const [deletingStory, setDeletingStory] = useState(false);
 
@@ -168,32 +138,19 @@ export function StudioView({
     }
   };
   const [scriptModel, setScriptModel] = useState<AIProvider>('gemini');
-  const [episodeNumber, setEpisodeNumber] = useState<number>(suggestedEpisodeNumber);
-  const [locationPreset, setLocationPreset] = useState<string>(
-    WORLD_JOURNEY_STOPS.includes(suggestedLocation) ? suggestedLocation : '__custom__',
-  );
-  const [customLocation, setCustomLocation] = useState<string>(
-    WORLD_JOURNEY_STOPS.includes(suggestedLocation) ? '' : suggestedLocation,
-  );
-  const [previousStoryId, setPreviousStoryId] = useState<string>(
-    worldStories[0]?.id || '',
-  );
-  const [previousEpisodeEnding, setPreviousEpisodeEnding] = useState<string>(
-    worldStories[0]?.endingSummary || '',
-  );
-  const [nextDestination, setNextDestination] = useState<string>('');
   const [castMode, setCastMode] = useState<CharacterSelectionMode>('main');
-  const [selectedChars, setSelectedChars] = useState<string[]>(['J', 'JK']);
+  const [selectedChars, setSelectedChars] = useState<string[]>(['J', 'RAM', 'SIVA']);
   const [voiceJ, setVoiceJ] = useState(
     language === 'Tamil'
       ? profile.tamilVoiceJ || ORIGINAL_CHARACTERS[0].defaultTamilVoice
       : ORIGINAL_CHARACTERS[0].defaultEnglishVoice,
   );
-  const [voiceJK, setVoiceJK] = useState(
-    language === 'Tamil'
-      ? profile.tamilVoiceJK || ORIGINAL_CHARACTERS[1].defaultTamilVoice
-      : ORIGINAL_CHARACTERS[1].defaultEnglishVoice,
-  );
+  const [voiceJK, setVoiceJK] = useState(() => {
+    const origMeera = ORIGINAL_CHARACTERS.find((c) => c.code === 'MEERA');
+    return language === 'Tamil'
+      ? profile.tamilVoiceJK || origMeera?.defaultTamilVoice || 'Aoede (Tamil Playful)'
+      : origMeera?.defaultEnglishVoice || 'Aoede';
+  });
   const [submitting, setSubmitting] = useState(false);
   const [generatingIdea, setGeneratingIdea] = useState(false);
   const [ideaError, setIdeaError] = useState<string | null>(null);
@@ -210,62 +167,12 @@ export function StudioView({
     swatches?: Array<{ label: string; hex: string }>;
   } | null>(null);
 
-  // Sync smart defaults when stories finish loading or after creating a new episode
-  useEffect(() => {
-    setEpisodeNumber(suggestedEpisodeNumber);
-    if (WORLD_JOURNEY_STOPS.includes(suggestedLocation)) {
-      setLocationPreset(suggestedLocation);
-      setCustomLocation('');
-    } else {
-      setLocationPreset('__custom__');
-      setCustomLocation(suggestedLocation);
-    }
-    if (worldStories[0]) {
-      setPreviousStoryId(worldStories[0].id);
-      setPreviousEpisodeEnding(
-        worldStories[0].endingSummary ||
-          `At the end of "${worldStories[0].title}"${worldStories[0].location ? ` in ${worldStories[0].location}` : ''}, J & JK wrapped up their adventure${worldStories[0].nextDestination ? ` and set off for ${worldStories[0].nextDestination}` : ''}.`,
-      );
-    }
-  }, [suggestedEpisodeNumber, suggestedLocation, worldStories]);
-
-  const effectiveLocation =
-    locationPreset === '__custom__'
-      ? customLocation.trim() || STARTING_LOCATION
-      : locationPreset;
-
-  const handleSelectPreviousEpisode = (storyId: string) => {
-    if (storyId === '__none__') {
-      setPreviousStoryId('');
-      setPreviousEpisodeEnding('');
-      return;
-    }
-    setPreviousStoryId(storyId);
-    const found = stories.find((s) => s.id === storyId);
-    if (!found) return;
-    if (found.endingSummary?.trim()) {
-      setPreviousEpisodeEnding(found.endingSummary.trim());
-    } else {
-      setPreviousEpisodeEnding(
-        `Continuing right after "${found.title}"${found.location ? ` (${found.location})` : ''}: ${found.idea.slice(0, 260)}`,
-      );
-    }
-    if (found.nextDestination?.trim()) {
-      if (WORLD_JOURNEY_STOPS.includes(found.nextDestination.trim())) {
-        setLocationPreset(found.nextDestination.trim());
-        setCustomLocation('');
-      } else {
-        setLocationPreset('__custom__');
-        setCustomLocation(found.nextDestination.trim());
-      }
-    }
-  };
-
   const handleLanguageChange = (next: StoryLanguage) => {
     setLanguage(next);
+    const origMeera = ORIGINAL_CHARACTERS.find((c) => c.code === 'MEERA');
     if (next === 'English') {
       setVoiceJ(ORIGINAL_CHARACTERS[0].defaultEnglishVoice);
-      setVoiceJK(ORIGINAL_CHARACTERS[1].defaultEnglishVoice);
+      setVoiceJK(origMeera?.defaultEnglishVoice || 'Aoede');
     } else {
       setVoiceJ(profile.tamilVoiceJ || TAMIL_VOICE_PRESETS_J[0]);
       setVoiceJK(profile.tamilVoiceJK || TAMIL_VOICE_PRESETS_JK[0]);
@@ -274,7 +181,7 @@ export function StudioView({
 
   const handleAutoGenerateIdea = async (
     topicHint?: string,
-  ): Promise<{ title: string; idea: string; nextDestination?: string } | null> => {
+  ): Promise<{ title: string; idea: string } | null> => {
     setGeneratingIdea(true);
     setIdeaError(null);
     try {
@@ -309,19 +216,13 @@ export function StudioView({
         previousTitles: avoid,
         topicHint: topicHint?.trim() || undefined,
         provider: scriptModel,
-        episodeNumber,
-        location: effectiveLocation,
-        previousEpisodeEnding: previousEpisodeEnding.trim() || undefined,
       });
       setTitle(generated.title);
       setIdea(generated.idea);
-      if (generated.nextDestination?.trim()) {
-        setNextDestination(generated.nextDestination.trim());
-      }
       setRecentGeneratedTitles((prev) => [generated.title, ...prev].slice(0, 12));
       const usedProvider = generated.generatedBy || scriptModel;
       const modelLabel = AI_MODEL_OPTIONS.find((m) => m.id === usedProvider)?.label || 'AI';
-      toast.success(`Generated Ep ${episodeNumber} concept using ${modelLabel}!`);
+      toast.success(`Generated story concept using ${modelLabel}!`);
       if (generated.fallbackNotice) {
         toast.warning(generated.fallbackNotice);
       }
@@ -367,11 +268,11 @@ export function StudioView({
   const getVoiceSampleText = (charCode: 'J' | 'JK') =>
     language === 'Tamil'
       ? charCode === 'J'
-        ? 'ஹே ஜே.கே! இன்று என் காபி கப்பை யார் எடுத்தது?'
-        : 'நானில்லை ஜே... ஆனா அந்த கப் ரொம்ப சூப்பரா இருந்தது!'
+        ? 'ஹே சிவா, மீரா! இன்னைக்கு என் பிளானை கேளுங்க!'
+        : 'சிவா, இவன் சொல்றதை மட்டும் நம்பிடாத!'
       : charCode === 'J'
-        ? 'Hey JK, wait a second—did you seriously drink my iced coffee again?'
-        : 'Me? Never! I was just protecting it from getting warm.';
+        ? 'Hey Siva and Meera, trust me—I actually have a great plan!'
+        : 'Siva, seriously? Whenever J says trust me, we end up in trouble.';
 
   const handleTestVoice = async (charCode: 'J' | 'JK') => {
     unlockAudioContext();
@@ -390,13 +291,13 @@ export function StudioView({
         voiceName: baseVoiceName,
         style:
           charCode === 'J'
-            ? 'Playful, expressive young male cartoon character with crisp comedic timing'
-            : 'Witty, cheerful young female cartoon character with bright comedic timing',
+            ? 'Playful, expressive adult male cartoon character with crisp comedic timing'
+            : 'Witty, expressive adult female cartoon character with bright comedic timing',
       });
       const url = URL.createObjectURL(result.blob);
       const rendered: RenderedAudioSample = {
         id: `${charCode}-${baseVoiceName}-${Date.now()}`,
-        label: `${charCode} · ${rawVoice} (${language})`,
+        label: `${charCode === 'J' ? 'J' : 'Meera'} · ${rawVoice} (${language})`,
         text: sampleText,
         blob: result.blob,
         url,
@@ -419,7 +320,6 @@ export function StudioView({
   const handleSubmit = async (autoGenerateScript: boolean) => {
     let finalTitle = title.trim();
     let finalIdea = idea.trim();
-    let finalNextDest = nextDestination.trim();
 
     setSubmitting(true);
     try {
@@ -430,7 +330,6 @@ export function StudioView({
         if (!generated) return;
         finalTitle = finalTitle || generated.title;
         finalIdea = finalIdea.length >= 8 ? finalIdea : generated.idea;
-        finalNextDest = finalNextDest || generated.nextDestination || '';
       }
 
       await onCreateStory(
@@ -445,18 +344,12 @@ export function StudioView({
           characterIds: selectedChars,
           voiceJ,
           voiceJK,
-          episodeNumber,
-          location: effectiveLocation,
-          previousStoryId: previousStoryId || undefined,
-          previousEpisodeEnding: previousEpisodeEnding.trim() || undefined,
-          nextDestination: finalNextDest || undefined,
           scriptModel,
         },
         autoGenerateScript,
       );
       setTitle('');
       setIdea('');
-      setNextDestination('');
     } finally {
       setSubmitting(false);
     }
@@ -505,14 +398,14 @@ export function StudioView({
           size="sm"
           onClick={() =>
             setLightbox({
-              title: 'J & JK Duo Reference Sheet (Locked)',
-              subtitle: 'Original saved duo design — never alter faces, hair, clothing, or proportions.',
-              imageUrl: ASSET_DUO_SHEET,
+              title: 'Siva — Character Model Sheet (Locked)',
+              subtitle: 'Original saved Triple Circuit design — never alter faces, hair, clothing, or proportions.',
+              imageUrl: ASSET_SIVA_SHEET,
             })
           }
         >
           <Maximize2 className="h-3.5 w-3.5" />
-          View Duo Sheet
+          View Siva Sheet
         </Button>
       </div>
 
@@ -724,10 +617,10 @@ export function StudioView({
           <CardHeader>
             <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
               <div>
-                <CardTitle>Create New Episode</CardTitle>
+                <CardTitle>Create New Story</CardTitle>
                 <CardDescription className="mt-1">
-                  4–5 minute J &amp; JK World Explorer episodes — one destination per story, blending
-                  funny travel adventure, real facts, comedy vlog, and animated documentary.
+                  {DEFAULT_CHANNEL_NAME} animated stories with John, Ram &amp; Siva — everyday
+                  adventures, engineering humour, office comedy, and unexpected twists.
                 </CardDescription>
               </div>
               <Button
@@ -816,130 +709,6 @@ export function StudioView({
               )}
             </div>
 
-            {/* World Journey Destination & Episode Continuity */}
-            <div className="rounded-xl border border-border bg-[#FAFAFC] p-4 space-y-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                  <Compass className="h-3.5 w-3.5 text-primary" />
-                  World Explorer Route &amp; Episode Continuity
-                </span>
-                <span className="text-[11px] text-muted-foreground">
-                  Journey starts in India (Tamil Nadu) · One place per episode
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                <div className="sm:col-span-3 space-y-1">
-                  <Label htmlFor="episode-num">Episode #</Label>
-                  <Input
-                    id="episode-num"
-                    type="number"
-                    min={1}
-                    max={999}
-                    value={episodeNumber}
-                    onChange={(e) => setEpisodeNumber(Math.max(1, Number(e.target.value) || 1))}
-                    className="bg-white font-mono"
-                  />
-                </div>
-                <div className="sm:col-span-9 space-y-1">
-                  <Label>Featured place (one location per story)</Label>
-                  <Select value={locationPreset} onValueChange={setLocationPreset}>
-                    <SelectTrigger className="bg-white">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {WORLD_JOURNEY_STOPS.map((stop, idx) => (
-                        <SelectItem key={stop} value={stop}>
-                          {idx === 0 ? `${stop} (Start)` : stop}
-                        </SelectItem>
-                      ))}
-                      <SelectItem value="__custom__">Custom world place...</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-              </div>
-
-              {locationPreset === '__custom__' && (
-                <div className="space-y-1">
-                  <Label htmlFor="custom-loc">Custom destination</Label>
-                  <Input
-                    id="custom-loc"
-                    className="bg-white"
-                    placeholder="e.g., Morocco — Marrakech Markets or New Zealand — Queenstown"
-                    maxLength={160}
-                    value={customLocation}
-                    onChange={(e) => setCustomLocation(e.target.value)}
-                  />
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <Label>Continues from previous episode</Label>
-                  <Select
-                    value={previousStoryId || '__none__'}
-                    onValueChange={handleSelectPreviousEpisode}
-                  >
-                    <SelectTrigger className="bg-white">
-                      <SelectValue placeholder="Series premiere (no prior episode)" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="__none__">
-                        None — Series premiere (Start in Tamil Nadu)
-                      </SelectItem>
-                      {stories.map((s) => (
-                        <SelectItem key={s.id} value={s.id}>
-                          {s.episodeNumber ? `Ep ${s.episodeNumber}: ` : ''}
-                          {s.title}
-                          {s.location ? ` (${s.location.split('(')[0].trim()})` : ''}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-1">
-                  <Label htmlFor="next-dest">Next episode teaser destination (optional)</Label>
-                  <Input
-                    id="next-dest"
-                    className="bg-white"
-                    placeholder="Auto-suggested at episode end"
-                    maxLength={160}
-                    value={nextDestination}
-                    onChange={(e) => setNextDestination(e.target.value)}
-                  />
-                </div>
-              </div>
-
-              {(previousStoryId || previousEpisodeEnding || latestContinuityStory) && (
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <Label htmlFor="prev-ending">
-                      Previous episode ending (new script picks up right here)
-                    </Label>
-                    {!previousStoryId && latestContinuityStory && (
-                      <button
-                        type="button"
-                        onClick={() => handleSelectPreviousEpisode(latestContinuityStory.id)}
-                        className="text-[11px] text-primary hover:underline cursor-pointer"
-                      >
-                        Load latest ending
-                      </button>
-                    )}
-                  </div>
-                  <Textarea
-                    id="prev-ending"
-                    rows={2}
-                    maxLength={2000}
-                    className="bg-white text-xs"
-                    placeholder="Leave blank for Episode 1 launch in India (Tamil Nadu), or paste/load the previous episode's final scene so Scene 1 continues directly."
-                    value={previousEpisodeEnding}
-                    onChange={(e) => setPreviousEpisodeEnding(e.target.value)}
-                  />
-                </div>
-              )}
-            </div>
-
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <Label htmlFor="story-title">Story title</Label>
@@ -949,7 +718,7 @@ export function StudioView({
               </div>
               <Input
                 id="story-title"
-                placeholder={`Click Auto-Generate above or type your Ep ${episodeNumber} title...`}
+                placeholder="Click Auto-Generate above or type your story title..."
                 maxLength={140}
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
@@ -975,7 +744,7 @@ export function StudioView({
                 id="story-idea"
                 rows={4}
                 maxLength={3000}
-                placeholder="Auto-generated travel adventure, real facts, vlog comedy twist, punchline, and next-stop cliffhanger will appear here..."
+                placeholder="Auto-generated story setup, comedy escalation, unexpected twist, and final punchline will appear here..."
                 value={idea}
                 onChange={(e) => setIdea(e.target.value)}
               />
@@ -1035,7 +804,7 @@ export function StudioView({
               </div>
 
               <div className="space-y-1.5">
-                <Label>Target duration (4–5 min series)</Label>
+                <Label>Target duration</Label>
                 <Select
                   value={String(targetDurationSec)}
                   onValueChange={(v) => setTargetDurationSec(Number(v))}
@@ -1047,15 +816,19 @@ export function StudioView({
                     {DURATION_OPTIONS.map((sec) => (
                       <SelectItem key={sec} value={String(sec)}>
                         {formatDurationLabel(sec)}
-                        {sec === 270
-                          ? ' (Recommended · 4.5 min)'
-                          : sec === 240
-                            ? ' (4 min)'
-                            : sec === 300
-                              ? ' (5 min)'
-                              : sec <= 40
-                                ? ' (Short clip)'
-                                : ''}
+                        {sec === 120
+                          ? ' (2 min)'
+                          : sec === 180
+                            ? ' (3 min)'
+                            : sec === 240
+                              ? ' (4 min)'
+                              : sec === 270
+                                ? ' (4.5 min)'
+                                : sec === 300
+                                  ? ' (5 min)'
+                                  : sec <= 60
+                                    ? ' (Short)'
+                                    : ''}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -1135,7 +908,7 @@ export function StudioView({
 
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <Label>JK (Girl) voice</Label>
+                    <Label>Meera (Female Lead) voice</Label>
                     <button
                       type="button"
                       onClick={() => void handleTestVoice('JK')}
@@ -1152,21 +925,24 @@ export function StudioView({
                     </SelectTrigger>
                     <SelectContent>
                       {(language === 'English' ? ENGLISH_VOICE_PRESETS_JK : TAMIL_VOICE_PRESETS_JK).map(
-                        (v) => (
-                          <SelectItem key={v} value={v}>
-                            {v}
-                            {v === ORIGINAL_CHARACTERS[1].defaultEnglishVoice ||
-                            v === ORIGINAL_CHARACTERS[1].defaultTamilVoice
-                              ? ' (Default)'
-                              : ''}
-                          </SelectItem>
-                        ),
+                        (v) => {
+                          const origMeera = ORIGINAL_CHARACTERS.find((c) => c.code === 'MEERA');
+                          const isDefault =
+                            v === (origMeera?.defaultEnglishVoice || 'Aoede') ||
+                            v === (origMeera?.defaultTamilVoice || 'Aoede (Tamil Playful)');
+                          return (
+                            <SelectItem key={v} value={v}>
+                              {v}
+                              {isDefault ? ' (Default)' : ''}
+                            </SelectItem>
+                          );
+                        },
                       )}
                     </SelectContent>
                   </Select>
                   <AudioSamplePlayer
                     loading={previewingVoice === 'JK'}
-                    loadingLabel={`Rendering JK (${voiceJK.split(' ')[0]}) sample...`}
+                    loadingLabel={`Rendering Meera (${voiceJK.split(' ')[0]}) sample...`}
                     sample={voiceSamples.JK || null}
                     error={voiceSampleErrors.JK || null}
                     fallbackText={getVoiceSampleText('JK')}
@@ -1230,7 +1006,7 @@ export function StudioView({
               const displayVoice =
                 char.code === 'J'
                   ? voiceJ
-                  : char.code === 'JK'
+                  : char.code === 'MEERA'
                     ? voiceJK
                     : language === 'Tamil'
                       ? saved?.tamilVoice || char.defaultTamilVoice
@@ -1328,7 +1104,7 @@ export function StudioView({
             <div className="px-6 py-12 text-center border-t border-border">
               <p className="text-sm font-medium text-foreground">No stories created yet</p>
               <p className="mt-1 text-xs text-muted-foreground">
-                Use the form above to draft your first 30–40 second J &amp; JK cartoon episode.
+                Use the form above to draft your first {DEFAULT_CHANNEL_NAME} cartoon story.
               </p>
             </div>
           ) : (
@@ -1364,18 +1140,8 @@ export function StudioView({
                                 aria-label="Active story"
                               />
                             )}
-                            {s.episodeNumber ? (
-                              <span className="font-mono text-xs text-primary mr-1.5">
-                                Ep {s.episodeNumber}
-                              </span>
-                            ) : null}
                             {s.title}
                           </div>
-                          {s.location && (
-                            <p className="text-[11px] font-normal text-muted-foreground truncate mt-0.5">
-                              {s.location}
-                            </p>
-                          )}
                         </td>
                         <td className="py-3 px-4 text-xs text-muted-foreground whitespace-nowrap">
                           {s.category}
@@ -1459,7 +1225,7 @@ export function StudioView({
             <DialogDescription>
               This permanently removes{' '}
               <span className="font-medium text-foreground">{deleteTarget?.title}</span> and its
-              draft script and scene prompts from your studio. Published episodes cannot be deleted.
+              draft script and scene prompts from your studio. Published stories cannot be deleted.
             </DialogDescription>
           </DialogHeader>
           <div className="mt-4 flex flex-col-reverse sm:flex-row sm:justify-end gap-2">

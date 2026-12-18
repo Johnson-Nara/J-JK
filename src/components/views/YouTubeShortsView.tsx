@@ -7,6 +7,7 @@ import {
   Download,
   ExternalLink,
   Film,
+  Loader2,
   Plus,
   RefreshCw,
   Save,
@@ -35,6 +36,7 @@ import {
   apiGenerateShortScript,
   apiGetRenderJob,
   apiGetYouTubeUploadJob,
+  apiEnhanceShortRender,
   apiPromoteShortRender,
   apiStartRender,
   apiStartYouTubeUpload,
@@ -52,10 +54,14 @@ import {
   saveYouTubeShort,
 } from '@/lib/firestore';
 import { formatBytes } from '@/lib/utils';
+import { sanitizeCompleteFlowPrompt } from '@/lib/flowClipRules';
 import {
   ASSET_J_SHEET,
-  ASSET_JK_SHEET,
+  ASSET_MEERA_SHEET,
+  ASSET_RAM_SHEET,
+  ASSET_SIVA_SHEET,
   DEFAULT_TARGET_HANDLE,
+  MAX_FLOW_CLIP_SECONDS,
   ORIGINAL_CHARACTERS,
   type CharacterDoc,
   type CharacterSelectionMode,
@@ -96,7 +102,7 @@ const SHORT_VIBES = [
 const SHORT_DURATIONS = [20, 30, 40, 45, 50, 60] as const;
 const MIN_SHORT_SEC = 20;
 const MAX_SHORT_SEC = 60;
-const MAX_SHORT_CLIPS = 6;
+const MAX_SHORT_CLIPS = 8;
 
 const SHORT_MODEL_OPTIONS: Array<{
   id: ShortAIModel;
@@ -151,7 +157,8 @@ function resolveCharacterVoices(
   characters: CharacterDoc[],
 ): { voiceJ: string; voiceJK: string } {
   const charJ = characters.find((c) => c.code === 'J');
-  const charJK = characters.find((c) => c.code === 'JK');
+  const charMeera = characters.find((c) => c.code === 'MEERA');
+  const origMeera = ORIGINAL_CHARACTERS.find((c) => c.code === 'MEERA');
   if (language === 'Tamil') {
     return {
       voiceJ:
@@ -160,13 +167,15 @@ function resolveCharacterVoices(
         ORIGINAL_CHARACTERS[0].defaultTamilVoice,
       voiceJK:
         profile.tamilVoiceJK ||
-        charJK?.tamilVoice ||
-        ORIGINAL_CHARACTERS[1].defaultTamilVoice,
+        charMeera?.tamilVoice ||
+        origMeera?.defaultTamilVoice ||
+        'Aoede (Tamil Playful)',
     };
   }
   return {
     voiceJ: charJ?.englishVoice || ORIGINAL_CHARACTERS[0].defaultEnglishVoice,
-    voiceJK: charJK?.englishVoice || ORIGINAL_CHARACTERS[1].defaultEnglishVoice,
+    voiceJK:
+      charMeera?.englishVoice || origMeera?.defaultEnglishVoice || 'Aoede',
   };
 }
 
@@ -236,7 +245,7 @@ export function YouTubeShortsView({
   const [targetDurationSec, setTargetDurationSec] = useState<number>(20);
   const [vibe, setVibe] = useState<string>(SHORT_VIBES[0]);
   const [castMode, setCastMode] = useState<CharacterSelectionMode>('main');
-  const [selectedChars, setSelectedChars] = useState<string[]>(['J', 'JK']);
+  const [selectedChars, setSelectedChars] = useState<string[]>(['J', 'RAM', 'SIVA']);
   const [shortModel, setShortModel] = useState<ShortAIModel>('gemini');
   const [topic, setTopic] = useState<string>('');
   const [title, setTitle] = useState<string>('');
@@ -260,8 +269,8 @@ export function YouTubeShortsView({
   // Review, SEO & Approval fields
   const [seoTitle, setSeoTitle] = useState<string>('');
   const [description, setDescription] = useState<string>('');
-  const [tagsText, setTagsText] = useState<string>('shorts, youtube shorts, J and JK, cartoon comedy');
-  const [hashtags, setHashtags] = useState<string[]>(['#Shorts', '#JandJK']);
+  const [tagsText, setTagsText] = useState<string>('shorts, youtube shorts, Triple Circuit, Tamil comedy, 2d cartoon');
+  const [hashtags, setHashtags] = useState<string[]>(['#Shorts', '#TripleCircuit']);
   const [privacyStatus, setPrivacyStatus] = useState<'private' | 'unlisted' | 'public'>('public');
   const [publishMode, setPublishMode] = useState<'now' | 'schedule'>('now');
   const [scheduledLocal, setScheduledLocal] = useState<string>('');
@@ -277,6 +286,7 @@ export function YouTubeShortsView({
   // Action states
   const [generating, setGenerating] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [enhancingQuality, setEnhancingQuality] = useState<'hd' | '4k' | null>(null);
   const [copiedClip, setCopiedClip] = useState<number | null>(null);
   const [playingClipAudio, setPlayingClipAudio] = useState<number | null>(null);
   const [clipAudioUrls, setClipAudioUrls] = useState<Record<number, string>>({});
@@ -345,7 +355,7 @@ export function YouTubeShortsView({
         MAX_SHORT_CLIPS,
         Math.max(
           2,
-          parsedClips.length || Math.ceil(clampedDur / 10),
+          parsedClips.length || Math.ceil(clampedDur / MAX_FLOW_CLIP_SECONDS),
           parsedSources.reduce((m, c) => Math.max(m, (c.slotIndex ?? 0) + 1), 0),
         ),
       );
@@ -366,7 +376,7 @@ export function YouTubeShortsView({
       setSeoTitle(doc.seoTitle || doc.title || '');
       setDescription(doc.description || '');
       setTagsText((doc.tags || []).join(', '));
-      setHashtags(doc.hashtags?.length ? doc.hashtags : ['#Shorts', '#JandJK']);
+      setHashtags(doc.hashtags?.length ? doc.hashtags : ['#Shorts', '#TripleCircuit']);
       setPrivacyStatus(doc.privacyStatus || 'public');
       setPublishMode(doc.publishMode || 'now');
       if (doc.scheduledAtUtc) {
@@ -418,10 +428,10 @@ export function YouTubeShortsView({
     setDescription('');
     setTagsText(
       defaultLang === 'Tamil'
-        ? 'shorts, youtube shorts, J and JK, tamil comedy shorts, 2d cartoon'
-        : 'shorts, youtube shorts, J and JK, funny cartoon shorts, 2d cartoon',
+        ? 'shorts, youtube shorts, Triple Circuit, tamil comedy shorts, 2d cartoon'
+        : 'shorts, youtube shorts, Triple Circuit, funny cartoon shorts, 2d cartoon',
     );
-    setHashtags(['#Shorts', '#JandJK', defaultLang === 'Tamil' ? '#TamilShorts' : '#ComedyShorts']);
+    setHashtags(['#Shorts', '#TripleCircuit', defaultLang === 'Tamil' ? '#TamilShorts' : '#ComedyShorts']);
     setPrivacyStatus('public');
     setPublishMode('now');
     setScheduledLocal('');
@@ -510,7 +520,7 @@ export function YouTubeShortsView({
         : '';
 
     const payload: Omit<YouTubeShortDoc, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'> = {
-      title: (title || seoTitle || topic || 'J & JK Quick Short').trim().slice(0, 140),
+      title: (title || seoTitle || topic || 'Triple Circuit Quick Short').trim().slice(0, 140),
       topic: topic.trim(),
       vibe,
       language,
@@ -528,7 +538,7 @@ export function YouTubeShortsView({
       renderHeight: renderMeta?.height || 0,
       renderFps: renderMeta?.fps || 30,
       renderSizeBytes: renderMeta?.sizeBytes || 0,
-      seoTitle: (seoTitle || title || 'J & JK Quick Short #Shorts').trim().slice(0, 100),
+      seoTitle: (seoTitle || title || 'Triple Circuit Quick Short #Shorts').trim().slice(0, 100),
       description: description.trim(),
       tags: parsedTags,
       hashtags,
@@ -616,7 +626,7 @@ export function YouTubeShortsView({
         MAX_SHORT_CLIPS,
         Math.max(
           2,
-          res.clips.length || Math.ceil(clampedDur / 10),
+          res.clips.length || Math.ceil(clampedDur / MAX_FLOW_CLIP_SECONDS),
           sourceClips.reduce((m, c) => Math.max(m, (c.slotIndex ?? 0) + 1), 0),
         ),
       );
@@ -671,9 +681,22 @@ export function YouTubeShortsView({
     }
   };
 
+  const ensurePromptIncludesDialogue = (clip: ShortClipPrompt): string => {
+    let prompt = (clip.videoPrompt || '').trim();
+    const dlg = (clip.dialogue || '').trim();
+    if (dlg) {
+      const spokenOnly = dlg.replace(/^[^:\n]{1,32}:\s*/, '').trim();
+      if (spokenOnly && !prompt.includes(spokenOnly) && !prompt.includes(dlg)) {
+        const speakerLabel = (clip.speaker || 'Character').trim();
+        prompt = `${prompt}\n\nSpeaker: ${speakerLabel} (accurate lip-sync, only speaker moves lips)\nDialogue: "${dlg}"`;
+      }
+    }
+    return sanitizeCompleteFlowPrompt(prompt);
+  };
+
   const handleCopyPrompt = async (clip: ShortClipPrompt) => {
     try {
-      await navigator.clipboard.writeText(clip.videoPrompt);
+      await navigator.clipboard.writeText(ensurePromptIncludesDialogue(clip));
       setCopiedClip(clip.clipNumber);
       toast.success(`Clip #${clip.clipNumber} vertical 9:16 prompt copied.`);
       window.setTimeout(() => {
@@ -690,14 +713,17 @@ export function YouTubeShortsView({
       toast.info('No spoken dialogue in this clip.');
       return;
     }
-    const useJK = clip.speaker.toUpperCase().includes('JK') && !clip.speaker.toUpperCase().startsWith('J:');
-    const baseVoice = (useJK ? voiceJK : voiceJ).split(' ')[0].trim();
+    const speakerUpper = clip.speaker.toUpperCase();
+    const useFemale =
+      /\b(MEERA|PRIYANKA|SENIOR|CRUSH|JK)\b/.test(speakerUpper) &&
+      !speakerUpper.startsWith('J:');
+    const baseVoice = (useFemale ? voiceJK : voiceJ).split(' ')[0].trim();
     setPlayingClipAudio(clip.clipNumber);
     try {
       const sample = await apiSynthesizeVoicePreview({
         text,
         voiceName: baseVoice,
-        style: `Expressive ${language} YouTube Shorts cartoon comedy (${useJK ? 'JK sharp witty' : 'J playful energetic'})`,
+        style: `Expressive ${language} YouTube Shorts cartoon comedy (${useFemale ? 'expressive witty' : 'J playful energetic'})`,
       });
       setClipAudioUrls((prev) => ({ ...prev, [clip.clipNumber]: sample.dataUrl }));
     } catch (err) {
@@ -951,6 +977,58 @@ export function YouTubeShortsView({
     }
   };
 
+  const handleEnhanceVideo = async (quality: 'hd' | '4k') => {
+    if (isLockedPublished || !renderMeta?.filename || enhancingQuality) return;
+    setEnhancingQuality(quality);
+    try {
+      const savedDoc = await persistCurrentShort();
+      const enhanced = await apiEnhanceShortRender({
+        shortId: savedDoc.id,
+        renderFilename: renderMeta.filename,
+        quality,
+      });
+      setRenderMeta({
+        filename: enhanced.filename,
+        durationSec: enhanced.durationSec,
+        width: enhanced.width,
+        height: enhanced.height,
+        fps: enhanced.fps,
+        sizeBytes: enhanced.sizeBytes,
+      });
+      setSignedUrls((prev) => ({
+        ...prev,
+        [`renders/${enhanced.filename}`]: { url: enhanced.url, exists: true },
+      }));
+      setVideoLoadError(false);
+      setVideoReloadNonce((n) => n + 1);
+      invalidateApproval();
+      setStatus('video_ready');
+      await persistCurrentShort(
+        {
+          renderFilename: enhanced.filename,
+          renderDurationSec: enhanced.durationSec,
+          renderWidth: enhanced.width,
+          renderHeight: enhanced.height,
+          renderFps: enhanced.fps,
+          renderSizeBytes: enhanced.sizeBytes,
+          approved: false,
+          approvedAt: '',
+          status: 'video_ready',
+        },
+        savedDoc.id,
+      );
+      toast.success(
+        `Enhanced to ${quality.toUpperCase()} (${enhanced.width}×${enhanced.height}, ${formatBytes(enhanced.sizeBytes)})!`,
+      );
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : `Failed to enhance video to ${quality.toUpperCase()}.`,
+      );
+    } finally {
+      setEnhancingQuality(null);
+    }
+  };
+
   const handleRemoveSourceClip = async (slotIndex: number) => {
     if (isLockedPublished) return;
     const target = sourceClips.find((c) => c.slotIndex === slotIndex);
@@ -1055,7 +1133,7 @@ export function YouTubeShortsView({
       }
       let finalDesc = description.trim();
       if (!/#shorts\b/i.test(finalDesc)) {
-        finalDesc = `${finalDesc}${finalDesc ? '\n\n' : ''}#Shorts #JandJK`;
+        finalDesc = `${finalDesc}${finalDesc ? '\n\n' : ''}#Shorts #TripleCircuit`;
       }
       const tags = Array.from(
         new Set([
@@ -1065,7 +1143,7 @@ export function YouTubeShortsView({
             .filter((t) => t.length >= 2),
           'shorts',
           'youtube shorts',
-          'J and JK',
+          'Triple Circuit',
         ]),
       ).slice(0, 25);
 
@@ -1078,7 +1156,7 @@ export function YouTubeShortsView({
         title: finalTitle,
         description: finalDesc,
         tags,
-        categoryId: '23', // Comedy (matches J & JK)
+        categoryId: '23', // Comedy (Triple Circuit)
         language,
         mode: publishMode,
         privacyStatus: publishMode === 'schedule' ? 'private' : privacyStatus,
@@ -1217,7 +1295,7 @@ export function YouTubeShortsView({
           <p className="mt-1 text-xs text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1">
             <span>Standalone mini-videos (20–60s · 9:16 vertical)</span>
             <span aria-hidden="true">·</span>
-            <span className="text-emerald-700 font-medium">Does not affect main episode continuity</span>
+            <span className="text-emerald-700 font-medium">Standalone 9:16 Short (2–8s clips)</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono">{channelHandle}</span>
           </p>
@@ -1247,25 +1325,45 @@ export function YouTubeShortsView({
         <Card className="lg:col-span-7 p-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className="flex items-center -space-x-2 shrink-0">
-              <img
-                src={ASSET_J_SHEET}
-                alt="J (Boy)"
-                className="h-10 w-10 rounded-full object-cover object-top border-2 border-white bg-[#F6F6F9]"
-              />
-              <img
-                src={ASSET_JK_SHEET}
-                alt="JK (Girl)"
-                className="h-10 w-10 rounded-full object-cover object-top border-2 border-white bg-[#F6F6F9]"
-              />
+              {(selectedChars.length > 0 ? selectedChars : ['J', 'RAM', 'SIVA']).slice(0, 4).map((code) => {
+                const matched = characters.find((c) => c.code === code);
+                const imgSrc =
+                  matched?.referenceImageUrl ||
+                  matched?.poseSheetUrl ||
+                  (code === 'RAM'
+                    ? ASSET_RAM_SHEET
+                    : code === 'SIVA'
+                      ? ASSET_SIVA_SHEET
+                      : code === 'MEERA'
+                        ? ASSET_MEERA_SHEET
+                        : ASSET_J_SHEET);
+                return (
+                  <img
+                    key={code}
+                    src={imgSrc}
+                    alt={matched?.name || code}
+                    className="h-10 w-10 rounded-full object-cover object-top border-2 border-white bg-[#F6F6F9]"
+                  />
+                );
+              })}
             </div>
             <div className="min-w-0 text-xs">
               <p className="font-semibold text-foreground">
-                Locked Cast &amp; Same Voices ({language})
+                Triple Circuit Cast &amp; Locked Voices ({language})
               </p>
               <p className="text-muted-foreground truncate">
-                <span className="font-medium text-foreground">J:</span> {voiceJ}
+                <span className="font-medium text-foreground">Cast:</span>{' '}
+                {(selectedChars.length > 0 ? selectedChars : ['J', 'RAM', 'SIVA'])
+                  .map((code) => characters.find((c) => c.code === code)?.name || code)
+                  .join(', ')}
                 <span className="mx-1.5" aria-hidden="true">·</span>
-                <span className="font-medium text-foreground">JK:</span> {voiceJK}
+                <span className="font-medium text-foreground">J:</span> {voiceJ}
+                {selectedChars.some((c) => ['MEERA', 'PRIYANKA', 'SENIOR_CRUSH'].includes(c)) && (
+                  <>
+                    <span className="mx-1.5" aria-hidden="true">·</span>
+                    <span className="font-medium text-foreground">Meera/Female:</span> {voiceJK}
+                  </>
+                )}
               </p>
             </div>
           </div>
@@ -1330,8 +1428,8 @@ export function YouTubeShortsView({
             <CardHeader>
               <CardTitle>1. Generate Short Script (20s–60s)</CardTitle>
               <CardDescription>
-                Creates a standalone 20–60s vertical mini-script with J &amp; JK using your locked
-                voices and Google Flow prompts (≤10s per clip). Your main episode story stays untouched.
+                Creates a standalone 20–60s vertical mini-script for Triple Circuit using your locked
+                voices and Google Flow prompts (≤{MAX_FLOW_CLIP_SECONDS}s per clip). Your main stories stay untouched.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -1403,7 +1501,7 @@ export function YouTubeShortsView({
                       const nextDur = Math.min(MAX_SHORT_SEC, Math.max(MIN_SHORT_SEC, Number(v) || 20));
                       setTargetDurationSec(nextDur);
                       if (sourceClips.length <= 1 && clips.length === 0) {
-                        setMultiClipSlots(Math.min(MAX_SHORT_CLIPS, Math.max(2, Math.ceil(nextDur / 10))));
+                        setMultiClipSlots(Math.min(MAX_SHORT_CLIPS, Math.max(2, Math.ceil(nextDur / MAX_FLOW_CLIP_SECONDS))));
                       }
                     }}
                     disabled={isLockedPublished || generating}
@@ -1413,10 +1511,10 @@ export function YouTubeShortsView({
                     </SelectTrigger>
                     <SelectContent>
                       {SHORT_DURATIONS.map((sec) => {
-                        const clipCnt = Math.max(2, Math.ceil(sec / 10));
+                        const clipCnt = Math.max(2, Math.ceil(sec / MAX_FLOW_CLIP_SECONDS));
                         return (
                           <SelectItem key={sec} value={String(sec)}>
-                            {sec}s ({clipCnt} clips · ≤10s ea)
+                            {sec}s ({clipCnt} clips · ≤{MAX_FLOW_CLIP_SECONDS}s ea)
                           </SelectItem>
                         );
                       })}
@@ -1534,7 +1632,7 @@ export function YouTubeShortsView({
                 <div className="space-y-3 border-t border-border pt-4">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-xs font-semibold text-foreground">
-                      Google Flow Prompts — 9:16 Vertical (≤10s per clip)
+                      Google Flow Prompts — 9:16 Vertical (≤{MAX_FLOW_CLIP_SECONDS}s per clip)
                     </p>
                     <span className="font-mono text-[11px] text-muted-foreground">
                       {clips.length} clip{clips.length === 1 ? '' : 's'} ·{' '}
@@ -1544,10 +1642,10 @@ export function YouTubeShortsView({
 
                   {clips.length > 1 && (
                     <p className="rounded-md border border-violet-200/80 bg-violet-50/60 px-3 py-2 text-[11px] text-violet-950">
-                      <span className="font-semibold">Same-room background locked:</span> Every clip
-                      repeats the exact same room, walls, furniture, lighting, props, and J (left) /
-                      JK (right) positions. For the tightest cut in Google Flow, attach each
-                      clip&apos;s last frame as the next clip&apos;s start frame.
+                      <span className="font-semibold">Google Flow Tip:</span> Clip 1 uses your
+                      character sheets; for Clip 2+, attach the previous clip&apos;s last frame +
+                      character sheets in Flow instead of repeating outfit text. TTS voice presets
+                      stay in your editor audio preview only.
                     </p>
                   )}
 
@@ -1611,7 +1709,7 @@ export function YouTubeShortsView({
                       )}
 
                       <pre className="rounded-md border border-border bg-white p-2.5 text-[11px] font-mono text-foreground/90 whitespace-pre-wrap break-words max-h-64 overflow-y-auto">
-                        {clip.videoPrompt}
+                        {ensurePromptIncludesDialogue(clip)}
                       </pre>
                     </div>
                   ))}
@@ -1626,7 +1724,7 @@ export function YouTubeShortsView({
               <div>
                 <CardTitle>2. Upload Video (9:16 Short Ratio)</CardTitle>
                 <CardDescription>
-                  Upload one ready vertical Short (1080×1920) or merge {expectedSlots.length > 1 ? expectedSlots.length : '2–6'} Google Flow clips (≤10s each).
+                  Upload one ready vertical Short (1080×1920) or merge {expectedSlots.length > 1 ? expectedSlots.length : `2–${MAX_SHORT_CLIPS}`} Google Flow clips (≤{MAX_FLOW_CLIP_SECONDS}s each).
                 </CardDescription>
               </div>
               <div className="inline-flex rounded-lg border border-border bg-[#F6F6F9] p-0.5 shrink-0">
@@ -1674,7 +1772,7 @@ export function YouTubeShortsView({
                         <span className="text-xs font-semibold text-foreground">
                           {uploadMode === 'single'
                             ? 'Vertical Short Video (9:16)'
-                            : `Short Clip #${slot + 1} (≤10s)`}
+                            : `Short Clip #${slot + 1} (≤${MAX_FLOW_CLIP_SECONDS}s)`}
                         </span>
                         {existing && !expired && !isLockedPublished && (
                           <button
@@ -1785,7 +1883,7 @@ export function YouTubeShortsView({
                         onClick={() => setMultiClipSlots((n) => Math.min(MAX_SHORT_CLIPS, n + 1))}
                       >
                         <Plus className="h-3 w-3" />
-                        Add Clip Slot (Max 6)
+                        Add Clip Slot (Max {MAX_SHORT_CLIPS})
                       </Button>
                     )}
                   </div>
@@ -1918,12 +2016,57 @@ export function YouTubeShortsView({
                     )}
                     <a
                       href={`${renderSigned!.url}&download=1`}
-                      download={`${(title || 'jjk_short').replace(/[^a-zA-Z0-9_-]+/g, '_')}.mp4`}
+                      download={`${(title || 'triple_circuit_short').replace(/[^a-zA-Z0-9_-]+/g, '_')}.mp4`}
                       className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
                     >
                       <Download className="h-3 w-3" />
                       MP4
                     </a>
+                  </div>
+                </div>
+              )}
+
+              {renderMeta && hasLiveRender && !isLockedPublished && (
+                <div className="rounded-lg border border-border bg-muted/40 p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-foreground inline-flex items-center gap-1.5">
+                      <Sparkles className="h-3.5 w-3.5 text-primary" />
+                      Enhance Video Quality
+                    </span>
+                    <span className="text-[10px] text-muted-foreground">
+                      Before approval
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={Boolean(enhancingQuality)}
+                      onClick={() => void handleEnhanceVideo('hd')}
+                      className="h-8 text-xs"
+                    >
+                      {enhancingQuality === 'hd' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5" />
+                      )}
+                      {enhancingQuality === 'hd' ? 'Enhancing HD...' : 'Enhance HD'}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={Boolean(enhancingQuality)}
+                      onClick={() => void handleEnhanceVideo('4k')}
+                      className="h-8 text-xs"
+                    >
+                      {enhancingQuality === '4k' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5" />
+                      )}
+                      {enhancingQuality === '4k' ? 'Enhancing 4K...' : 'Enhance 4K'}
+                    </Button>
                   </div>
                 </div>
               )}
@@ -2061,7 +2204,7 @@ export function YouTubeShortsView({
                       disabled={!hasLiveRender}
                       className="mt-0.5 h-4 w-4 rounded border-border accent-violet-600"
                     />
-                    <span>I reviewed the vertical 9:16 video, audio, and J &amp; JK character voices.</span>
+                    <span>I reviewed the vertical 9:16 video, audio, and Triple Circuit character voices.</span>
                   </label>
                   <label className="flex items-start gap-2.5 text-xs text-foreground cursor-pointer">
                     <input

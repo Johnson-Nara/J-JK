@@ -74,8 +74,14 @@ export const CharacterCastSelector: React.FC<CharacterCastSelectorProps> = ({
       : [...selectedCodes, code];
 
     if (mode === 'j_friends' && !next.includes('J')) next = ['J', ...next];
-    if (mode === 'jk_friends' && !next.includes('JK')) next = ['JK', ...next];
-    if (next.length === 0) next = ['J', 'JK'];
+    if (mode === 'siva_meera' || mode === 'jk_friends') {
+      if (!next.includes('SIVA')) next = ['SIVA', ...next];
+      if (!next.includes('MEERA')) next = ['MEERA', ...next];
+    }
+    if (next.length === 0) {
+      const fallback = (['J', 'RAM', 'SIVA'] as const).filter((c) => enabledCodes.includes(c));
+      next = fallback.length > 0 ? [...fallback] : ['J'];
+    }
 
     if (mode === 'main' || mode === 'all' || mode === 'random') {
       onModeChange('custom');
@@ -125,7 +131,8 @@ export const CharacterCastSelector: React.FC<CharacterCastSelectorProps> = ({
           const checked = selectedCodes.includes(char.code);
           const lockedByMode =
             (mode === 'j_friends' && char.code === 'J') ||
-            (mode === 'jk_friends' && char.code === 'JK');
+            ((mode === 'siva_meera' || mode === 'jk_friends') &&
+              (char.code === 'SIVA' || char.code === 'MEERA'));
           const disabled = !char.enabled && !checked;
 
           return (

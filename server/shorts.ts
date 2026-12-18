@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
@@ -24,6 +25,7 @@ import {
   checkAndRepairStructuredContinuity,
   type ContinuityReport,
 } from './continuity.ts';
+import { FLOW_SAFE_HEADER, sanitizeCompleteFlowPrompt } from './flowPolicy.ts';
 
 export type ShortModelId = 'gemini' | 'gemini-lite' | 'openai' | 'anthropic';
 
@@ -63,18 +65,15 @@ function buildShortFallbackReason(requested: ShortModelId, errOrReason: unknown,
 
 export const MAX_SHORT_SECONDS = 60;
 export const MIN_SHORT_SECONDS = 20;
-export const MAX_SHORT_CLIP_SECONDS = 10;
+export const MAX_SHORT_CLIP_SECONDS = 8;
 
-const MANDATORY_PROMPT_HEADER = [
-  "Refer the Uploaded image, don't change the character face  appearences",
-  'No water mark',
-  'Neet and clean animation video',
-  'Script and character actions need to match perfectly',
-].join('\n');
+const MANDATORY_PROMPT_HEADER = FLOW_SAFE_HEADER;
 
 const LOCKED_CHARACTER_SPECS = {
-  J: 'J (Boy): Young man with messy dark brown hair, light trimmed beard and stubble, expressive warm smile, wearing an orange long-sleeve crewneck sweatshirt with a small black palm tree emblem centered on the chest, blue knee-length shorts, and dark slide sandals with a subtle red stripe. Keep exact original face, hairstyle, clothing colors, and body proportions from the uploaded J model sheet.',
-  JK: 'JK (Girl): Young woman with long wavy dark brown hair, dark sunglasses resting on top of her head, expressive smile, wearing an open peach/coral zip-up hoodie over a black t-shirt, black biker shorts, and pastel mint-green Crocs clogs. Keep exact original face, hairstyle, clothing colors, and body proportions from the uploaded JK model sheet.',
+  J: 'John / J (adult male cartoon engineer): Messy dark brown hair, light trimmed beard and stubble, expressive warm smile, wearing an orange long-sleeve crewneck sweatshirt with a small black palm tree emblem centered on the chest, blue knee-length shorts, and dark slide sandals with a subtle red stripe. Consistent 2D cartoon character design.',
+  RAM: 'Ram (adult male cartoon engineer): Styled dark brown hair, clean-shaven, rectangular glasses, wearing a dusty pink/mauve short-sleeve polo shirt, light-blue jeans, dark brown leather belt, and clean white sneakers. Consistent 2D cartoon character design.',
+  SIVA: 'Siva (adult male cartoon engineer): Fluffy curly dark brown-black hair, neat stubble beard, wired earphones, wearing a red-and-black plaid collared shirt (sleeves rolled to forearms), black cargo pants with dark crossbody bag, wristwatch, and white sneakers. Consistent 2D cartoon character design.',
+  MEERA: 'Meera (adult female cartoon character): Long voluminous wavy dark brown hair, small bindi, silver jhumka earrings, wearing a black traditional saree with geometric silver motifs over a sleeveless white blouse, silver bangles, and brown sandals. Consistent 2D cartoon character design.',
 };
 
 export interface ShortClipPromptResult {
@@ -230,7 +229,7 @@ function normalizeSceneLock(raw: Partial<ShortSceneLock> | undefined): ShortScen
     characterPlacement: clampText(
       raw?.characterPlacement,
       280,
-      'J stays on the LEFT side of the frame. JK stays on the RIGHT side of the frame. Both stay clearly visible inside the vertical 9:16 frame; never swap left/right sides.',
+      'Characters keep fixed left-to-right screen positions inside the vertical 9:16 frame across every clip; never swap screen sides or teleport.',
     ),
     keyProps: clampText(
       raw?.keyProps,
@@ -241,14 +240,8 @@ function normalizeSceneLock(raw: Partial<ShortSceneLock> | undefined): ShortScen
 }
 
 function resolveDefaultVoicePreset(speaker: string, voiceJ: string, voiceJK: string): string {
-  const hasBoth =
-    /\bBOTH\b/i.test(speaker) ||
-    (/\bJ\b/i.test(speaker) && /\bJK\b/i.test(speaker)) ||
-    /J\s*[&/,+]\s*JK/i.test(speaker);
-  if (hasBoth) {
-    return `J: ${voiceJ} | JK: ${voiceJK}`;
-  }
-  if (/\bJK\b/i.test(speaker)) {
+  const upper = speaker.toUpperCase();
+  if (/\b(MEERA|PRIYANKA|SENIOR|CRUSH|JK)\b/.test(upper) && !/\b(J|JOHN|RAM|SIVA)\b/.test(upper)) {
     return voiceJK;
   }
   return voiceJ;
@@ -284,66 +277,44 @@ function buildLockedShortVideoPrompt(params: {
   prevClipEndState?: string;
   castBlockLines?: string[];
   voicesSummary?: string;
+  castNamesLabel?: string;
 }): string {
-  const safeDur = Math.min(MAX_SHORT_CLIP_SECONDS, Math.max(3, Math.round(params.durationSec)));
+  const safeDur = Math.min(MAX_SHORT_CLIP_SECONDS, Math.max(2, Math.round(params.durationSec)));
   const isContinuation = params.clipNumber > 1;
-  const lockBanner = isContinuation
-    ? `CONTINUOUS SINGLE LOCATION — MUST MATCH CLIP 1 EXACTLY. NO scene change, NO different room, NO new background location, NO wardrobe change, NO swapping J (LEFT) and JK (RIGHT). Keep the exact same walls, window, furniture, lighting, colors, and table layout as Clip 1.`
-    : params.totalClips > 1
-      ? `CONTINUOUS SINGLE LOCATION — Establish this exact static room, lighting, furniture, props, and J/JK positions cleanly so Clips 2–${params.totalClips} can seamlessly continue in the exact same spot.`
-      : `SINGLE LOCKED LOCATION — Keep background, lighting, furniture, props, and outfits completely consistent from start to finish.`;
+  const castLabel = params.castNamesLabel || 'John (J), Ram, and Siva';
 
   const openingLine =
     isContinuation && params.prevClipEndState
-      ? `EXACT continuation of Clip ${params.clipNumber - 1}'s final frame: ${params.startFrameState || params.prevClipEndState}`
+      ? params.startFrameState || params.prevClipEndState
       : params.startFrameState;
+
+  const setAndCharactersBlock = isContinuation
+    ? [
+        `REFERENCE IMAGES: Attach Clip ${params.clipNumber - 1} last frame + character reference sheets for ${castLabel}.`,
+        `CONTINUITY (${params.sceneLock.locationName}): Continue seamlessly from Clip ${params.clipNumber - 1}'s last frame (${openingLine}) -> end cleanly on: ${params.endFrameState}.`,
+        `SCREEN POSITIONS & PROPS: ${params.sceneLock.characterPlacement} | Prop state: ${params.propChanges}`,
+      ]
+    : [
+        `REFERENCE IMAGES: Attach character reference sheets for ${castLabel} (match designs and outfits directly from the sheets).`,
+        `LOCATION (${params.sceneLock.locationName}): ${params.sceneLock.wallsAndFloor} | ${params.sceneLock.furnitureAndLayout} | ${params.sceneLock.lightingAndTimeOfDay}.`,
+        `SCREEN POSITIONS & PROPS: ${params.sceneLock.characterPlacement} | Props: ${params.sceneLock.keyProps} (${params.propChanges})`,
+        `FRAME BEAT: Start: ${openingLine} -> End (${safeDur}s): ${params.endFrameState}`,
+      ];
 
   const sections: string[] = [
     MANDATORY_PROMPT_HEADER,
-    '',
-    'FORMAT & DURATION:',
-    `- 9:16 vertical portrait YouTube Short (1080x1920), clean 2D cartoon animation.`,
-    `- Clip ${params.clipNumber} of ${params.totalClips} | Clip duration: exactly ${safeDur} seconds (single Google Flow generation, max 10s).`,
-    `- ${lockBanner}`,
-    '',
-    'LOCKED BACKGROUND & SET (IDENTICAL IN EVERY CLIP — KEEP 100% UNCHANGED):',
-    `- Location: ${params.sceneLock.locationName}`,
-    `- Walls, Windows & Floor: ${params.sceneLock.wallsAndFloor}`,
-    `- Furniture & Layout: ${params.sceneLock.furnitureAndLayout}`,
-    `- Lighting & Time of Day: ${params.sceneLock.lightingAndTimeOfDay}`,
-    `- Art Style & Palette: ${params.sceneLock.artStyleAndPalette}`,
-    `- Persistent Props on Set: ${params.sceneLock.keyProps}`,
-    '',
-    'LOCKED CHARACTERS, OUTFITS & SCREEN POSITIONS (DO NOT SWAP OR REDESIGN):',
-    `- Placement: ${params.sceneLock.characterPlacement}`,
-    ...(params.castBlockLines && params.castBlockLines.length > 0
-      ? params.castBlockLines.map((line) => `- ${line}`)
-      : [`- ${LOCKED_CHARACTER_SPECS.J}`, `- ${LOCKED_CHARACTER_SPECS.JK}`]),
-    '',
-    isContinuation
-      ? `FRAME CONTINUITY FROM CLIP ${params.clipNumber - 1} (SEAMLESS CUT — SAME EXACT PLACE):`
-      : 'FRAME & PROP CONTINUITY:',
-    `- Opening frame (0s): ${openingLine}`,
-    `- Prop state in this clip: ${params.propChanges}`,
-    `- Ending frame (${safeDur}s): ${params.endFrameState}`,
-    '',
-    'CAMERA (FIXED ROOM AXIS — NO LOCATION JUMP OR 180-DEGREE FLIP):',
-    `- Anchor: ${params.sceneLock.cameraAnchor}`,
-    `- Framing / Motion: ${params.cameraFraming}`,
-    '',
-    'ACTION & CHARACTER EXPRESSIONS:',
-    params.visualAction,
-    '',
-    'VOICES, SPOKEN DIALOGUE & LIP-SYNC (EXACT VOICE MATCH):',
-    `- Locked Voices: ${params.voicesSummary || `J = ${params.voiceJ} | JK = ${params.voiceJK}`}`,
-    `- Speaker(s) in Clip ${params.clipNumber}: ${params.speaker} (${params.voicePreset})`,
-    '- Spoken dialogue (match lip-sync strictly to the speaking character):',
+    `Clip ${params.clipNumber} of ${params.totalClips} | 9:16 vertical 1080x1920 | Duration: ${safeDur}s (max ${MAX_SHORT_CLIP_SECONDS}s).`,
+    ...setAndCharactersBlock,
+    `Camera: ${params.cameraFraming} (${params.sceneLock.cameraAnchor})`,
+    `Action: ${params.visualAction}`,
+    `Speaker (lip-sync only): ${params.speaker}`,
+    'Dialogue:',
     formatDialogueBlock(params.dialogue),
-    `- Audio / Ambience: ${params.sfxAndAmbience}`,
+    `Audio / SFX: ${params.sfxAndAmbience} (route voice tracks in editor).`,
   ];
 
-  // Each sub-field is pre-clamped so the complete prompt (including dialogue) stays well under Firestore limits.
-  return sections.join('\n').trim();
+  // Sanitize for Google Flow policy compliance and keep compact
+  return sanitizeCompleteFlowPrompt(sections.join('\n').trim());
 }
 
 function getVibeDirection(vibe: string): string {
@@ -358,10 +329,10 @@ function getVibeDirection(vibe: string): string {
     return 'Dramatic cinema-style pauses, heroic slow-motion buildup, and hilarious parody of common movie tropes—completely original without copying any real film, comedian, or meme.';
   }
   if (key.includes('wordplay') || key.includes('double')) {
-    return 'Clever, clean, easy-to-get Tamil wordplay or double-meaning mix-up between J and JK that snowballs into comedic confusion before a snappy payoff.';
+    return 'Clever, clean, easy-to-get Tamil wordplay or double-meaning mix-up among the Triple Circuit cast that snowballs into comedic confusion before a snappy payoff.';
   }
   if (key.includes('roast') || key.includes('banter')) {
-    return 'Fast-paced playful teasing & counter-teasing between J and JK, escalating punchy verbal burns with expressive cartoon smirks and shocked reactions.';
+    return 'Fast-paced playful teasing & counter-teasing among the Triple Circuit cast, escalating punchy verbal burns with expressive cartoon smirks and shocked reactions.';
   }
   if (key.includes('food') || key.includes('snack')) {
     return 'Centered around snacks, tea/coffee, biryani, samosas, or desserts — someone tries to guard their food while the other pulls a sneaky distraction/theft gag.';
@@ -385,7 +356,7 @@ function getVibeDirection(vibe: string): string {
     return 'Hilarious contrast between frugal everyday shortcuts and pretending to live a VIP luxury lifestyle right at home.';
   }
   if (key.includes('misunderstanding') || key.includes('confusion')) {
-    return 'Wordplay or hilarious misinterpretation where J and JK talk about completely different things before the funny realization hits.';
+    return 'Wordplay or hilarious misinterpretation where the characters talk about completely different things before the funny realization hits.';
   }
   if (key.includes('slapstick') || key.includes('chaos')) {
     return 'Visual cartoon gags, exaggerated double-takes, clumsy props, and escalating physical comedy timing.';
@@ -394,18 +365,18 @@ function getVibeDirection(vibe: string): string {
     return 'Build a clear expectation across the clips, flip it with an unexpected final-second twist, and phrase the ending so it loops smoothly back to the start.';
   }
   if (key.includes('comparison')) {
-    return 'Playful "Type A vs Type B" side-by-side reactions to the same everyday situation between J and JK.';
+    return 'Playful "Type A vs Type B" side-by-side reactions to the same everyday situation across the cast.';
   }
   if (key.includes('fact')) {
-    return 'Surprising, laugh-out-loud mind-blowing mini fact delivered through J & JK reacting in disbelief with comedy.';
+    return 'Surprising, laugh-out-loud mind-blowing mini fact delivered through the cast reacting in disbelief with comedy.';
   }
   if (key.includes('bible')) {
-    return 'Uplifting, warm, wholesome Bible-inspired life thought delivered with light friendly J & JK humor and a memorable takeaway.';
+    return 'Uplifting, warm, wholesome Bible-inspired life thought delivered with light friendly Triple Circuit humor and a memorable takeaway.';
   }
   if (key.includes('relatable')) {
-    return 'Everyday South Indian / family / friend relatable moment that makes viewers immediately tag someone and laugh.';
+    return 'Everyday South Indian / engineering / office / friend relatable moment that makes viewers immediately tag someone and laugh.';
   }
-  return 'Snappy standalone J & JK comedy sketch with instant setup, rising banter, and a crisp final punchline.';
+  return 'Snappy standalone Triple Circuit comedy sketch with instant setup, rising engineering/friendship banter, and a crisp final punchline.';
 }
 
 const SHORT_RANDOM_SPARKS = [
@@ -464,18 +435,8 @@ export async function generateShortScript(
   const entropyNonce = Math.floor(100000 + Math.random() * 899999);
 
   const windowDesc = windows
-    .map((w, i) => `Clip ${i + 1}: 00:${String(w.startSec).padStart(2, '0')}–00:${String(w.endSec).padStart(2, '0')} (${w.durationSec}s, max 10s)`)
+    .map((w, i) => `Clip ${i + 1}: 00:${String(w.startSec).padStart(2, '0')}–00:${String(w.endSec).padStart(2, '0')} (${w.durationSec}s, max ${MAX_SHORT_CLIP_SECONDS}s)`)
     .join('; ');
-
-  const roleFlip = Math.random() < 0.5;
-  const bestFriendRoleRule = roleFlip
-    ? 'BEST-FRIEND ROLE DYNAMIC: J and JK are lifelong best friends (never romantic). Let JK start the scheme or confidently get something wrong, while J lands the clever comeback or surprise punchline!'
-    : 'BEST-FRIEND ROLE DYNAMIC: J and JK are lifelong best friends (never romantic). Alternate who escalates the chaos vs who turns the tables—keep both expressive, original, and loyal.';
-
-  const languageRule =
-    input.language === 'Tamil'
-      ? `Write spoken dialogue, title, hook, fullScript, and punchline in crisp, natural, speakable conversational Tamil SCRIPT (தமிழ் எழுத்துக்கள் — e.g. 'டேய் ஜே!', 'என்னாச்சு?'). NEVER write Romanized Tanglish words (never 'enoda', 'saptiya', 'pannungalen') and NEVER use textbook formal Tamil; use English words only when naturally spoken or familiar tech/product terms. ${bestFriendRoleRule} Keep 100% original (zero copied movie dialogues or memes) and clean for broad YouTube audiences. Write ALL visual/background/camera/continuity/prop fields (sceneLock, visualAction, cameraFraming, startFrameState, endFrameState, propChanges, sfxAndAmbience) in concrete, vivid English for Google Flow.`
-      : `Write spoken dialogue, title, hook, fullScript, punchline, and all visual/background/camera fields in crisp, vivid English. ${bestFriendRoleRule} Keep 100% original and clean for broad YouTube audiences.`;
 
   const shortCast = resolveCastProfiles({
     selectedCodes: input.characters,
@@ -485,24 +446,32 @@ export async function generateShortScript(
     voiceJK: input.voiceJK,
   });
   const shortCastNames = shortCast.map((c) => c.name);
+  const castNamesLabel = shortCastNames.join(', ');
   const shortCastBlock = buildCharacterPromptBlock(shortCast, input.language, {
     includeVisuals: true,
     includeCatchphrases: true,
   });
-  const shortCastLines = shortCast.map(
-    (c) => `${c.name}: ${c.visualTraits} (Voice: ${formatVoiceForLanguage(c, input.language)})`,
-  );
   const shortVoicesSummary = buildVoicesSummary(shortCast, input.language);
 
-  const systemInstruction = `You are the YouTube Shorts comedy writer and continuity supervisor for the 2D cartoon channel "J & JK" (${channelHandle}).
+  const roleFlip = Math.random() < 0.5;
+  const bestFriendRoleRule = roleFlip
+    ? `TRIPLE CIRCUIT CAST DYNAMIC (${castNamesLabel}): Let one overconfident character spark an engineering/everyday scheme while the others escalate or drop the deadpan reality-check punchline. Keep Siva & Meera as a couple if both appear, and keep Priyanka & Senior Crush separate if both appear.`
+    : `TRIPLE CIRCUIT CAST DYNAMIC (${castNamesLabel}): Alternate who initiates the comedic chaos vs who lands the clever twist—keep every character expressive, original, and loyal to their personality.`;
+
+  const languageRule =
+    input.language === 'Tamil'
+      ? `Write spoken dialogue, title, hook, fullScript, and punchline in crisp, natural, speakable conversational Tamil SCRIPT (தமிழ் எழுத்துக்கள் — e.g. 'டேய் ஜான்!', 'என்னாச்சு?'). NEVER write Romanized Tanglish words (never 'enoda', 'saptiya', 'pannungalen') and NEVER use textbook formal Tamil; use English words only when naturally spoken or familiar engineering/tech terms. ${bestFriendRoleRule} Keep 100% original (zero copied movie dialogues or memes) and clean for broad YouTube audiences. Write ALL visual/background/camera/continuity/prop fields (sceneLock, visualAction, cameraFraming, startFrameState, endFrameState, propChanges, sfxAndAmbience) in concrete, vivid English for Google Flow.`
+      : `Write spoken dialogue, title, hook, fullScript, punchline, and all visual/background/camera fields in crisp, vivid English. ${bestFriendRoleRule} Keep 100% original and clean for broad YouTube audiences.`;
+
+  const systemInstruction = `You are the YouTube Shorts comedy writer and continuity supervisor for the 2D cartoon channel "Triple Circuit" (${channelHandle}) — "Three Engineers. Three Minds. Unlimited Fun!".
 Create a COMPLETELY STANDALONE, self-contained vertical YouTube Short (9:16 portrait, 1080x1920) that is strictly ${targetSec} seconds (between 20s and 60s max — NEVER over 60 seconds!).
 
 CRITICAL RULES:
-1. STANDALONE (NO EPISODE CONTINUITY): DO NOT affect, continue, spoil, or reference the main World Explorer episode plot/continuity/cliffhangers. This is a bonus standalone mini-gag featuring ONLY the selected cast (${shortCastNames.join(', ')}) in an everyday funny situation.
-2. TOPIC DIVERSITY (NO REPETITIVE WI-FI JOKES): Do NOT write a Wi-Fi, router, or 99% download joke unless the user explicitly picked a Phone/Wi-Fi vibe or wrote a Wi-Fi topic. Mix comedy styles purposefully (2–3 styles max per Short: Chennai conversational banter, village warmth when suitable, cinema-style exaggeration/parody without copying real films, situational comedy, sarcasm, misunderstanding, visual slapstick, or wordplay).
+1. STANDALONE STORY: Create a completely standalone mini-gag featuring ONLY the selected cast (${castNamesLabel}) in an everyday, engineering, office, or friendship situation.
+2. TOPIC DIVERSITY (NO REPETITIVE WI-FI JOKES): Do NOT write a Wi-Fi, router, or 99% download joke unless the user explicitly picked a Phone/Wi-Fi vibe or wrote a Wi-Fi topic. Mix comedy styles purposefully (2–3 styles max per Short: Chennai conversational banter, engineering & office life humour, cinema-style exaggeration/parody without copying real films, situational comedy, sarcasm, misunderstanding, visual slapstick, or wordplay).
 3. PROPER & COMPLETE ENDING (CRITICAL): Every Short MUST feel 100% finished with a clear beginning (hook), escalating middle, twist/reversal, and a decisive final punchline/karma payoff in the last clip. NEVER end on a cliffhanger, "to be continued", an unresolved action, or a vague reaction like "What?!" / "Oh no!".
 4. STRICT DURATION LIMIT: Total runtime MUST match ${targetSec} seconds (within 20–60 seconds). Keep total spoken words around ${maxWords} words or fewer so voice acting finishes comfortably inside ${targetSec}s.
-5. EXACT GOOGLE FLOW CLIP SPLIT (<= 10s per clip): Produce EXACTLY ${clipCount} clip(s): ${windowDesc}. No single clip may request more than 10 seconds.
+5. EXACT GOOGLE FLOW CLIP SPLIT (<= ${MAX_SHORT_CLIP_SECONDS}s per clip): Produce EXACTLY ${clipCount} clip(s): ${windowDesc}. No single clip may request more than ${MAX_SHORT_CLIP_SECONDS} seconds (hard limit 2–${MAX_SHORT_CLIP_SECONDS}s per clip!).
 6. SINGLE LOCKED BACKGROUND ACROSS ALL ${clipCount} CLIPS (CRITICAL FOR GOOGLE FLOW!):
    - Google Flow generates each clip (Clip 1 through Clip ${clipCount}) as SEPARATE stateless video generations with ZERO memory of each other.
    - Therefore, the ENTIRE Short MUST take place in ONE single, static, concrete location (same exact room/spot, same wall colors, same wall decor/window/curtains, same floor, same furniture colors & positions, same time of day & lighting direction, same table props, same left/right positions).
@@ -524,27 +493,27 @@ ${shortCastBlock}
       ? `\n- Avoid repeating or sounding similar to these recent Shorts: ${recentTitles.join(' | ')}`
       : '';
 
-  const prompt = `Generate a standalone ${targetSec}-second YouTube Short (9:16 vertical, Seed #${entropyNonce}) for J & JK (${channelHandle}).
+  const prompt = `Generate a standalone ${targetSec}-second YouTube Short (9:16 vertical, Seed #${entropyNonce}) for Triple Circuit (${channelHandle}).
 - Category / Comedy Style: ${vibeText}
 - Comedy Direction: ${vibeGuidance}
 - Twist / Ending Structure: ${pickedTwist}
 - Topic / Story Premise: ${
     topicText
       ? topicText
-      : `Create a fresh, relatable, super-funny standalone J & JK comedy inspired by (or playfully riffing on): "${pickedSpark}" — or invent an even funnier original scenario in ONE single cozy everyday place!`
+      : `Create a fresh, relatable, super-funny standalone Triple Circuit comedy inspired by (or playfully riffing on): "${pickedSpark}" — or invent an even funnier original scenario in ONE single cozy everyday/office place!`
   }${avoidLine}
 - Language: ${input.language}
 - Target total duration: ${targetSec} seconds (MIN 20s, MAX 60s)
 - Clip structure: EXACTLY ${clipCount} clip(s) -> ${windowDesc}
-- Character Voices: J = ${input.voiceJ} | JK = ${input.voiceJK}
-- Background Lock Rule: ONE single static room/location across ALL ${clipCount} clip(s) with exact colors, furniture, window, lighting, props, and fixed J=LEFT / JK=RIGHT positions.
+- Character Voices: ${shortVoicesSummary}
+- Background Lock Rule: ONE single static room/location across ALL ${clipCount} clip(s) with exact colors, furniture, window, lighting, props, and consistent character positions.
 
 Return JSON with keys:
 - title, hook, fullScript, punchline (complete, satisfying final ending line!), estimatedDurationSec
 - seoTitle (include #Shorts, <= 95 chars)
 - description (include #Shorts and credit ${channelHandle})
 - tags (8-12 concise keywords)
-- hashtags (5-7 tags starting with # including #Shorts and #JandJK)
+- hashtags (5-7 tags starting with # including #Shorts and #TripleCircuit)
 - sceneLock (object with exact visual details in English: locationName, wallsAndFloor, furnitureAndLayout, lightingAndTimeOfDay, artStyleAndPalette, cameraAnchor, characterPlacement, keyProps)
 - clips (array of EXACTLY ${clipCount} objects with: clipNumber, title, durationSec, speaker, voicePreset, dialogue, visualAction, cameraFraming, startFrameState, endFrameState, propChanges, sfxAndAmbience).`;
 
@@ -643,7 +612,7 @@ Return JSON with keys:
   "seoTitle": "string with #Shorts",
   "description": "string with #Shorts",
   "tags": ["string"],
-  "hashtags": ["#Shorts", "#JandJK"],
+  "hashtags": ["#Shorts", "#TripleCircuit"],
   "sceneLock": {
     "locationName": "string",
     "wallsAndFloor": "string",
@@ -658,10 +627,10 @@ Return JSON with keys:
     {
       "clipNumber": 1,
       "title": "string",
-      "durationSec": ${windows[0]?.durationSec ?? 10},
-      "speaker": "J | JK | J & JK",
+      "durationSec": ${windows[0]?.durationSec ?? 8},
+      "speaker": "${shortCastNames.slice(0, 2).join(' & ') || 'John (J)'}",
       "voicePreset": "string",
-      "dialogue": "J: '...'\\nJK: '...'",
+      "dialogue": "${shortCastNames[0] || 'John'}: '...'\\n${shortCastNames[1] || shortCastNames[0] || 'Ram'}: '...'",
       "visualAction": "string",
       "cameraFraming": "string",
       "startFrameState": "string",
@@ -803,42 +772,54 @@ Return JSON with keys:
   const sceneLock = normalizeSceneLock(parsed.sceneLock);
   const rawClips = Array.isArray(parsed.clips) ? parsed.clips : [];
 
+  const defaultLeadSpeaker = shortCastNames[0] || 'John (J)';
+  const defaultEnsembleSpeaker = shortCastNames.slice(0, 2).join(' & ') || defaultLeadSpeaker;
+
   let prevEndState = '';
   const normalizedClips: ShortClipPromptResult[] = windows.map((w, idx) => {
     const src = rawClips[idx];
-    const speaker = clampText(src?.speaker, 60, idx % 2 === 0 ? 'J' : 'J & JK');
+    const speaker = clampText(src?.speaker, 60, idx % 2 === 0 ? defaultLeadSpeaker : defaultEnsembleSpeaker);
     const dialogue = clampText(src?.dialogue, 420, '');
-    // Infer dual speaker if dialogue explicitly contains both "J:" and "JK:" labels
-    const dialogueHasBoth = /(?:^|\n)\s*J\s*:/i.test(dialogue) && /(?:^|\n)\s*JK\s*:/i.test(dialogue);
-    const effectiveSpeaker = dialogueHasBoth && !/\bJK\b/i.test(speaker) ? 'J & JK' : dialogueHasBoth && !/\bJ\b/i.test(speaker.replace(/\bJK\b/gi, '')) ? 'J & JK' : speaker;
-    const defaultVoice = resolveDefaultVoicePreset(effectiveSpeaker, input.voiceJ, input.voiceJK);
-    const voicePreset = dialogueHasBoth
-      ? `J: ${input.voiceJ} | JK: ${input.voiceJK}`
-      : clampText(src?.voicePreset, 120, defaultVoice);
+    const matchingCast = shortCast.filter((c) => {
+      const nameToken = c.name.split('(')[0].trim();
+      const escaped = nameToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?:^|\\n)\\s*${escaped}(?:\\s*\\([^)]*\\))?\\s*:`, 'i').test(dialogue);
+    });
+    const effectiveSpeaker =
+      matchingCast.length >= 2
+        ? matchingCast.map((c) => c.name).join(' & ')
+        : matchingCast.length === 1
+          ? matchingCast[0].name
+          : speaker;
+    const defaultVoice =
+      matchingCast.length > 0
+        ? matchingCast.map((c) => `${c.name}: ${formatVoiceForLanguage(c, input.language)}`).join(' | ')
+        : resolveDefaultVoicePreset(effectiveSpeaker, input.voiceJ, input.voiceJK);
+    const voicePreset = clampText(src?.voicePreset, 120, defaultVoice);
 
     const visualAction = clampText(
       src?.visualAction,
       420,
-      'J and JK interact naturally with expressive 2D cartoon facial reactions matching their spoken dialogue.',
+      `${castNamesLabel} interact naturally with expressive 2D cartoon facial reactions matching their spoken dialogue.`,
     );
     const cameraFraming = clampText(
       src?.cameraFraming,
       180,
-      'Static front-facing medium two-shot keeping the exact same room background anchors, furniture, and both characters clearly visible in 9:16 frame.',
+      'Static front-facing medium shot keeping the exact same room background anchors, furniture, and active characters clearly visible in 9:16 frame.',
     );
     const startFrameState = clampText(
       src?.startFrameState,
       240,
       idx === 0
-        ? 'Both J (left) and JK (right) settled naturally in place in the locked setting, ready for the opening beat.'
-        : prevEndState || 'Exact pose, table layout, and prop state carried over directly from the final frame of Clip 1.',
+        ? `${castNamesLabel} settled naturally in their locked screen positions in ${sceneLock.locationName}, ready for the opening beat.`
+        : prevEndState || 'Exact pose, table layout, and prop state carried over directly from the final frame of the previous clip.',
     );
     const endFrameState = clampText(
       src?.endFrameState,
       240,
       idx === windows.length - 1
-        ? 'Comedic reaction hold on both J (left) and JK (right) in the exact same room, ending cleanly for a natural Short loop.'
-        : 'Clear pause frame holding both J (left) and JK (right) and the updated table props cleanly for Clip 2 to continue seamlessly.',
+        ? `Comedic reaction hold on ${castNamesLabel} in the exact same room (${sceneLock.locationName}), ending cleanly for a natural Short loop.`
+        : `Clear pause frame holding ${castNamesLabel} and updated table props cleanly so the next clip continues seamlessly.`,
     );
     const propChanges = clampText(
       src?.propChanges,
@@ -868,8 +849,8 @@ Return JSON with keys:
       propChanges,
       sfxAndAmbience,
       prevClipEndState: idx > 0 ? prevEndState : undefined,
-      castBlockLines: shortCastLines,
       voicesSummary: shortVoicesSummary,
+      castNamesLabel,
     });
 
     prevEndState = endFrameState;
@@ -888,16 +869,16 @@ Return JSON with keys:
     };
   });
 
-  const baseTitle = (parsed.title || topicText || 'J & JK Quick Short').trim().slice(0, 90);
+  const baseTitle = (parsed.title || topicText || 'Triple Circuit Quick Short').trim().slice(0, 90);
   let seoTitle = (parsed.seoTitle || baseTitle).trim();
   if (!/#shorts\b/i.test(seoTitle)) {
     seoTitle = `${seoTitle.slice(0, 91).trim()} #Shorts`;
   }
   seoTitle = seoTitle.slice(0, 100);
 
-  let description = (parsed.description || `${baseTitle}\n\nSubscribe to J & JK (${channelHandle})! #Shorts`).trim();
+  let description = (parsed.description || `${baseTitle}\n\nSubscribe to Triple Circuit (${channelHandle})! #Shorts`).trim();
   if (!/#shorts\b/i.test(description)) {
-    description = `${description}\n\n#Shorts #JandJK`;
+    description = `${description}\n\n#Shorts #TripleCircuit`;
   }
 
   const hashtags = Array.from(
@@ -905,7 +886,7 @@ Return JSON with keys:
       [
         ...(Array.isArray(parsed.hashtags) ? parsed.hashtags : []),
         '#Shorts',
-        '#JandJK',
+        '#TripleCircuit',
         input.language === 'Tamil' ? '#TamilShorts' : '#ComedyShorts',
       ]
         .map((h) => {
@@ -923,7 +904,7 @@ Return JSON with keys:
         ...(Array.isArray(parsed.tags) ? parsed.tags : []),
         'shorts',
         'youtube shorts',
-        'J and JK',
+        'Triple Circuit',
         '2d cartoon comedy',
         input.language === 'Tamil' ? 'tamil comedy shorts' : 'funny cartoon shorts',
       ]
@@ -956,10 +937,36 @@ Return JSON with keys:
     ? normalizedClips.map((clip, i) => {
         const repaired = continuityResult.scenes[i];
         if (!repaired) return clip;
+        const nextDialogue = (repaired.dialogue || clip.dialogue).trim();
+        const nextAction = (repaired.visualAction || clip.visualAction).trim();
+        const changed = nextDialogue !== clip.dialogue || nextAction !== clip.visualAction;
+        if (!changed) return clip;
+        const src = rawClips[i] || {};
+        const rebuiltPrompt = buildLockedShortVideoPrompt({
+          clipNumber: clip.clipNumber,
+          totalClips: windows.length,
+          durationSec: clip.durationSec,
+          sceneLock,
+          speaker: clip.speaker,
+          voicePreset: clip.voicePreset,
+          voiceJ: input.voiceJ,
+          voiceJK: input.voiceJK,
+          dialogue: nextDialogue,
+          visualAction: nextAction,
+          cameraFraming: clampText(src?.cameraFraming, 180, 'Medium 9:16 vertical shot.'),
+          startFrameState: clampText(src?.startFrameState, 220, 'Continuing smoothly from the previous frame.'),
+          endFrameState: clampText(src?.endFrameState, 220, 'Holding natural reaction pose.'),
+          propChanges: clampText(src?.propChanges, 120, 'None.'),
+          sfxAndAmbience: clampText(src?.sfxAndAmbience, 160, 'Clean dialogue audio and subtle ambience.'),
+          prevClipEndState: i > 0 ? clampText(rawClips[i - 1]?.endFrameState, 220, '') || undefined : undefined,
+          voicesSummary: shortVoicesSummary,
+          castNamesLabel,
+        });
         return {
           ...clip,
-          dialogue: repaired.dialogue || clip.dialogue,
-          visualAction: repaired.visualAction || clip.visualAction,
+          dialogue: nextDialogue,
+          visualAction: nextAction,
+          videoPrompt: rebuiltPrompt,
         };
       })
     : normalizedClips;
@@ -1034,5 +1041,110 @@ export async function promoteShortClipToRender(
     height: probed.height,
     fps: probed.fps || 30,
     sizeBytes: stat.size,
+  };
+}
+
+/**
+ * Enhances a vertical Short MP4 in storage/renders/<uid> to HD (1080x1920)
+ * or 4K (2160x3840) using FFmpeg Lanczos upscaling, gentle denoising,
+ * crisp edge sharpening, and subtle contrast/color tuning.
+ */
+export async function enhanceShortRender(
+  uid: string,
+  shortId: string,
+  renderFilename: string,
+  quality: 'hd' | '4k',
+): Promise<{
+  filename: string;
+  url: string;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  sizeBytes: number;
+  quality: 'hd' | '4k';
+}> {
+  if (!isSafeFilename(renderFilename)) {
+    throw new Error('Invalid render video filename.');
+  }
+  const srcPath = safeResolve(RENDERS_DIR, uid, renderFilename);
+  if (!fs.existsSync(srcPath)) {
+    throw new Error('Rendered Short video was not found on the server. Please upload it again.');
+  }
+
+  const probed = await probeMediaFile(srcPath);
+  if (probed.width <= 0 || probed.height <= 0) {
+    throw new Error('Could not read video dimensions from the Short video.');
+  }
+
+  const targetW = quality === '4k' ? 2160 : 1080;
+  const targetH = quality === '4k' ? 3840 : 1920;
+  const preset = quality === '4k' ? 'veryfast' : 'fast';
+  const crf = quality === '4k' ? '19' : '18';
+
+  const userRendersDir = safeResolve(RENDERS_DIR, uid);
+  fs.mkdirSync(userRendersDir, { recursive: true });
+  const outFilename = `short_${shortId}_${quality}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.mp4`;
+  const dstPath = safeResolve(userRendersDir, outFilename);
+
+  const vf = [
+    `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease:flags=lanczos`,
+    `pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black`,
+    'hqdn3d=1.2:1.2:3:3',
+    'unsharp=5:5:0.75:3:3:0.35',
+    'eq=contrast=1.04:saturation=1.06',
+  ].join(',');
+
+  const args = [
+    '-y',
+    '-i',
+    srcPath,
+    '-vf',
+    vf,
+    '-c:v',
+    'libx264',
+    '-preset',
+    preset,
+    '-crf',
+    crf,
+    '-pix_fmt',
+    'yuv420p',
+    '-movflags',
+    '+faststart',
+    ...(probed.hasAudio
+      ? ['-c:a', 'aac', '-b:a', '192k', '-ar', '48000']
+      : ['-an']),
+    dstPath,
+  ];
+
+  await new Promise<void>((resolve, reject) => {
+    const proc = spawn('ffmpeg', args, { shell: false });
+    let stderr = '';
+    proc.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+      if (stderr.length > 12000) stderr = stderr.slice(-12000);
+    });
+    proc.on('error', (err) => reject(new Error(`FFmpeg failed to start: ${err.message}`)));
+    proc.on('close', (code) => {
+      if (code !== 0) {
+        const tail = stderr.trim().split(/\r?\n/).slice(-6).join('\n');
+        reject(new Error(`FFmpeg enhancement failed (${code}): ${tail || 'Unknown error'}`));
+        return;
+      }
+      resolve();
+    });
+  });
+
+  const outProbed = await probeMediaFile(dstPath);
+  const stat = fs.statSync(dstPath);
+  return {
+    filename: outFilename,
+    url: createSignedMediaUrl(uid, 'renders', outFilename),
+    durationSec: outProbed.durationSec || probed.durationSec,
+    width: outProbed.width || targetW,
+    height: outProbed.height || targetH,
+    fps: outProbed.fps || probed.fps || 30,
+    sizeBytes: stat.size,
+    quality,
   };
 }

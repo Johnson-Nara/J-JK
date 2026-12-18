@@ -286,10 +286,10 @@ export function ScheduleView({
           <CardContent className="p-8 text-center">
             <CalendarClock className="h-8 w-8 text-muted-foreground mx-auto" />
             <h2 className="mt-3 font-display text-base font-semibold text-foreground">
-              No active episode selected
+              No active story selected
             </h2>
             <p className="mt-1 text-sm text-muted-foreground max-w-md mx-auto">
-              Create a new story or pick an existing episode from the top selector to configure its
+              Create a new story or pick an existing story from the top selector to configure its
               publishing schedule and privacy mode.
             </p>
             <div className="mt-5">
@@ -306,7 +306,7 @@ export function ScheduleView({
             <CardHeader>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <CardTitle>Active Episode Schedule</CardTitle>
+                  <CardTitle>Active Story Schedule</CardTitle>
                   <CardDescription className="mt-1">
                     {activeStory.title} · {activeStory.language} · {activeStory.category}
                   </CardDescription>
@@ -576,7 +576,7 @@ export function ScheduleView({
         <CardHeader>
           <CardTitle>All Scheduled &amp; Planned Releases</CardTitle>
           <CardDescription>
-            Stored in UTC inside Firestore and rendered in each episode&apos;s chosen timezone.
+            Stored in UTC inside Firestore and rendered in each story&apos;s chosen timezone.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -589,7 +589,7 @@ export function ScheduleView({
               <table className="w-full text-sm border-collapse">
                 <thead>
                   <tr className="border-b border-border text-left text-xs font-medium text-muted-foreground">
-                    <th className="py-2.5 pr-4">Episode</th>
+                    <th className="py-2.5 pr-4">Story</th>
                     <th className="py-2.5 px-3">Mode</th>
                     <th className="py-2.5 px-3">Scheduled Time</th>
                     <th className="py-2.5 px-3">Privacy</th>

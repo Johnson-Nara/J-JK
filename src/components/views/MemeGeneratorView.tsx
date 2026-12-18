@@ -389,9 +389,9 @@ export function MemeGeneratorView({
   const [activePanelIdx, setActivePanelIdx] = useState(0);
   const [showPanelEditor, setShowPanelEditor] = useState(false);
   const [communityCaption, setCommunityCaption] = useState(
-    'Going to the store for "just one item" always ends like this 😅🛒🥛 #JandJK',
+    'Going to the store for "just one item" always ends like this 😅🛒🥛 #TripleCircuit',
   );
-  const [hashtagsText, setHashtagsText] = useState('#JandJK #FunnyComic #RelatableMeme #Comics');
+  const [hashtagsText, setHashtagsText] = useState('#TripleCircuit #FunnyComic #RelatableMeme #Comics');
   const [comicStatus, setComicStatus] = useState<MemeComicStatus>('ready');
 
   // User-uploaded external comic image (1:1 square)
@@ -474,9 +474,9 @@ export function MemeGeneratorView({
     );
     setPanels(STARTER_COMEDY_PANELS);
     setCommunityCaption(
-      'Going to the store for "just one item" always ends like this 😅🛒🥛 #JandJK',
+      'Going to the store for "just one item" always ends like this 😅🛒🥛 #TripleCircuit',
     );
-    setHashtagsText('#JandJK #FunnyComic #RelatableMeme #Comics');
+    setHashtagsText('#TripleCircuit #FunnyComic #RelatableMeme #Comics');
     setComicStatus('ready');
     setActivePanelIdx(0);
     setLastModelNote(null);
@@ -565,7 +565,7 @@ export function MemeGeneratorView({
         .filter(Boolean)
         .map((t) => (t.startsWith('#') ? t : `#${t}`));
       const saved = await saveMemeComic(uid, activeComicId, {
-        title: title.trim() || 'J & JK Funny Comic',
+        title: title.trim() || 'Triple Circuit Funny Comic',
         topic: topic.trim(),
         category,
         punchlineSummary: punchlineSummary.trim(),
@@ -578,7 +578,7 @@ export function MemeGeneratorView({
       setActiveComicId(saved.id);
       if (nextStatus) setComicStatus(nextStatus);
       await refreshSaved();
-      toast.success('Prompt saved to your J & JK series library.');
+      toast.success('Prompt saved to your Triple Circuit series library.');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Unable to save prompt.');
     } finally {
@@ -771,7 +771,7 @@ export function MemeGeneratorView({
               <div className="flex items-center gap-2">
                 <Laugh className="h-5 w-5 text-violet-700" />
                 <h1 className="font-display text-xl font-semibold tracking-tight text-foreground">
-                  J & JK – Funny Meme Prompt &amp; YouTube Share
+                  Triple Circuit – Funny Meme Prompt &amp; YouTube Share
                 </h1>
               </div>
               <p className="text-sm text-muted-foreground max-w-2xl">
@@ -971,7 +971,7 @@ export function MemeGeneratorView({
                     2. Copy 1:1 Square Comic Prompt ({panels.length} Panels)
                   </CardTitle>
                   <CardDescription>
-                    Paste into your image generator alongside your J &amp; JK character reference images.
+                    Paste into your image generator alongside your Triple Circuit character reference images.
                   </CardDescription>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -991,7 +991,7 @@ export function MemeGeneratorView({
                           })
                           .join(' | ');
                         const topicBrief = [
-                          `Adapt this J & JK funny comic ("${title}") into a tight YouTube Short with natural dialogue and a complete punchline ending:`,
+                          `Adapt this Triple Circuit funny comic ("${title}") into a tight YouTube Short with natural dialogue and a complete punchline ending:`,
                           panelDigest,
                           punchlineSummary ? `Ending payoff: ${punchlineSummary}` : '',
                         ]

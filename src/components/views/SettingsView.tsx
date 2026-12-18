@@ -5,8 +5,6 @@ import {
   Copy,
   Link2,
   Loader2,
-  Lock,
-  Maximize2,
   RefreshCw,
   ShieldAlert,
   Unlink,
@@ -25,17 +23,15 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { AudioSamplePlayer, type RenderedAudioSample } from '@/components/AudioSamplePlayer';
-import { CharacterLightbox } from '@/components/CharacterLightbox';
 import { StatusText } from '@/components/StatusText';
 import { apiSynthesizeVoicePreview, unlockAudioContext } from '@/lib/api';
 import {
-  AI_MODEL_OPTIONS,
-  ASSET_DUO_SHEET,
   COMMON_TIMEZONES,
+  DEFAULT_CHANNEL_DESCRIPTION,
+  DEFAULT_CHANNEL_NAME,
   DEFAULT_TARGET_HANDLE,
   ENGLISH_VOICE_PRESETS_J,
   ENGLISH_VOICE_PRESETS_JK,
-  ORIGINAL_CHARACTERS,
   TAMIL_VOICE_PRESETS_J,
   TAMIL_VOICE_PRESETS_JK,
   type CharacterDoc,
@@ -78,7 +74,6 @@ export function SettingsView({
   characters,
   ytStatus,
   ytLoading,
-  providerStatus,
   onSaveProfile,
   onUpdateCharacterVoice,
   onConnectYouTube,
@@ -94,9 +89,10 @@ export function SettingsView({
     profile.targetChannelHandle || DEFAULT_TARGET_HANDLE,
   );
   const [savingProfile, setSavingProfile] = useState(false);
+  const [copiedDesc, setCopiedDesc] = useState(false);
 
   const charJ = characters.find((c) => c.code === 'J');
-  const charJK = characters.find((c) => c.code === 'JK');
+  const charJK = characters.find((c) => c.code === 'MEERA');
 
   const [englishVoiceJ, setEnglishVoiceJ] = useState(charJ?.englishVoice || 'Fenrir');
   const [englishVoiceJK, setEnglishVoiceJK] = useState(charJK?.englishVoice || 'Aoede');
@@ -113,15 +109,6 @@ export function SettingsView({
   const [lastVoiceAttempt, setLastVoiceAttempt] = useState<
     Partial<Record<'J' | 'JK', { key: string; preset: string; language: StoryLanguage; text: string }>>
   >({});
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  const [lightbox, setLightbox] = useState<{
-    title: string;
-    subtitle: string;
-    imageUrl: string;
-    traits?: string;
-    swatches?: Array<{ label: string; hex: string }>;
-  } | null>(null);
 
   useEffect(() => {
     setDisplayName(profile.displayName);
@@ -147,20 +134,6 @@ export function SettingsView({
     return Array.from(set);
   }, [profile.defaultTimezone]);
 
-  const callbackUrl =
-    ytStatus?.redirectUri || `${window.location.origin}/auth/youtube/callback`;
-
-  async function copyText(key: string, text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      toast.success('Copied to clipboard.');
-      setTimeout(() => setCopiedKey(null), 1800);
-    } catch {
-      toast.error('Clipboard copy failed.');
-    }
-  }
-
   async function handleSaveDefaults() {
     setSavingProfile(true);
     try {
@@ -170,9 +143,9 @@ export function SettingsView({
         defaultTimezone,
         targetChannelHandle: targetHandle.trim() || DEFAULT_TARGET_HANDLE,
       });
-      toast.success('Studio defaults saved.');
+      toast.success('Settings saved.');
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Unable to save studio defaults.');
+      toast.error(err instanceof Error ? err.message : 'Unable to save settings.');
     } finally {
       setSavingProfile(false);
     }
@@ -196,7 +169,7 @@ export function SettingsView({
             })
           : Promise.resolve(),
       ]);
-      toast.success('Character voice presets updated.');
+      toast.success('Voice presets saved.');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to save voice presets.');
     } finally {
@@ -226,10 +199,10 @@ export function SettingsView({
       language === 'Tamil'
         ? slot === 'J'
           ? 'வணக்கம்! நான் ஜே. இன்னைக்கு ஒரு சூப்பர் காமெடி இருக்கு!'
-          : 'ஹாய்! நான் ஜே.கே. அவன் சொல்றதை நம்பாதீங்க!'
+          : 'ஹாய்! நான் மீரா. சிவா, இவன் சொல்றதை நம்பாத!'
         : slot === 'J'
           ? "Hey, I'm J! Trust me, this plan is totally going to work."
-          : "I'm JK. Every time he says trust me, we end up in trouble.";
+          : "I'm Meera. Siva, seriously—every time J says trust me, trouble follows.";
 
     setLastVoiceAttempt((prev) => ({
       ...prev,
@@ -271,25 +244,22 @@ export function SettingsView({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 max-w-5xl">
       <div>
         <h1 className="font-display text-2xl font-bold tracking-tight text-foreground">
           Settings
         </h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Manage default episode settings, locked J &amp; JK character references, voice presets,
-          and your YouTube channel OAuth connection.
+          Set your default language, connect YouTube, and pick character voices.
         </p>
       </div>
 
-      {/* Studio Profile & Defaults */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <Card className="lg:col-span-6">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Studio Defaults */}
+        <Card>
           <CardHeader>
-            <CardTitle>Studio Profile &amp; Defaults</CardTitle>
-            <CardDescription>
-              Signed in with Google as <span className="font-mono">{profile.email}</span>
-            </CardDescription>
+            <CardTitle className="text-base">General Defaults</CardTitle>
+            <CardDescription>{profile.email}</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-1.5">
@@ -304,7 +274,7 @@ export function SettingsView({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <Label>Default story language</Label>
+                <Label>Default language</Label>
                 <Select
                   value={defaultLanguage}
                   onValueChange={(v) => setDefaultLanguage(v as StoryLanguage)}
@@ -313,14 +283,14 @@ export function SettingsView({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="English">English</SelectItem>
                     <SelectItem value="Tamil">Tamil</SelectItem>
+                    <SelectItem value="English">English</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
 
               <div className="space-y-1.5">
-                <Label>Default schedule timezone</Label>
+                <Label>Timezone</Label>
                 <Select value={defaultTimezone} onValueChange={setDefaultTimezone}>
                   <SelectTrigger>
                     <SelectValue />
@@ -337,45 +307,33 @@ export function SettingsView({
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="set-handle">Expected YouTube upload target handle</Label>
+              <Label htmlFor="set-handle">YouTube channel handle</Label>
               <Input
                 id="set-handle"
                 value={targetHandle}
                 onChange={(e) => setTargetHandle(e.target.value)}
                 placeholder={DEFAULT_TARGET_HANDLE}
-                className="font-mono"
               />
-              <p className="text-xs text-muted-foreground">
-                Used to verify the connected YouTube channel matches your intended destination
-                before publishing.
-              </p>
             </div>
 
-            <div className="pt-2">
-              <Button onClick={() => void handleSaveDefaults()} disabled={savingProfile}>
-                {savingProfile ? 'Saving...' : 'Save Studio Defaults'}
-              </Button>
-            </div>
+            <Button onClick={() => void handleSaveDefaults()} disabled={savingProfile}>
+              {savingProfile ? 'Saving...' : 'Save Defaults'}
+            </Button>
           </CardContent>
         </Card>
 
-        {/* YouTube OAuth Connection & Setup Reference */}
-        <Card className="lg:col-span-6">
+        {/* YouTube Connection */}
+        <Card>
           <CardHeader>
             <div className="flex items-center justify-between gap-2">
-              <div>
-                <CardTitle>YouTube Channel Connection</CardTitle>
-                <CardDescription>
-                  Separate OAuth 2.0 authorization-code flow with encrypted server-side tokens.
-                </CardDescription>
-              </div>
+              <CardTitle className="text-base">YouTube Channel</CardTitle>
               <StatusText
                 label={
                   ytStatus?.status === 'connected'
                     ? 'Connected'
                     : ytStatus?.status === 'revoked'
-                      ? 'Token Revoked'
-                      : 'Disconnected'
+                      ? 'Reconnect Needed'
+                      : 'Not Connected'
                 }
                 tone={
                   ytStatus?.status === 'connected'
@@ -386,10 +344,13 @@ export function SettingsView({
                 }
               />
             </div>
+            <CardDescription>
+              Connect your channel to upload and schedule videos.
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             {ytStatus?.status === 'connected' && ytStatus.channel ? (
-              <div className="flex items-center gap-3 rounded-lg border border-border bg-[#FAFAFC] p-3.5">
+              <div className="flex items-center gap-3 rounded-lg border border-border bg-muted/30 p-3.5">
                 {ytStatus.channel.thumbnailUrl && (
                   <img
                     src={ytStatus.channel.thumbnailUrl}
@@ -402,31 +363,56 @@ export function SettingsView({
                   <p className="text-sm font-semibold text-foreground truncate">
                     {ytStatus.channel.title}
                   </p>
-                  <p className="text-xs font-mono text-muted-foreground truncate">
-                    {ytStatus.channel.handle} · ID {ytStatus.channel.channelId}
+                  <p className="text-xs text-muted-foreground truncate">
+                    {ytStatus.channel.handle}
                   </p>
                   <p className="mt-0.5 text-xs flex items-center gap-1">
                     {ytStatus.channel.isTargetVerified ? (
                       <span className="text-emerald-700 inline-flex items-center gap-1">
                         <CheckCircle2 className="h-3.5 w-3.5" />
-                        Verified upload target ({ytStatus.channel.expectedHandle})
+                        Ready for uploads
                       </span>
                     ) : (
                       <span className="text-amber-700 inline-flex items-center gap-1">
                         <ShieldAlert className="h-3.5 w-3.5" />
-                        Connected handle differs from {ytStatus.channel.expectedHandle}
+                        Handle differs from {ytStatus.channel.expectedHandle}
                       </span>
                     )}
                   </p>
                 </div>
               </div>
             ) : (
-              <p className="text-xs text-muted-foreground leading-relaxed rounded-lg border border-border bg-[#FAFAFC] p-3.5">
-                {ytStatus?.oauthConfigured
-                  ? `No YouTube channel is currently connected. Click Connect YouTube Channel to grant upload permission for ${targetHandle}.`
-                  : 'YouTube Data API v3 OAuth requires GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to be configured in your server environment variables.'}
+              <p className="text-sm text-muted-foreground rounded-lg border border-border bg-muted/30 p-3.5">
+                No channel connected yet. Click below to link {targetHandle}.
               </p>
             )}
+
+            <div className="rounded-lg border border-border bg-muted/20 p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-foreground">
+                  {DEFAULT_CHANNEL_NAME} ({DEFAULT_TARGET_HANDLE}) Channel Description
+                </p>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2.5 text-[11px]"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(DEFAULT_CHANNEL_DESCRIPTION).then(() => {
+                      setCopiedDesc(true);
+                      toast.success('Triple Circuit channel description copied.');
+                      setTimeout(() => setCopiedDesc(false), 1800);
+                    });
+                  }}
+                >
+                  {copiedDesc ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                  {copiedDesc ? 'Copied' : 'Copy Description'}
+                </Button>
+              </div>
+              <pre className="text-[11px] leading-relaxed text-muted-foreground whitespace-pre-wrap font-sans max-h-40 overflow-y-auto">
+                {DEFAULT_CHANNEL_DESCRIPTION}
+              </pre>
+            </div>
 
             <div className="flex flex-wrap items-center gap-2">
               {ytStatus?.status === 'connected' ? (
@@ -437,7 +423,7 @@ export function SettingsView({
                     disabled={ytLoading}
                   >
                     <RefreshCw className={`h-4 w-4 ${ytLoading ? 'animate-spin' : ''}`} />
-                    Verify Status
+                    Refresh Status
                   </Button>
                   <Button
                     variant="destructive"
@@ -445,102 +431,63 @@ export function SettingsView({
                     disabled={ytLoading}
                   >
                     <Unlink className="h-4 w-4" />
-                    Disconnect Channel
+                    Disconnect
                   </Button>
                 </>
               ) : (
                 <Button onClick={() => void onConnectYouTube()} disabled={ytLoading}>
                   <Link2 className="h-4 w-4" />
-                  Connect YouTube Channel
+                  Connect YouTube
                 </Button>
               )}
-            </div>
-
-            <div className="pt-3 border-t border-border space-y-2.5 text-xs">
-              <p className="font-medium text-foreground">Authorized Redirect URI (Google Cloud)</p>
-              <div className="flex items-center gap-2">
-                <code className="flex-1 truncate rounded border border-border bg-[#FAFAFC] px-2.5 py-2 font-mono text-[11px] text-foreground">
-                  {callbackUrl}
-                </code>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => void copyText('redirect', callbackUrl)}
-                >
-                  {copiedKey === 'redirect' ? (
-                    <Check className="h-3.5 w-3.5" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                </Button>
-              </div>
-              <p className="text-muted-foreground leading-relaxed">
-                Required server environment variables (never entered in browser UI):{' '}
-                <code className="font-mono text-foreground">GOOGLE_CLIENT_ID</code>,{' '}
-                <code className="font-mono text-foreground">GOOGLE_CLIENT_SECRET</code>, and
-                optional{' '}
-                <code className="font-mono text-foreground">TOKEN_ENCRYPTION_KEY</code> (32-byte
-                base64/hex for AES-256-GCM token storage across restarts).
-              </p>
             </div>
           </CardContent>
         </Card>
       </div>
 
-      {/* AI Script & Dialogue Polish Models (Read-Only Status) */}
+      {/* Character Voices */}
       <Card>
         <CardHeader>
-          <CardTitle>AI Script &amp; Dialogue Polish Models</CardTitle>
+          <CardTitle className="text-base">Main Character Voices</CardTitle>
           <CardDescription>
-            Choose Gemini, ChatGPT, or Claude when generating scripts or polishing final dialogue.
-            API keys are stored strictly on the server in AI Studio Settings → Secrets (never
-            entered in the browser).
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {AI_MODEL_OPTIONS.map((opt) => {
-              const ready = providerStatus[opt.id];
-              return (
-                <div
-                  key={opt.id}
-                  className="rounded-lg border border-border bg-[#FAFAFC] p-4 space-y-1.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-display text-sm font-semibold text-foreground">
-                      {opt.label}
-                    </span>
-                    <StatusText
-                      label={ready ? 'Ready' : 'Optional Key'}
-                      tone={ready ? 'green' : 'neutral'}
-                    />
-                  </div>
-                  <p className="text-xs text-muted-foreground">{opt.note}</p>
-                  <p className="text-[11px] font-mono text-muted-foreground pt-1">
-                    Secret: <span className="text-foreground">{opt.envVar}</span>
-                  </p>
-                </div>
-              );
-            })}
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* Consistent Character Voice Presets */}
-      <Card>
-        <CardHeader>
-          <CardTitle>Consistent Character Voice Presets</CardTitle>
-          <CardDescription>
-            Default voices keep J on Fenrir and JK on Aoede (Tamil: Fenrir Conversational &amp;
-            Aoede Playful). Configure presets used across all scripts, scene prompts, and optional
-            TTS narration tracks.
+            Choose default voices for J and JK. You can edit supporting characters in the Character Library tab.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-5">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            {/* J (Boy) */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            {/* J */}
             <div className="rounded-lg border border-border p-4 space-y-3">
-              <p className="text-sm font-semibold text-foreground">J (Boy)</p>
+              <p className="text-sm font-semibold text-foreground">J</p>
+              <div className="space-y-1.5">
+                <Label>Tamil voice</Label>
+                <div className="flex items-center gap-2">
+                  <Select value={tamilVoiceJ} onValueChange={setTamilVoiceJ}>
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {TAMIL_VOICE_PRESETS_J.map((v) => (
+                        <SelectItem key={v} value={v}>
+                          {v}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <Button
+                    size="icon"
+                    variant="outline"
+                    disabled={playingVoice !== null}
+                    onClick={() => void previewVoice('J_ta', tamilVoiceJ, 'Tamil')}
+                    title="Preview Tamil voice"
+                  >
+                    {playingVoice === 'J_ta' ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Volume2 className="h-4 w-4" />
+                    )}
+                  </Button>
+                </div>
+              </div>
               <div className="space-y-1.5">
                 <Label>English voice</Label>
                 <div className="flex items-center gap-2">
@@ -552,7 +499,6 @@ export function SettingsView({
                       {ENGLISH_VOICE_PRESETS_J.map((v) => (
                         <SelectItem key={v} value={v}>
                           {v}
-                          {v === 'Fenrir' ? ' (Default)' : ''}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -562,7 +508,7 @@ export function SettingsView({
                     variant="outline"
                     disabled={playingVoice !== null}
                     onClick={() => void previewVoice('J_en', englishVoiceJ, 'English')}
-                    title="Preview English voice sample"
+                    title="Preview English voice"
                   >
                     {playingVoice === 'J_en' ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
@@ -572,40 +518,9 @@ export function SettingsView({
                   </Button>
                 </div>
               </div>
-              <div className="space-y-1.5">
-                <Label>Tamil voice preset</Label>
-                <div className="flex items-center gap-2">
-                  <Select value={tamilVoiceJ} onValueChange={setTamilVoiceJ}>
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {TAMIL_VOICE_PRESETS_J.map((v) => (
-                        <SelectItem key={v} value={v}>
-                          {v}
-                          {v === 'Fenrir (Tamil Conversational)' ? ' (Default)' : ''}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Button
-                    size="icon"
-                    variant="outline"
-                    disabled={playingVoice !== null}
-                    onClick={() => void previewVoice('J_ta', tamilVoiceJ, 'Tamil')}
-                    title="Preview Tamil voice sample"
-                  >
-                    {playingVoice === 'J_ta' ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Volume2 className="h-4 w-4" />
-                    )}
-                  </Button>
-                </div>
-              </div>
               <AudioSamplePlayer
                 loading={playingVoice === 'J_en' || playingVoice === 'J_ta'}
-                loadingLabel="Rendering J voice sample..."
+                loadingLabel="Loading preview..."
                 sample={voiceSamples.J || null}
                 error={voiceErrors.J || null}
                 fallbackText={
@@ -627,9 +542,39 @@ export function SettingsView({
               />
             </div>
 
-            {/* JK (Girl) */}
+            {/* Meera */}
             <div className="rounded-lg border border-border p-4 space-y-3">
-              <p className="text-sm font-semibold text-foreground">JK (Girl)</p>
+              <p className="text-sm font-semibold text-foreground">Meera (Siva&apos;s Girlfriend)</p>
+              <div className="space-y-1.5">
+                <Label>Tamil voice</Label>
+                <div className="flex items-center gap-2">
+                  <Select value={tamilVoiceJK} onValueChange={setTamilVoiceJK}>
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {TAMIL_VOICE_PRESETS_JK.map((v) => (
+                        <SelectItem key={v} value={v}>
+                          {v}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <Button
+                    size="icon"
+                    variant="outline"
+                    disabled={playingVoice !== null}
+                    onClick={() => void previewVoice('JK_ta', tamilVoiceJK, 'Tamil')}
+                    title="Preview Tamil voice"
+                  >
+                    {playingVoice === 'JK_ta' ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Volume2 className="h-4 w-4" />
+                    )}
+                  </Button>
+                </div>
+              </div>
               <div className="space-y-1.5">
                 <Label>English voice</Label>
                 <div className="flex items-center gap-2">
@@ -641,7 +586,6 @@ export function SettingsView({
                       {ENGLISH_VOICE_PRESETS_JK.map((v) => (
                         <SelectItem key={v} value={v}>
                           {v}
-                          {v === 'Aoede' ? ' (Default)' : ''}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -651,7 +595,7 @@ export function SettingsView({
                     variant="outline"
                     disabled={playingVoice !== null}
                     onClick={() => void previewVoice('JK_en', englishVoiceJK, 'English')}
-                    title="Preview English voice sample"
+                    title="Preview English voice"
                   >
                     {playingVoice === 'JK_en' ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
@@ -661,45 +605,14 @@ export function SettingsView({
                   </Button>
                 </div>
               </div>
-              <div className="space-y-1.5">
-                <Label>Tamil voice preset</Label>
-                <div className="flex items-center gap-2">
-                  <Select value={tamilVoiceJK} onValueChange={setTamilVoiceJK}>
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {TAMIL_VOICE_PRESETS_JK.map((v) => (
-                        <SelectItem key={v} value={v}>
-                          {v}
-                          {v === 'Aoede (Tamil Playful)' ? ' (Default)' : ''}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Button
-                    size="icon"
-                    variant="outline"
-                    disabled={playingVoice !== null}
-                    onClick={() => void previewVoice('JK_ta', tamilVoiceJK, 'Tamil')}
-                    title="Preview Tamil voice sample"
-                  >
-                    {playingVoice === 'JK_ta' ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Volume2 className="h-4 w-4" />
-                    )}
-                  </Button>
-                </div>
-              </div>
               <AudioSamplePlayer
                 loading={playingVoice === 'JK_en' || playingVoice === 'JK_ta'}
-                loadingLabel="Rendering JK voice sample..."
+                loadingLabel="Loading preview..."
                 sample={voiceSamples.JK || null}
                 error={voiceErrors.JK || null}
                 fallbackText={
                   lastVoiceAttempt.JK?.text ||
-                  "I'm JK. Every time he says trust me, we end up in trouble."
+                  "I'm Meera. Siva, seriously—every time J says trust me, trouble follows."
                 }
                 fallbackLang={lastVoiceAttempt.JK?.language || 'Tamil'}
                 onRetry={
@@ -718,104 +631,10 @@ export function SettingsView({
           </div>
 
           <Button onClick={() => void handleSaveVoices()} disabled={savingVoices}>
-            {savingVoices ? 'Saving...' : 'Save Voice Presets'}
+            {savingVoices ? 'Saving...' : 'Save Voices'}
           </Button>
         </CardContent>
       </Card>
-
-      {/* Locked Original Character Sheets */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <Lock className="h-4 w-4 text-primary" />
-            Original Saved Character References (Locked)
-          </CardTitle>
-          <CardDescription>
-            Original J &amp; JK sheets cannot be deleted or redesigned. Faces, hairstyles, clothing,
-            colors, and proportions stay consistent across every generated scene prompt.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="rounded-lg border border-border overflow-hidden bg-white flex flex-col">
-              <button
-                type="button"
-                onClick={() =>
-                  setLightbox({
-                    title: 'J & JK Original Duo Reference',
-                    subtitle: 'Locked master proportions & height comparison sheet',
-                    imageUrl: ASSET_DUO_SHEET,
-                  })
-                }
-                className="relative group bg-[#FAFAFC] aspect-video overflow-hidden"
-              >
-                <img
-                  src={ASSET_DUO_SHEET}
-                  alt="J and JK original duo sheet"
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-contain p-1"
-                />
-                <span className="absolute right-2 top-2 rounded bg-black/60 p-1 text-white opacity-0 group-hover:opacity-100 transition-opacity">
-                  <Maximize2 className="h-3.5 w-3.5" />
-                </span>
-              </button>
-              <div className="p-3 border-t border-border text-xs">
-                <p className="font-semibold text-foreground">Duo Master Reference</p>
-                <p className="text-muted-foreground mt-0.5">
-                  Side-by-side scale, faces, and outfit baseline
-                </p>
-              </div>
-            </div>
-
-            {ORIGINAL_CHARACTERS.map((orig) => (
-              <div
-                key={orig.code}
-                className="rounded-lg border border-border overflow-hidden bg-white flex flex-col"
-              >
-                <button
-                  type="button"
-                  onClick={() =>
-                    setLightbox({
-                      title: `${orig.name} — Original Model Sheet`,
-                      subtitle: orig.role,
-                      imageUrl: orig.sheetUrl,
-                      traits: orig.visualTraits,
-                      swatches: orig.swatches,
-                    })
-                  }
-                  className="relative group bg-[#FAFAFC] aspect-video overflow-hidden"
-                >
-                  <img
-                    src={orig.sheetUrl}
-                    alt={`${orig.name} model sheet`}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-contain p-1"
-                  />
-                  <span className="absolute right-2 top-2 rounded bg-black/60 p-1 text-white opacity-0 group-hover:opacity-100 transition-opacity">
-                    <Maximize2 className="h-3.5 w-3.5" />
-                  </span>
-                </button>
-                <div className="p-3 border-t border-border text-xs space-y-1.5">
-                  <p className="font-semibold text-foreground">{orig.name}</p>
-                  <p className="text-muted-foreground line-clamp-2">{orig.visualTraits}</p>
-                </div>
-              </div>
-            ))}
-          </div>
-        </CardContent>
-      </Card>
-
-      {lightbox && (
-        <CharacterLightbox
-          open={Boolean(lightbox)}
-          onOpenChange={(o) => !o && setLightbox(null)}
-          title={lightbox.title}
-          subtitle={lightbox.subtitle}
-          imageUrl={lightbox.imageUrl}
-          traits={lightbox.traits}
-          swatches={lightbox.swatches}
-        />
-      )}
     </div>
   );
 }

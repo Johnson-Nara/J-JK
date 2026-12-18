@@ -1,17 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
-  CalendarClock,
-  FileText,
-  Film,
-  History,
   Laugh,
   LayoutDashboard,
   LogOut,
   Menu,
   Settings,
   Smartphone,
-  Tags,
+  Sparkles,
   Users,
   Wand2,
   X,
@@ -37,6 +33,7 @@ import { SettingsView } from '@/components/views/SettingsView';
 import { YouTubeShortsView } from '@/components/views/YouTubeShortsView';
 import { CharacterLibraryView } from '@/components/views/CharacterLibraryView';
 import { ComedyStoryEngineView } from '@/components/views/ComedyStoryEngineView';
+import { CustomStoryGeneratorView } from '@/components/views/CustomStoryGeneratorView';
 import { MemeGeneratorView, type MemeToShortSeed } from '@/components/views/MemeGeneratorView';
 import { ApprovalModal } from '@/components/views/ApprovalModal';
 import { auth, signInWithGoogleAccount, signOutGoogleAccount } from '@/lib/firebase';
@@ -125,14 +122,10 @@ import {
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'studio', label: 'Studio', icon: LayoutDashboard },
   { id: 'comedy-engine', label: 'Comedy Engine', icon: Wand2 },
+  { id: 'custom-story', label: 'Custom Story Generator', icon: Sparkles },
   { id: 'characters', label: 'Character Library', icon: Users },
   { id: 'shorts', label: 'YouTube Shorts', icon: Smartphone },
   { id: 'memes', label: 'Funny Memes', icon: Laugh },
-  { id: 'script-scenes', label: 'Script & Scenes', icon: FileText },
-  { id: 'video-editor', label: 'Video Editor', icon: Film },
-  { id: 'metadata', label: 'YouTube Metadata', icon: Tags },
-  { id: 'schedule', label: 'Publishing Schedule', icon: CalendarClock },
-  { id: 'history', label: 'History', icon: History },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
@@ -633,10 +626,6 @@ export function App() {
         voiceJ: story.voiceJ,
         voiceJK: story.voiceJK,
         provider,
-        episodeNumber: story.episodeNumber,
-        location: story.location,
-        previousEpisodeEnding: story.previousEpisodeEnding,
-        nextDestination: story.nextDestination,
       });
       const usedModel: AIProvider = generated.scriptModel || provider;
       const saved = await saveScript(user.uid, story.id, {
@@ -649,8 +638,8 @@ export function App() {
         visualActions: generated.visualActions,
         realFacts: generated.realFacts || '',
         endingPunchline: generated.endingPunchline,
-        endingCliffhanger: generated.endingCliffhanger || '',
-        nextDestination: generated.nextDestination || story.nextDestination || '',
+        endingCliffhanger: '',
+        nextDestination: '',
         callToAction: generated.callToAction,
         scriptModel: usedModel,
         polishedBy: '',
@@ -659,14 +648,10 @@ export function App() {
         status: 'draft',
         approvedAt: '',
       });
-      const endingSummary = (generated.endingCliffhanger || generated.endingPunchline || '')
-        .trim()
-        .slice(0, 2000);
-      const nextDest = (generated.nextDestination || story.nextDestination || '').trim();
+      const endingSummary = (generated.endingPunchline || '').trim().slice(0, 2000);
       const storyPatch: Partial<StoryDoc> = {
         scriptModel: usedModel,
         ...(endingSummary ? { endingSummary } : {}),
-        ...(nextDest ? { nextDestination: nextDest } : {}),
         ...(story.status !== 'published' ? { status: 'script_generated' as const } : {}),
       };
       await updateStoryProgress(story.id, storyPatch);
@@ -697,8 +682,6 @@ export function App() {
         provider,
         language: workspace.story.language,
         targetDurationSec: workspace.story.targetDurationSec,
-        location: workspace.story.location,
-        previousEpisodeEnding: workspace.story.previousEpisodeEnding,
         voiceJ: workspace.story.voiceJ,
         voiceJK: workspace.story.voiceJK,
         characters: workspace.story.characterIds,
@@ -776,11 +759,6 @@ export function App() {
       characterIds: string[];
       voiceJ: string;
       voiceJK: string;
-      episodeNumber?: number;
-      location?: string;
-      previousStoryId?: string;
-      previousEpisodeEnding?: string;
-      nextDestination?: string;
       scriptModel?: AIProvider;
     },
     autoGenerateScript: boolean,
@@ -998,7 +976,7 @@ export function App() {
   async function handleAddScene() {
     if (!user || !workspace) return;
     if (workspace.scenes.length >= MAX_EPISODE_CLIPS) {
-      toast.error(`Maximum of ${MAX_EPISODE_CLIPS} clips per episode reached.`);
+      toast.error(`Maximum of ${MAX_EPISODE_CLIPS} clips per story reached.`);
       return;
     }
     const last = workspace.scenes[workspace.scenes.length - 1];
@@ -1012,7 +990,8 @@ export function App() {
       startSec,
       endSec: startSec + durationSec,
       durationSec,
-      characters: workspace.story.characterIds.length > 0 ? workspace.story.characterIds : ['J', 'JK'],
+      characters:
+        workspace.story.characterIds.length > 0 ? workspace.story.characterIds : ['J', 'RAM', 'SIVA'],
       speaker: 'J',
       voicePreset: workspace.story.voiceJ,
       dialogue: '',
@@ -1020,7 +999,7 @@ export function App() {
       cameraDirection: 'Medium two-shot, clean eye-level cartoon framing',
       background: 'Bright clean modern setting matching prior clip lighting',
       soundEffects: 'Subtle ambient room tone',
-      videoPrompt: `${MANDATORY_PROMPT_HEADER}\nClip duration: ${durationSec} seconds (Google Flow max ${MAX_FLOW_CLIP_SECONDS}s per generated clip).\n\nClip ${nextIdx + 1}: Keep J (orange palm-tree sweatshirt, blue shorts) and JK (peach hoodie, sunglasses on head, black shorts, mint Crocs) visually identical to the attached original sheets.`,
+      videoPrompt: `${MANDATORY_PROMPT_HEADER}\nClip duration: ${durationSec} seconds (Google Flow max ${MAX_FLOW_CLIP_SECONDS}s per generated clip).\n\nClip ${nextIdx + 1}: Keep John/J (orange palm-tree sweatshirt, blue shorts), Ram (dusty pink polo, glasses, light-blue jeans), and Siva (red-black plaid shirt, black cargo pants, crossbody bag) visually identical to the attached original sheets.`,
       status: 'pending_upload',
     });
     const nextScenes = [...workspace.scenes, created];
@@ -1062,7 +1041,7 @@ export function App() {
     } else {
       setWorkspace((prev) => (prev ? { ...prev, scenes: updatedList } : prev));
     }
-    toast.success('Clip prompt updated (max 10s Google Flow rule applied).');
+    toast.success(`Clip prompt updated (max ${MAX_FLOW_CLIP_SECONDS}s Google Flow rule applied).`);
   }
 
   async function handleDeleteScene(sceneId: string) {
@@ -1558,8 +1537,6 @@ export function App() {
           workspace.story.idea,
         punchline: workspace.script?.endingPunchline || '',
         channelHandle: targetHandle,
-        location: workspace.story.location,
-        episodeNumber: workspace.story.episodeNumber,
       });
 
       const saved = await saveMetadata(user.uid, workspace.story.id, {
@@ -2124,7 +2101,7 @@ export function App() {
   if (!authReady) {
     return (
       <div className="min-h-screen bg-[#F6F6F9] flex items-center justify-center">
-        <p className="text-sm text-muted-foreground">Loading J &amp; JK Creators...</p>
+        <p className="text-sm text-muted-foreground">Loading Triple Circuit Studio...</p>
       </div>
     );
   }
@@ -2153,11 +2130,11 @@ export function App() {
       <div className="h-16 px-5 flex items-center justify-between border-b border-border shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="h-8 w-8 rounded-lg bg-gradient-to-br from-violet-600 to-purple-600 flex items-center justify-center text-white font-display font-bold text-xs shrink-0">
-            JK
+            TC
           </div>
           <div className="min-w-0">
             <p className="font-display text-sm font-bold tracking-tight text-foreground truncate">
-              J &amp; JK Creators
+              Triple Circuit
             </p>
             <p className="text-[11px] font-mono text-muted-foreground truncate">{targetHandle}</p>
           </div>
@@ -2263,19 +2240,18 @@ export function App() {
             {stories.length > 0 && (
               <div className="hidden sm:flex items-center gap-2 ml-2 pl-4 border-l border-border min-w-0">
                 <span className="text-xs text-muted-foreground whitespace-nowrap shrink-0">
-                  Episode
+                  Story
                 </span>
                 <Select
                   value={activeStoryId || undefined}
                   onValueChange={(id) => void handleSelectStory(id)}
                 >
                   <SelectTrigger className="h-9 w-[220px] md:w-[270px] text-xs">
-                    <SelectValue placeholder="Select active episode" />
+                    <SelectValue placeholder="Select active story" />
                   </SelectTrigger>
                   <SelectContent>
                     {stories.map((s) => (
                       <SelectItem key={s.id} value={s.id}>
-                        {s.episodeNumber ? `Ep ${s.episodeNumber}: ` : ''}
                         {s.title} ({s.language})
                       </SelectItem>
                     ))}
@@ -2356,6 +2332,22 @@ export function App() {
               profile={profile}
               characters={characters}
               providerStatus={providerStatus}
+              onEpisodeSaved={async (created) => {
+                setStories((prev) => [created, ...prev]);
+                await openWorkspaceForStory(user.uid, created);
+                setNav('script-scenes');
+              }}
+              onShortSaved={() => {
+                setNav('shorts');
+              }}
+            />
+          )}
+
+          {nav === 'custom-story' && (
+            <CustomStoryGeneratorView
+              uid={user.uid}
+              profile={profile}
+              characters={characters}
               onEpisodeSaved={async (created) => {
                 setStories((prev) => [created, ...prev]);
                 await openWorkspaceForStory(user.uid, created);

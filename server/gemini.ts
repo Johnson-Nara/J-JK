@@ -27,19 +27,18 @@ import {
   loadSceneContinuitySkill,
 } from './continuity.ts';
 
-export const MAX_FLOW_CLIP_SECONDS = 10;
+import { FLOW_SAFE_HEADER, sanitizeCompleteFlowPrompt } from './flowPolicy.ts';
+
+export const MAX_FLOW_CLIP_SECONDS = 8;
 export const MAX_EPISODE_CLIPS = 60;
 
-const MANDATORY_PROMPT_HEADER = [
-  "Refer the Uploaded image, don't change the character face  appearences",
-  'No water mark',
-  'Neet and clean animation video',
-  'Script and character actions need to match perfectly',
-].join('\n');
+const MANDATORY_PROMPT_HEADER = FLOW_SAFE_HEADER;
 
 const LOCKED_CHARACTER_SPECS = {
-  J: 'J (Boy): Young man with messy dark brown hair, light trimmed beard and stubble, expressive warm smile, wearing an orange long-sleeve crewneck sweatshirt with a small black palm tree emblem centered on the chest, blue knee-length shorts, and dark slide sandals with a subtle red stripe. Keep exact original face, hairstyle, clothing colors, and body proportions from the uploaded J model sheet.',
-  JK: 'JK (Girl): Young woman with long wavy dark brown hair, dark sunglasses resting on top of her head, expressive smile, wearing an open peach/coral zip-up hoodie over a black t-shirt, black biker shorts, and pastel mint-green Crocs clogs. Keep exact original face, hairstyle, clothing colors, and body proportions from the uploaded JK model sheet.',
+  J: getCanonicalCharacter('J')?.visualTraits || 'John / J (adult male cartoon character) in orange palm-tree sweatshirt and blue shorts.',
+  RAM: getCanonicalCharacter('RAM')?.visualTraits || 'Ram (adult male cartoon character) in dusty pink polo, glasses, and light-blue jeans.',
+  SIVA: getCanonicalCharacter('SIVA')?.visualTraits || 'Siva (adult male cartoon character) in red-black plaid shirt, black cargo pants, and crossbody bag.',
+  MEERA: getCanonicalCharacter('MEERA')?.visualTraits || 'Meera (adult female cartoon character) in black traditional saree over white blouse.',
 };
 
 function getAiClient(): GoogleGenAI {
@@ -196,22 +195,22 @@ Write MORE individual, self-contained scenes so EVERY single scene lasts between
 [00:00 - 00:08] SCENE 1 — Setting & Scene Title (Cold Open / Continuation)
 ACTION: Single clear camera angle, landmark visuals, and matching character movement for this 8s clip.
 FACT: One short verified fact when applicable (omit if no fact in this beat).
-J (Smile): One short, snappy spoken line that fits cleanly inside this scene.
-JK (Laughing): Quick witty reply (keep total spoken words for the whole scene short enough for <= 10s!).
+John (Smile): One short, snappy spoken line that fits cleanly inside this scene.
+Ram (Laughing): Quick witty reply (keep total spoken words for the whole scene short enough for <= ${MAX_FLOW_CLIP_SECONDS}s!).
 SFX: Ambient sound or cartoon reaction cue.
 
-[00:08 - 00:17] SCENE 2 — Next Moment or Camera Beat (Exploration / Vlog Beat)
+[00:08 - 00:16] SCENE 2 — Next Moment or Camera Beat (Exploration / Vlog Beat)
 ACTION: ...
-J (Talking): ...
-JK (Normal): ...
+Siva (Normal): ...
+John (Surprised): ...
 SFX: ...
 
-Do NOT mash multiple scenes onto one line. Do NOT use "|" pipe symbols between scenes. NEVER write a scene window longer than ${MAX_FLOW_CLIP_SECONDS} seconds (e.g., never [00:00 - 00:25]). Every speaker line MUST start on a fresh line as "J (Expression):", "JK (Expression):", or "Narrator:".`;
+Do NOT mash multiple scenes onto one line. Do NOT use "|" pipe symbols between scenes. NEVER write a scene window longer than ${MAX_FLOW_CLIP_SECONDS} seconds (e.g., never [00:00 - 00:25]). Every speaker line MUST start on a fresh line using active Triple Circuit cast names (e.g. "John (Expression):", "Ram (Expression):", "Siva (Expression):", "Meera (Expression):", or "Narrator:").`;
 
 export function calculateRecommendedSceneCount(targetDurationSec: number): number {
-  const targetSec = Math.min(360, Math.max(10, Math.round(targetDurationSec)));
+  const targetSec = Math.min(360, Math.max(8, Math.round(targetDurationSec)));
   const isLongForm = targetSec > 45;
-  const avgSec = isLongForm ? 8.5 : 7;
+  const avgSec = isLongForm ? 7.5 : 6;
   const minRequired = Math.ceil(targetSec / MAX_FLOW_CLIP_SECONDS);
   return Math.min(MAX_EPISODE_CLIPS - 5, Math.max(minRequired, Math.round(targetSec / avgSec)));
 }
@@ -219,15 +218,15 @@ export function calculateRecommendedSceneCount(targetDurationSec: number): numbe
 function buildJjkTamilComedyRule(comedyStyle: string, seedNum = 1): string {
   const roleRotation =
     seedNum % 2 === 0
-      ? 'ROLE DYNAMIC THIS TIME: Let JK kick off the plan or get confidently mistaken, while J is unexpectedly clever or turns the tables with the final punchline!'
-      : 'ROLE DYNAMIC THIS TIME: Let J jump into an impulsive/dramatic plan and JK escalate with quick-witted teasing—or let both best friends team up into shared chaos!';
-  return `J & JK TAMIL COMEDY SCRIPTWRITING RULES (MUST FOLLOW):
-- BEST-FRIEND RELATIONSHIP: J & JK are lifelong best friends (NOT a romantic couple). Humour comes from teasing, teamwork, playful arguments, misunderstandings, and mutual loyalty.
-- ALTERNATE TROUBLEMAKERS: ${roleRotation} Never make J always foolish or JK always right.
-- SPEAKABLE CONVERSATIONAL TAMIL (NO FORCED TANGLISH): Write natural, lively spoken Tamil dialogue that voice actors/TTS can deliver effortlessly—avoid stiff textbook Tamil. Default to Tamil words; use English words ONLY when naturally spoken in that setting or for familiar tech/product terms.
-- MIX 2–3 COMEDY STYLES PURPOSEFULLY (for "${comedyStyle}"): Blend Chennai conversational rhythm, village-flavoured warmth (if setting suits, never caricature rural people), cinema-style dramatic pauses/parody (no copying real movies/actors), situational escalation, teasing sarcasm, misunderstanding, visual slapstick, or clear Tamil wordplay—never cram everything at once.
+      ? 'ROLE DYNAMIC THIS TIME: Let Ram jump confidently into an over-ambitious idea, Siva question the logic, and John (J) turn the chaos around with an unexpected punchline!'
+      : 'ROLE DYNAMIC THIS TIME: Let John (J) kick off an impulsive engineering/everyday scheme, Ram escalate the trouble, and Siva or Meera deliver the sharp reality-check punchline!';
+  return `TRIPLE CIRCUIT TAMIL COMEDY SCRIPTWRITING RULES (MUST FOLLOW):
+- THREE ENGINEERS CORE FRIENDSHIP: John (J), Ram, and Siva are three close engineer friends full of engineering humour, office-life banter, teasing, teamwork, and unexpected twists. (Keep Siva & Meera as a sweet/funny couple if Meera is in the cast.)
+- ALTERNATE TROUBLEMAKERS: ${roleRotation} Never make one character always foolish or always right.
+- SPEAKABLE CONVERSATIONAL TAMIL (NO FORCED TANGLISH): Write natural, lively spoken Tamil dialogue that voice actors/TTS can deliver effortlessly—avoid stiff textbook Tamil. Default to Tamil words; use English words ONLY when naturally spoken in that setting or for familiar engineering/office/tech terms.
+- MIX 2–3 COMEDY STYLES PURPOSEFULLY (for "${comedyStyle}"): Blend Chennai conversational rhythm, engineering/office life humour, cinema-style dramatic pauses/parody (no copying real movies/actors), situational escalation, teasing sarcasm, misunderstanding, visual slapstick, or clear Tamil wordplay—never cram everything at once.
 - 100% ORIGINAL & BROAD YOUTUBE SAFE: Never copy dialogues, catchphrases, or routines from movies, comedians, or existing memes. Keep humour warm, clean, and universally understandable.
-- FOCUS ON J & JK ONLY: Do not add extra speaking characters unless the story premise explicitly calls for them.`;
+- ACTIVE CAST ONLY: Use ONLY the selected speaking characters in this story.`;
 }
 
 export async function generateStoryScript(input: ScriptGenerationInput): Promise<GeneratedScriptResult> {
@@ -246,10 +245,8 @@ export async function generateStoryScript(input: ScriptGenerationInput): Promise
   const minSceneSec = isLongForm ? 6 : 4;
   const recommendedScenes = calculateRecommendedSceneCount(targetSec);
 
-  const epNum = input.episodeNumber && input.episodeNumber >= 1 ? Math.round(input.episodeNumber) : 1;
-  const location = (input.location || '').trim() || 'India — Tamil Nadu (Chennai & Mahabalipuram)';
-  const prevEnding = (input.previousEpisodeEnding || '').trim();
-  const plannedNext = (input.nextDestination || '').trim();
+  const storySeed = input.episodeNumber && input.episodeNumber >= 1 ? Math.round(input.episodeNumber) : 1;
+  const location = (input.location || '').trim();
 
   const isWorldTravel =
     input.category === 'World Explorer Comedy' ||
@@ -272,46 +269,34 @@ export async function generateStoryScript(input: ScriptGenerationInput): Promise
 
   const languageRule =
     input.language === 'Tamil'
-      ? `Write all spoken dialogue, title, opening hook, punchline, cliffhanger, and CTA in natural, speakable conversational Tamil script (speaker labels matching ONLY the active cast: ${castNames.map((n) => `"${n} (Expression):"`).join(', ')}). Avoid textbook Tamil and avoid forced Tanglish (use English terms only if natural in context). Keep ACTION/FACT/SFX cues clear and concise.\n${buildJjkTamilComedyRule(input.comedyStyle, epNum)}`
-      : `Write crisp, natural, lively spoken English crafted for animated voice acting (${voicesSummary}). Keep J & JK as playful best friends (not a romantic couple) and alternate who drives the comedy vs lands the final punchline.`;
+      ? `Write all spoken dialogue, title, opening hook, punchline, and CTA in natural, speakable conversational Tamil script (speaker labels matching ONLY the active cast: ${castNames.map((n) => `"${n} (Expression):"`).join(', ')}). Avoid textbook Tamil and avoid forced Tanglish (use English terms only if natural in context). Keep ACTION/FACT/SFX cues clear and concise.\n${buildJjkTamilComedyRule(input.comedyStyle, storySeed)}`
+      : `Write crisp, natural, lively spoken English crafted for animated voice acting (${voicesSummary}). Highlight the Three Engineers friendship & engineering humour between John (J), Ram, and Siva (plus any selected supporting cast) and alternate who drives the chaos vs lands the final punchline.`;
 
   const categoryRule = isWorldTravel
-    ? `ALL-IN-ONE WORLD EXPLORER FORMAT (combine ALL of these in ONE cohesive episode about ONE place — ${location}):
-1. Funny Travel Adventure: J & JK actually explore the landmarks, local food, transport, and hidden quirks of ${location}.
-2. Real Verified Facts: Weave 4 to 6 accurate, fascinating, verifiable facts (history, architecture, geography, food, records, culture) naturally into the adventure using FACT: lines and JK's clever explanations. Never invent fake statistics.
-3. Comedy Vlog Energy: Moments where J talks directly to the handheld vlog camera, bragging confidently before hilariously getting proved wrong.
-4. Educational Payoff: Viewers finish genuinely learning something cool about ${location}.
-5. Animated Travel Documentary Feel: Vivid establishing shots, map transitions, and atmospheric SFX of ${location}.
-6. Comedy Banter: Classic J (overconfident, enthusiastic) vs JK (sharp, witty, deadpan) escalation, mid-episode twist, and big laugh punchline.`
+    ? `STANDALONE TRAVEL COMEDY FORMAT (complete self-contained story${location ? ` set in ${location}` : ''}):
+1. Funny Travel Adventure: The Triple Circuit cast (${castNames.join(', ')}) explore a fun destination, food, transport, or tourist misunderstanding.
+2. Real Verified Facts: Weave 3 to 5 accurate, fascinating, verifiable facts naturally using FACT: lines when relevant. Never invent fake statistics.
+3. Comedy Banter & Payoff: Classic Three Engineers escalation (impulsive John, overconfident Ram, calm analytical Siva), unexpected twist, and a complete, satisfying big-laugh punchline ending.`
     : input.category === 'Bible Stories'
-      ? `Keep the biblical context accurate, respectful, warm, and kid-friendly, with an authentic encouraging takeaway and relevant scripture reference.`
+      ? `Keep the biblical context accurate, respectful, warm, and family-friendly, with an authentic encouraging takeaway and relevant scripture reference.`
       : input.category === 'General Comedy'
-        ? `Follow a sharp comedy arc: establish the relatable situation, escalate the joke, drop an unexpected twist, and land a clear visual or dialogue punchline before the CTA.`
-        : `Keep the story engaging, accurate, structured (beginning, development, twist/insight, satisfying ending), and visually expressive.`;
+        ? `Follow a sharp comedy arc: establish the relatable everyday/engineering/office situation, escalate the joke, drop an unexpected twist, and land a complete, satisfying visual or dialogue punchline before the CTA.`
+        : `Keep the story engaging, accurate, structured (beginning, development, twist/insight, satisfying standalone ending), and visually expressive.`;
 
-  const continuityRule = prevEnding
-    ? `STRICT EPISODE CONTINUITY (MANDATORY):
-This is Episode ${epNum}. It MUST directly continue from the ending of the previous episode:
-"${prevEnding}"
-Open Scene 1 immediately picking up from that exact moment/gag/travel transition, then launch into exploring ${location}.`
-    : isWorldTravel
-      ? `SERIES LAUNCH (Episode ${epNum}):
-J & JK kick off their around-the-world animated adventure right at their starting point: ${location}! Establish their goal of exploring the whole world one hilarious stop at a time.`
-      : `Standalone Episode ${epNum} opening cleanly with a high-retention hook.`;
+  const continuityRule = `STANDALONE STORY OPENING:
+Open Scene 1 immediately with an engaging, high-retention hook that establishes the setting and comedic situation clearly—no "previously on" or multi-episode continuity required.`;
 
-  const endingRule = isWorldTravel
-    ? `ENDING BRIDGE & CONTINUITY HOOK:
-End the episode with (a) a big comedy punchline about ${location}, (b) a natural J & JK (@J-and-JK) CTA, and (c) a concrete travel cliffhanger / transition where J & JK pack up, check a ticket/map/sign, or accidentally trigger their departure toward their NEXT world destination${plannedNext ? ` (${plannedNext})` : ' (suggest a logical nearby next stop on their world journey)'} so Episode ${epNum + 1} picks up right there!`
-    : `Include a brief endingCliffhanger note and suggested nextDestination so the next episode can continue directly from where J & JK leave off.`;
+  const endingRule = `COMPLETE STANDALONE ENDING:
+End the story with (a) a big, satisfying comedy twist and punchline that resolves the situation cleanly, and (b) a natural Triple Circuit (@Triple_Circuit) CTA. Do NOT leave an unresolved multi-episode cliffhanger or tease a next episode.`;
 
-  const systemInstruction = `You are the head cartoon comedy & animated travel documentary writer for "J & JK" (YouTube channel @J-and-JK).
+  const systemInstruction = `You are the head cartoon comedy & animated story writer for "Triple Circuit" (YouTube channel @Triple_Circuit — "Three Engineers. Three Minds. Unlimited Fun!").
 Apply high-retention YouTube storytelling discipline:
-- Immediate visual + spoken hook in the first 3–5 seconds using a named hook formula (e.g., Continuation Callback, Instant Chaos, Bold Claim, Pattern Interrupt, Mystery Landmark).
+- Immediate visual + spoken hook in the first 3–5 seconds using a named hook formula (e.g., Instant Chaos, Bold Claim, Pattern Interrupt, Relatable Disaster).
 - Structure into ~${recommendedScenes} separate, contiguous, self-contained timed scenes totaling ~${targetSec} seconds (${targetMinsLabel}).
-- STRICT GOOGLE FLOW 10-SECOND SCENE RULE: Each individual SCENE in "fullScript" MUST be ${minSceneSec} to ${MAX_FLOW_CLIP_SECONDS} seconds long (NEVER exceed ${MAX_FLOW_CLIP_SECONDS} seconds in a single scene timestamp window!). Add MORE numbered scenes instead of making any scene longer than ${MAX_FLOW_CLIP_SECONDS}s so every scene matches 1-to-1 with one Google Flow video clip (perfect audio/lip-sync & character continuity without post-splitting).
+- STRICT GOOGLE FLOW ${MAX_FLOW_CLIP_SECONDS}-SECOND SCENE RULE: Each individual SCENE in "fullScript" MUST be ${minSceneSec} to ${MAX_FLOW_CLIP_SECONDS} seconds long (NEVER exceed ${MAX_FLOW_CLIP_SECONDS} seconds in a single scene timestamp window!). Add MORE numbered scenes instead of making any scene longer than ${MAX_FLOW_CLIP_SECONDS}s so every scene matches 1-to-1 with one Google Flow video clip (perfect audio/lip-sync & character continuity without post-splitting).
 - Per-scene dialogue budget: keep each scene to 1–2 crisp spoken lines (max ~${maxWordsPerScene} spoken words per scene) so voice audio matches the exact character action in that <=${MAX_FLOW_CLIP_SECONDS}s clip.
-- Aim for approximately ${targetWords} TOTAL SPOKEN WORDS across the entire episode so voice pacing lands right around ${targetMinsLabel}.
-- Never redesign characters J or JK. Use their locked cartoon expressions (Smile, Laughing, Angry, Sad, Cry, Abnormal/Shocked, Normal, Walking, Talking, Running).
+- Aim for approximately ${targetWords} TOTAL SPOKEN WORDS across the entire story so voice pacing lands right around ${targetMinsLabel}.
+- Never redesign any character (${castNames.join(', ')}). Use their locked cartoon expressions (Smile, Laughing, Angry, Sad, Cry, Surprised/Shocked, Thinking, Normal, Walking, Talking, Working).
 - Keep ACTION/SFX cues concise (1 crisp line per scene) so all ~${recommendedScenes} scenes are complete and lively.
 ${categoryRule}
 ${continuityRule}
@@ -319,28 +304,27 @@ ${endingRule}
 ${languageRule}
 ${SCREENPLAY_FORMAT_RULE}`;
 
-  const prompt = `Create a complete, approval-ready cartoon episode script returning a JSON object with these exact keys:
+  const prompt = `Create a complete, standalone, approval-ready cartoon story script returning a JSON object with these exact keys:
 {
-  "title": string (catchy episode title, max 140 chars),
+  "title": string (catchy story title, max 140 chars),
   "hookFormula": string (short name of the opening hook technique),
   "openingHook": string (the opening 0-5s visual & spoken hook line),
-  "introduction": string (2-3 sentence setup explaining where J & JK are and how it links to the prior episode),
+  "introduction": string (2-3 sentence setup explaining where the Triple Circuit cast are and the comedic situation),
   "fullScript": string (complete newline-separated screenplay covering 00:00 to ${Math.floor(targetSec / 60)
     .toString()
     .padStart(2, '0')}:${(targetSec % 60).toString().padStart(2, '0')} across ~${recommendedScenes} standalone scenes of ${minSceneSec}-${MAX_FLOW_CLIP_SECONDS}s EACH — NEVER > ${MAX_FLOW_CLIP_SECONDS}s per scene, NO "|" separators!),
   "comedyBeats": string (numbered newline-separated list: "1. ...\\n2. ...\\n3. ..."),
   "visualActions": string (numbered newline-separated list of key facial reactions, props, and camera beats),
-  "realFacts": string (numbered newline-separated list of the real verified facts included in this episode),
-  "endingPunchline": string (final funny twist/punchline dialogue and reaction),
-  "endingCliffhanger": string (2-3 sentences describing the EXACT final scene/ending state so Episode ${epNum + 1} continues directly from here),
-  "nextDestination": string (the single next place J & JK head toward in Episode ${epNum + 1}, e.g. "India — Kerala Backwaters"),
-  "callToAction": string (short natural CTA for J & JK / @J-and-JK asking viewers to subscribe & vote/guess the next stop),
+  "realFacts": string (numbered newline-separated list of real verified facts if educational/travel, otherwise ""),
+  "endingPunchline": string (final funny twist/punchline dialogue and reaction resolving the story),
+  "endingCliffhanger": "",
+  "nextDestination": "",
+  "callToAction": string (short natural CTA for Triple Circuit / @Triple_Circuit asking viewers to subscribe & join the Triple Circuit family),
   "estimatedDurationSec": number (realistic duration in seconds, close to ${targetSec})
 }
 
-Episode Brief:
-- Episode Number: Episode ${epNum}
-- Featured Single Place / Location: ${location}
+Story Brief:
+${location ? `- Setting / Location: ${location}` : ''}
 - Working Title: ${input.title}
 - Story Idea: ${input.idea}
 - Category: ${input.category}
@@ -350,8 +334,6 @@ Episode Brief:
 - Combined Tone / Style: ${input.comedyStyle}
 - Characters Included (STRICTLY ONLY THESE): ${castNames.join(', ')}
 - Locked Voices: ${voicesSummary}
-${prevEnding ? `- Previous Episode Ending (CONTINUE DIRECTLY FROM THIS): ${prevEnding}` : '- Previous Episode Ending: None (Series premiere starting in India — Tamil Nadu)'}
-${plannedNext ? `- Planned Next Episode Destination: ${plannedNext}` : ''}
 
 Character Profiles, Relationships, Catchphrases & Locked Visual References (preserve strictly; NEVER introduce unselected characters):
 ${castBlock}`;
@@ -481,10 +463,8 @@ ${castBlock}`;
     visualActions: draftVisuals,
     realFacts: String(parsed.realFacts || '').trim().slice(0, 6000),
     endingPunchline: (continuity?.endingPunchline || draftEnding).slice(0, 1500),
-    endingCliffhanger: String(parsed.endingCliffhanger || continuity?.endingPunchline || draftEnding)
-      .trim()
-      .slice(0, 1500),
-    nextDestination: String(parsed.nextDestination || plannedNext || '').trim().slice(0, 160),
+    endingCliffhanger: '',
+    nextDestination: '',
     callToAction: String(parsed.callToAction || '').trim().slice(0, 1000),
     estimatedDurationSec: Math.min(
       600,
@@ -549,12 +529,12 @@ export async function polishScriptDialogue(
   const polishCastNames = polishCast.map((c) => c.name);
   const polishVoices = buildVoicesSummary(polishCast, input.language);
 
-  const systemInstruction = `You are a master animation comedy dialogue doctor polishing a script for YouTube channel "J & JK" (@J-and-JK).
+  const systemInstruction = `You are a master animation comedy dialogue doctor polishing a script for YouTube channel "Triple Circuit" (@Triple_Circuit).
 Your job:
 1. Sharpen dialogue for ONLY the active cast (${polishCastNames.join(', ')}) so every character sounds distinct, funny, witty, rhythmic, and alive for voice acting (${polishVoices}).
 2. Preserve EVERY real educational/travel fact, every scene timestamp window, and the target runtime (~${targetSec}s). Keep EVERY single scene strictly <= ${MAX_FLOW_CLIP_SECONDS} seconds (never merge scenes into > ${MAX_FLOW_CLIP_SECONDS}s blocks, and keep each scene's dialogue concise enough to speak naturally inside its <= ${MAX_FLOW_CLIP_SECONDS}s clip!). If any draft scene is longer than ${MAX_FLOW_CLIP_SECONDS}s, rewrite it as consecutive standalone <= ${MAX_FLOW_CLIP_SECONDS}s scenes with matched action & dialogue.
-3. Preserve strict continuity with the previous episode ending and keep the ending cliffhanger bridging cleanly to the next stop.
-4. Keep J & JK as recurring best friends (not a romantic couple), alternating who initiates trouble vs who delivers the punchline. Keep Priyanka and Senior Crush strictly separate if both appear. Do NOT add unselected characters.
+3. Keep the standalone story arc tight, cohesive, and ending with a satisfying final punchline.
+4. Keep the Three Engineers friendship & engineering humour between John (J), Ram, and Siva crisp (and Siva & Meera as a couple if Meera appears). Keep Priyanka and Senior Crush strictly separate if both appear. Do NOT add unselected characters.
 5. ${
     input.language === 'Tamil'
       ? 'Keep spoken dialogue in natural, speakable conversational Tamil script (no stiff formal Tamil, no forced Tanglish—use English words only when natural in context) with snappy comedic rhythm.'
@@ -562,23 +542,20 @@ Your job:
   }
 ${SCREENPLAY_FORMAT_RULE}`;
 
-  const prompt = `Polish the dialogue and clean up the screenplay formatting of this episode script. Return a single JSON object with keys:
+  const prompt = `Polish the dialogue and clean up the screenplay formatting of this story script. Return a single JSON object with keys:
 {
   "openingHook": string,
   "fullScript": string (clean newline-separated screenplay — NEVER "|" pipe dividers),
   "endingPunchline": string,
-  "endingCliffhanger": string,
+  "endingCliffhanger": "",
   "callToAction": string,
   "polishSummary": string (1 short sentence summarizing what was improved)
 }
 
 Context:
 - Title: ${input.draft.title}
-- Location: ${input.location || 'General'}
 - Target Duration: ${targetSec} seconds
-${input.previousEpisodeEnding ? `- Prior Episode Ending (keep continuity intact): ${input.previousEpisodeEnding}` : ''}
-${input.draft.nextDestination ? `- Next Episode Destination: ${input.draft.nextDestination}` : ''}
-${input.polishNote?.trim() ? `- Creator's Specific Polish Request: ${input.polishNote.trim()}` : '- Polish Goal: Punch up jokes, smooth conversational flow, balance J & JK banter, and ensure readable screenplay line breaks.'}
+${input.polishNote?.trim() ? `- Creator's Specific Polish Request: ${input.polishNote.trim()}` : '- Polish Goal: Punch up jokes, smooth conversational flow, balance banter across the Triple Circuit cast, and ensure readable screenplay line breaks.'}
 
 Current Draft:
 Opening Hook: ${input.draft.openingHook}
@@ -587,7 +564,6 @@ Real Facts: ${input.draft.realFacts || ''}
 Full Script:
 ${input.draft.fullScript}
 Ending Punchline: ${input.draft.endingPunchline}
-Ending Cliffhanger: ${input.draft.endingCliffhanger || ''}
 Call To Action: ${input.draft.callToAction}`;
 
   let parsed: Partial<PolishedDialogueResult> | null = null;
@@ -815,65 +791,31 @@ export function sanitizePromptClipDuration(rawPrompt: string, clipDurationSec: n
 
 export function enforceMandatoryPromptHeader(
   rawPrompt: string,
-  characters: string[],
-  language: 'English' | 'Tamil',
-  voiceJ: string,
-  voiceJK: string,
+  _characters: string[],
+  _language: 'English' | 'Tamil',
+  _voiceJ: string,
+  _voiceJK: string,
   durationSec?: number,
 ): string {
   const safeSec = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(durationSec || 8)));
   const normalized = sanitizePromptClipDuration(rawPrompt, safeSec);
-  const hasHeader = normalized.toLowerCase().includes('refer the uploaded image');
-  const durationLine = `Clip duration: ${safeSec} seconds (Google Flow max ${MAX_FLOW_CLIP_SECONDS}s per generated clip).`;
-  const hasDurationRuleLine = /google flow max 10s per generated clip/i.test(normalized);
-
-  const voiceParts: string[] = [];
-  const charBlock: string[] = [];
-  for (const ch of characters) {
-    const profile = getCanonicalCharacter(ch);
-    if (profile) {
-      charBlock.push(profile.visualTraits);
-      const voice =
-        profile.code === 'J'
-          ? voiceJ
-          : profile.code === 'JK'
-            ? voiceJK
-            : language === 'Tamil'
-              ? profile.tamilVoice
-              : profile.englishVoice;
-      voiceParts.push(`${profile.name}: ${voice}`);
-    }
-  }
-  const voiceLine =
-    voiceParts.length > 0
-      ? language === 'English'
-        ? `Voice consistency: ${voiceParts.join('; ')}.`
-        : `Voice consistency (Tamil): ${voiceParts.join('; ')}.`
-      : language === 'English'
-        ? `Voice consistency: J uses ${voiceJ} voice; JK uses ${voiceJK} voice.`
-        : `Voice consistency (Tamil): J uses ${voiceJ} preset; JK uses ${voiceJK} preset.`;
+  const hasHeader = normalized.toLowerCase().includes('clean 2d cartoon comedy');
+  const durationLine = `Clip duration: ${safeSec} seconds (Google Flow max ${MAX_FLOW_CLIP_SECONDS}s per clip).`;
+  const hasDurationRuleLine = /google flow max 8s per (?:generated )?clip/i.test(normalized);
 
   if (hasHeader) {
     if (hasDurationRuleLine || durationSec === undefined) {
-      return normalized;
+      return sanitizeCompleteFlowPrompt(normalized);
     }
     const lines = normalized.split('\n');
-    const insertIdx = Math.min(4, lines.length);
+    const insertIdx = Math.min(1, lines.length);
     lines.splice(insertIdx, 0, durationLine);
-    return lines.join('\n');
+    return sanitizeCompleteFlowPrompt(lines.join('\n'));
   }
 
-  return [
-    MANDATORY_PROMPT_HEADER,
-    durationLine,
-    '',
-    charBlock.length > 0 ? `Character Lock:\n${charBlock.join('\n')}` : '',
-    voiceLine,
-    '',
-    normalized,
-  ]
-    .filter((section) => section !== '')
-    .join('\n');
+  return sanitizeCompleteFlowPrompt(
+    [MANDATORY_PROMPT_HEADER, durationLine, '', normalized].filter((section) => section !== '').join('\n'),
+  );
 }
 
 export async function generateScenePrompts(input: ScenePromptInput): Promise<GeneratedSceneItem[]> {
@@ -898,15 +840,15 @@ export async function generateScenePrompts(input: ScenePromptInput): Promise<Gen
   });
   const sceneVoicesSummary = buildVoicesSummary(sceneCast, input.language);
 
-  const systemInstruction = `You are a senior 2D cartoon animation director creating precise Google Flow video generation prompts for "J & JK Creators".
+  const systemInstruction = `You are a senior 2D cartoon animation director creating precise Google Flow video generation prompts for "Triple Circuit" (@Triple_Circuit).
 CRITICAL GOOGLE FLOW PRODUCTION RULES:
-1. HARD 10-SECOND LIMIT PER SCENE CLIP: Google Flow generates a MAXIMUM of ${MAX_FLOW_CLIP_SECONDS} seconds per clip. Every single item in your JSON array MUST be ONE complete, self-contained Google Flow scene with durationSec strictly between ${minClipSec} and ${maxClipSec} seconds (NEVER > ${MAX_FLOW_CLIP_SECONDS}).
-2. NEVER write a single "videoPrompt" requesting more than ${MAX_FLOW_CLIP_SECONDS} seconds (no "12s", "15 seconds", "20-second clip", "30s scene", etc.).
+1. HARD ${MAX_FLOW_CLIP_SECONDS}-SECOND LIMIT PER SCENE CLIP: Google Flow generates a MAXIMUM of ${MAX_FLOW_CLIP_SECONDS} seconds per clip. Every single item in your JSON array MUST be ONE complete, self-contained Google Flow scene with durationSec strictly between ${minClipSec} and ${maxClipSec} seconds (NEVER > ${MAX_FLOW_CLIP_SECONDS}).
+2. NEVER write a single "videoPrompt" requesting more than ${MAX_FLOW_CLIP_SECONDS} seconds (no "10s", "12s", "15 seconds", "20-second clip", "30s scene", etc.).
 3. 1-TO-1 MATCH WITH SCRIPT SCENES (AUDIO + CHARACTER SYNC): Convert each scene from the approved script into its own complete <=${MAX_FLOW_CLIP_SECONDS}s prompt where the character pose, expression, lip-sync, and short spoken dialogue belong together naturally. If a legacy script happens to have a scene longer than ${MAX_FLOW_CLIP_SECONDS}s, author fresh, separate, standalone <=${MAX_FLOW_CLIP_SECONDS}s scenes (each with its own clear action and matching short dialogue — never mid-sentence cuts!) so you reach ~${recommendedScenes} total scenes covering ~${totalSec}s.
-4. Preserve 100% character consistency for ONLY the selected cast (${sceneCastNames.join(', ')}). NEVER alter any character's face, hair, clothing, colors, accessories, or body proportions. NEVER include unselected characters.
-5. Every scene's "videoPrompt" MUST begin with these EXACT 4 lines verbatim:
+4. REFERENCE-IMAGE CHARACTER CONSISTENCY: Feature ONLY the selected cast (${sceneCastNames.join(', ')}). Rely on attached character reference sheets (and for Scene 2+, instruct attaching Scene N-1's last frame as a reference image) instead of repeating long outfit/prop descriptions in text.
+5. Every scene's "videoPrompt" MUST begin with:
 ${MANDATORY_PROMPT_HEADER}
-6. Immediately after those 4 lines, write: "Clip duration: <durationSec> seconds (Google Flow max 10s per generated clip)." followed by concise, production-ready details (16:9 clean 2D flat-shaded cartoon animation style, exact character lock for whichever selected cast members appear, setting/background, camera framing & movement, step-by-step character pose/expression matching the spoken dialogue, exact spoken dialogue for ONLY this <=10s scene with lip-sync & voice preset, and sound effects/lighting). Keep each "videoPrompt" crisp (~400–800 chars) so all scenes stay complete.
+6. Immediately after that header line, write: "Clip duration: <durationSec> seconds (Google Flow max ${MAX_FLOW_CLIP_SECONDS}s per clip)." followed by concise, production-ready details: 16:9 clean 2D animation, 1 short continuity line (for Scene 2+, reference attaching the previous clip's last frame), camera framing, action/expressions, speaker + exact spoken dialogue for ONLY this <=${MAX_FLOW_CLIP_SECONDS}s scene with lip-sync, and SFX. NEVER name TTS voice presets (e.g. Fenrir, Aoede, Orus) inside "videoPrompt" — keep voice preset names strictly in the "voicePreset" JSON metadata field for editor audio routing. Trim repeated constraints and keep each "videoPrompt" crisp (~350–650 chars).
 7. Keep each scene's spoken dialogue short enough to speak naturally inside its <=${MAX_FLOW_CLIP_SECONDS}s durationSec (${input.language === 'Tamil' ? 'natural Tamil script dialogue' : 'natural English dialogue'}).
 8. STRICT SCENE CONTINUITY: Track every character's indoor/outdoor position, held props, clothing condition (wet stays wet until changed), door/window status, and weather across clips. Never teleport characters or write indoor dialogue assuming they are outdoors.
 ${loadSceneContinuitySkill().slice(0, 1800)}`;
@@ -1007,7 +949,10 @@ ${sceneCastBlock}`;
     const startSec = cursor;
     const endSec = cursor + durationSec;
     cursor = endSec;
-    const chars = Array.isArray(scene.characters) && scene.characters.length > 0 ? scene.characters.slice(0, 8) : ['J', 'JK'];
+    const chars =
+      Array.isArray(scene.characters) && scene.characters.length > 0
+        ? scene.characters.slice(0, 8)
+        : ['J', 'SIVA', 'MEERA'];
     const promptWithHeader = enforceMandatoryPromptHeader(
       scene.videoPrompt || '',
       chars,
@@ -1026,7 +971,11 @@ ${sceneCastBlock}`;
       speaker: String(scene.speaker || chars.join(' & ')).slice(0, 80),
       voicePreset: String(
         scene.voicePreset ||
-          (scene.speaker === 'J' ? input.voiceJ : scene.speaker === 'JK' ? input.voiceJK : `J: ${input.voiceJ}, JK: ${input.voiceJK}`),
+          (scene.speaker === 'J'
+            ? input.voiceJ
+            : /meera|jk/i.test(String(scene.speaker || ''))
+              ? input.voiceJK
+              : `J: ${input.voiceJ}, Meera: ${input.voiceJK}`),
       ).slice(0, 80),
       dialogue: String(scene.dialogue || '').slice(0, 2500),
       actions: String(scene.actions || '').slice(0, 2500),
@@ -1074,11 +1023,10 @@ export async function generateYouTubeMetadata(input: MetadataGenerationInput): P
 
   const categoryGuidance =
     input.category === 'World Explorer Comedy'
-      ? `CATEGORY: World Explorer Comedy (Animated Travel Documentary + Comedy Vlog + Real Facts).
-- Write curiosity-driven travel comedy titles naming the destination clearly (${input.location || 'the featured place'}) without spoiling the funniest twist!
-- Mention the episode number (Ep ${input.episodeNumber || 1}) naturally where helpful for binge-watching continuity.
+      ? `CATEGORY: Travel & Adventure Comedy (Animated Travel + Comedy + Real Facts).
+- Write curiosity-driven travel comedy titles without spoiling the funniest twist!
 - Strong opening 2 lines in description teasing the funny travel disaster + real facts viewers will discover.
-- Include destination travel keywords, animated documentary keywords, comedy vlog keywords, and J & JK series branding for ${input.channelHandle}.`
+- Include Triple Circuit branding for ${input.channelHandle}.`
       : input.category === 'Bible Stories'
         ? `CATEGORY: Bible Stories.
 - Write respectful, warm, curiosity-friendly Bible-story titles (<= 65 chars ideally, strict max 100).
@@ -1088,25 +1036,23 @@ export async function generateYouTubeMetadata(input: MetadataGenerationInput): P
           ? `CATEGORY: General Comedy.
 - Write funny, curiosity-driven titles that pair seamlessly with a visual thumbnail (no spoiling the punchline!).
 - Strong opening 2 lines in description (shows above the "Show more" fold).
-- Include J & JK series branding for ${input.channelHandle} plus relevant comedy keywords & hashtags.`
+- Include Triple Circuit branding for ${input.channelHandle} plus relevant comedy keywords & hashtags.`
           : `CATEGORY: ${input.category}.
 - Write clear, curiosity-driven, honest titles paired with the thumbnail concept.
 - Deliver a concise takeaway in the description and natural topical keywords.`;
 
-  const systemInstruction = `You are a YouTube packaging & SEO strategist for "${input.channelHandle}" ("J & JK Creators").
+  const systemInstruction = `You are a YouTube packaging & SEO strategist for "${input.channelHandle}" ("Triple Circuit" — "Three Engineers. Three Minds. Unlimited Fun!").
 Draw upon modern human-in-the-loop packaging discipline:
 - Evaluate Title + Thumbnail as ONE unified promise (do not duplicate the exact same words in title and thumbnail text; make them amplify each other).
 - Perform real search-intent analysis and group keywords naturally (primary keywords + long-tail phrases).
 - STRICTLY avoid keyword stuffing, misleading clickbait, or unsupported claims.
 - Keep seoTitle concise and punchy (40-68 characters ideal, NEVER exceed 95 characters).
-- Include the mandatory character consistency instruction inside thumbnailPrompt so J and JK preserve their exact original faces, hair, clothing, and proportions.
+- Include the mandatory character consistency instruction inside thumbnailPrompt so John (J), Ram, and Siva (and any supporting cast) preserve their exact original faces, hair, clothing, and proportions.
 ${input.language === 'Tamil' ? 'Write title, description, CTA, and hashtags tailored for Tamil YouTube viewers (natural Tamil + helpful English/Tanglish discoverability terms where viewers search).' : 'Write natural, engaging English metadata.'}
 ${categoryGuidance}`;
 
   const prompt = `Generate complete YouTube SEO & packaging metadata for:
 - Channel: ${input.channelHandle}
-${input.episodeNumber ? `- Episode Number: Episode ${input.episodeNumber}` : ''}
-${input.location ? `- Featured Destination: ${input.location}` : ''}
 - Story Title: ${input.storyTitle}
 - Story Idea: ${input.idea}
 - Category: ${input.category}
@@ -1119,7 +1065,8 @@ ${input.scriptText.slice(0, 6000)}
 
 Locked Character Visual Specs for Thumbnail Prompt:
 ${LOCKED_CHARACTER_SPECS.J}
-${LOCKED_CHARACTER_SPECS.JK}`;
+${LOCKED_CHARACTER_SPECS.RAM}
+${LOCKED_CHARACTER_SPECS.SIVA}`;
 
   const response = await withRetry(() =>
     ai.models.generateContent({
@@ -1134,7 +1081,7 @@ ${LOCKED_CHARACTER_SPECS.JK}`;
           properties: {
             seoTitle: { type: Type.STRING, description: 'YouTube video title (max 95 characters).' },
             description: { type: Type.STRING, description: 'Full structured YouTube description with strong hook lines, summary, takeaway, CTA, and hashtags.' },
-            storySummary: { type: Type.STRING, description: '2-3 sentence summary of the episode without spoiling the twist.' },
+            storySummary: { type: Type.STRING, description: '2-3 sentence summary of the story without spoiling the twist.' },
             lessonOrTakeaway: { type: Type.STRING, description: 'Core comedic insight, educational takeaway, or Bible lesson.' },
             scriptureReference: { type: Type.STRING, description: 'Relevant scripture reference if Bible Stories, otherwise empty string.' },
             callToAction: { type: Type.STRING, description: 'Specific viewer engagement prompt (comment/like/subscribe).' },
@@ -1142,7 +1089,7 @@ ${LOCKED_CHARACTER_SPECS.JK}`;
             keywords: { type: Type.ARRAY, items: { type: Type.STRING }, description: '6-10 core clustered search keywords.' },
             longTailKeywords: { type: Type.ARRAY, items: { type: Type.STRING }, description: '5-8 high-intent long-tail search phrases.' },
             hashtags: { type: Type.ARRAY, items: { type: Type.STRING }, description: '4-6 hashtags prefixed with #.' },
-            thumbnailPrompt: { type: Type.STRING, description: '16:9 thumbnail image generation prompt preserving original J & JK faces and outfits.' },
+            thumbnailPrompt: { type: Type.STRING, description: '16:9 thumbnail image generation prompt preserving original Triple Circuit character faces and outfits.' },
             thumbnailTextIdea: { type: Type.STRING, description: '2-4 punchy words max for the thumbnail overlay (complementary to title, not repeating it).' },
             searchIntent: { type: Type.STRING, description: 'Explanation of viewer search/browse intent and target cluster.' },
             promiseAlignment: { type: Type.STRING, description: 'How the title, thumbnail concept, and opening hook deliver one honest unified promise.' },
@@ -1229,9 +1176,7 @@ export async function generateStoryIdea(
 ): Promise<GeneratedStoryIdeaResult> {
   const provider: AIProvider = input.provider || 'gemini';
   const avoidList = (input.previousTitles || []).filter(Boolean).slice(0, 15);
-  const epNum = input.episodeNumber && input.episodeNumber >= 1 ? Math.round(input.episodeNumber) : 1;
-  const location = (input.location || '').trim() || 'India — Tamil Nadu (Chennai & Mahabalipuram)';
-  const prevEnding = (input.previousEpisodeEnding || '').trim();
+  const location = (input.location || '').trim();
   const durationLabel =
     input.targetDurationSec >= 60
       ? `${Math.floor(input.targetDurationSec / 60)}m ${input.targetDurationSec % 60}s`
@@ -1239,20 +1184,20 @@ export async function generateStoryIdea(
 
   const categoryGuidance =
     input.category === 'World Explorer Comedy'
-      ? `Create a rich ${durationLabel} animated world-explorer episode focused strictly on ONE place: ${location}. Blend ALL of: funny travel adventure + real verified facts + comedy vlog energy + educational facts + animated travel documentary + comedy banter! Include 2–3 real landmark/cultural hooks and suggest a logical next world destination for Episode ${epNum + 1}.`
+      ? `Create a standalone ${durationLabel} animated travel comedy story featuring funny travel chaos, 2–3 real verified facts, an unexpected twist, and a complete satisfying punchline ending.`
       : input.category === 'Bible Stories'
-        ? 'Create a warm, faithful, kid- and family-friendly 2D cartoon story concept based on a real Bible story or scripture lesson, presented naturally through J and JK.'
+        ? 'Create a warm, faithful, kid- and family-friendly 2D cartoon story concept based on a real Bible story or scripture lesson, presented naturally through the Triple Circuit cast.'
         : input.category === 'Educational'
-          ? 'Create a clever, surprising learning concept where J confidently gets something hilariously wrong and JK explains the true fact with a funny payoff.'
+          ? 'Create a clever, surprising learning concept where Ram or John confidently gets something hilariously wrong and Siva or Meera explains the true fact with a funny payoff.'
           : input.category === 'General Comedy'
-            ? 'Create a super relatable, punchy comedy situation (setup -> escalation -> unexpected twist -> sharp visual/dialogue punchline) perfect for 2D cartoon animation.'
+            ? 'Create a super relatable, punchy standalone comedy situation (IT/engineering/office/friendship/everyday chaos: setup -> escalation -> unexpected twist -> sharp visual/dialogue punchline) perfect for 2D cartoon animation.'
             : 'Create a creative, original 2D cartoon story concept with strong emotional or comedic payoff.';
 
   const languageGuidance =
     input.language === 'Tamil'
       ? `Write the title and story idea in natural, lively conversational Tamil script (avoid stiff textbook Tamil and avoid forced Tanglish—use English words only when natural in context).
-${buildJjkTamilComedyRule(input.comedyStyle, Math.floor(Math.random() * 10) + epNum)}`
-      : 'Write both title and story idea in crisp, natural, punchy English. Keep J & JK as best friends (never romantic) and vary who kicks off the comedic mess vs who lands the twist.';
+${buildJjkTamilComedyRule(input.comedyStyle, Math.floor(Math.random() * 10) + 1)}`
+      : 'Write both title and story idea in crisp, natural, punchy English. Highlight the Three Engineers friendship & engineering humour between John (J), Ram, and Siva and vary who kicks off the comedic mess vs who lands the twist.';
 
   const ideaCast = resolveCastProfiles({
     selectedCodes: input.characters,
@@ -1265,47 +1210,29 @@ ${buildJjkTamilComedyRule(input.comedyStyle, Math.floor(Math.random() * 10) + ep
     includeCatchphrases: true,
   });
 
-  const systemInstruction = `You are the head story developer for the 2D cartoon YouTube channel "J & JK" (@J-and-JK).
-Active Cast for this story (preserve locked personalities, relationships & best-friend dynamic; NEVER introduce unselected characters):
+  const systemInstruction = `You are the head story developer for the 2D cartoon YouTube channel "Triple Circuit" (@Triple_Circuit) — "Three Engineers. Three Minds. Unlimited Fun!".
+Active Cast for this story (preserve locked personalities, engineering/office humour, relationships & dynamics; NEVER introduce unselected characters):
 ${ideaCastBlock}
 ${categoryGuidance}
 ${languageGuidance}
-${
-  prevEnding
-    ? `CRITICAL CONTINUITY: This is Episode ${epNum}. The story MUST begin directly from where the previous episode ended: "${prevEnding}".`
-    : input.category === 'World Explorer Comedy'
-      ? `SERIES PREMIERE (Episode ${epNum}): Start J & JK's around-the-world journey right in ${location}!`
-      : ''
-}`;
+Make this a completely standalone, self-contained story with a satisfying ending—never part of an episodic numbered series.`;
 
-  const isWorldTravelIdea =
-    input.category === 'World Explorer Comedy' ||
-    input.comedyStyle.toLowerCase().includes('all-in-one') ||
-    input.comedyStyle.toLowerCase().includes('travel');
-
-  const prompt = `Invent ONE completely fresh, original cartoon story concept and return JSON:
+  const prompt = `Invent ONE completely fresh, original standalone cartoon story concept and return JSON:
 {
   "title": "Short catchy story title (max 110 chars)",
-  "idea": "${
-    isWorldTravelIdea
-      ? '3-5 sentences covering how it picks up from the last episode (or launches the trip), the funny travel/comedy adventure, 2-3 real verified facts, the unexpected twist, punchline, and how they leave for the next destination.'
-      : '3-5 sentences covering the clear setup in an everyday or village setting, funny escalation between best friends J and JK, an unexpected twist/reversal, and a strong satisfying final punchline.'
-  }",
+  "idea": "3-5 sentences covering the clear setup in an everyday, office, engineering, or friend setting, funny escalation among the Triple Circuit cast, an unexpected twist/reversal, and a strong satisfying final punchline.",
   "location": "${location}",
-  "nextDestination": "${isWorldTravelIdea ? `Single logical next world travel destination for Episode ${epNum + 1}` : ''}"
+  "nextDestination": ""
 }
 
 Brief:
-- Episode #: ${epNum}
-- Setting / Place: ${location}
 - Category: ${input.category}
 - Language: ${input.language}
 - Cast (STRICTLY ONLY THESE): ${ideaCastNames.join(', ')}
 - Target Audience: ${input.targetAudience}
 - Target Duration: ${input.targetDurationSec} seconds (${durationLabel})
 - Combined Tone / Style: ${input.comedyStyle}
-${prevEnding && isWorldTravelIdea ? `- Previous Episode Ending: ${prevEnding}` : ''}
-${input.topicHint?.trim() ? `- Optional Topic Hint: ${input.topicHint.trim()}` : '- Topic: Surprise me with a fresh, memorable, hilarious premise.'}
+${input.topicHint?.trim() ? `- Optional Topic Hint: ${input.topicHint.trim()}` : '- Topic: Surprise me with a fresh, memorable, hilarious standalone premise.'}
 ${avoidList.length > 0 ? `- Avoid repeating these existing titles: ${avoidList.join(' | ')}` : ''}
 - Freshness seed: ${Date.now()}-${Math.floor(Math.random() * 10000)}`;
 
@@ -1387,8 +1314,8 @@ ${avoidList.length > 0 ? `- Avoid repeating these existing titles: ${avoidList.j
   return {
     title,
     idea,
-    location: String(parsed.location || location).trim().slice(0, 160),
-    nextDestination: String(parsed.nextDestination || '').trim().slice(0, 160),
+    location: String(parsed.location || location || '').trim().slice(0, 160),
+    nextDestination: '',
     generatedBy: actualProvider,
     ...(fallbackFrom ? { fallbackFrom, fallbackNotice } : {}),
   };

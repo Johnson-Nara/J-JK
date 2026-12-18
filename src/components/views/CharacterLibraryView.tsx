@@ -96,6 +96,7 @@ export const CharacterLibraryView: React.FC<CharacterLibraryViewProps> = ({
   const enrichedCharacters = useMemo(() => {
     const orderMap = new Map(ORIGINAL_CHARACTERS.map((o, i) => [o.code, i]));
     return [...characters]
+      .filter((c) => c.code !== 'JK')
       .map((c) => {
         const canonical = ORIGINAL_CHARACTERS.find((o) => o.code === c.code);
         return {
@@ -236,7 +237,7 @@ export const CharacterLibraryView: React.FC<CharacterLibraryViewProps> = ({
             Character Library
           </h2>
           <p className="text-sm text-muted-foreground mt-1">
-            {enrichedCharacters.length} permanent J &amp; JK Universe characters ({enabledCount} active).
+            {enrichedCharacters.length} permanent studio characters ({enabledCount} active).
             All cast traits, catchphrases, voices, and reference sheets feed directly into stories,
             scripts, Shorts, and animation prompts.
           </p>
@@ -256,14 +257,15 @@ export const CharacterLibraryView: React.FC<CharacterLibraryViewProps> = ({
         </div>
       </div>
 
-      {/* Note distinguishing Priyanka vs Senior Crush */}
+      {/* Note distinguishing Three Engineers trio, Siva & Meera, Priyanka, and Senior Crush */}
       <div className="rounded-xl border border-border bg-muted/40 px-4 py-2.5 text-xs text-muted-foreground flex items-center gap-2">
         <Sparkles className="h-3.5 w-3.5 text-primary shrink-0" />
         <span>
-          <strong className="text-foreground">Continuity lock:</strong> J &amp; JK remain the primary
-          protagonists. <strong className="text-foreground">Priyanka</strong> (floral dress &amp;
-          headphones) and <strong className="text-foreground">Senior Crush</strong> (maroon
-          traditional gown) are kept strictly separate across all stories and prompts.
+          <strong className="text-foreground">Triple Circuit Cast Lock:</strong> Three Engineers{' '}
+          <strong className="text-foreground">John (J), Ram &amp; Siva</strong> lead the comedy, alongside{' '}
+          <strong className="text-foreground">Meera</strong> (Siva&apos;s girlfriend),{' '}
+          <strong className="text-foreground">Priyanka</strong> (floral dress &amp; headphones), and{' '}
+          <strong className="text-foreground">Senior Crush</strong> (maroon traditional gown).
         </span>
       </div>
 

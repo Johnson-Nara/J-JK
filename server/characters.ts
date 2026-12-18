@@ -1,9 +1,10 @@
-export type CharacterCode = 'J' | 'JK' | 'RAM' | 'SIVA' | 'PRIYANKA' | 'SENIOR_CRUSH' | 'AARI';
+export type CharacterCode = 'J' | 'RAM' | 'SIVA' | 'MEERA' | 'PRIYANKA' | 'SENIOR_CRUSH' | 'AARI';
 export type CharacterCategory = 'Main' | 'Supporting';
 export type CharacterSelectionMode =
   | 'all'
   | 'main'
   | 'j_friends'
+  | 'siva_meera'
   | 'jk_friends'
   | 'custom'
   | 'random';
@@ -28,47 +29,31 @@ export interface ServerCharacterProfile {
 export const PERMANENT_CHARACTERS: ServerCharacterProfile[] = [
   {
     code: 'J',
-    name: 'J',
+    name: 'John (J)',
     category: 'Main',
-    role: 'Main Protagonist · Expressive / Playful',
-    relationship: 'Main male character; JK’s best friend; Ram, Siva, Priyanka & Aari’s friend; has a secret crush on Senior Crush.',
-    personality: 'Funny, friendly, adventurous, expressive, energetic, sometimes overconfident or impulsive.',
-    comedyStyle: 'Playful banter, impulsive plans, dramatic reactions, funny nervousness around Senior Crush.',
+    role: 'Main Protagonist · Engineer (Three Engineers Trio)',
+    relationship: 'John (J) — one of the Three Engineers alongside Ram & Siva; close friend of Meera, Priyanka, Senior Friend & Aari.',
+    personality: 'Intelligent, practical engineer who occasionally overthinks and gets unlucky in humorous situations; expressive and resourceful.',
+    comedyStyle: 'Engineering & office life humour, overthinking everyday problems, unlucky domino effects, playful banter with Ram & Siva.',
     catchphrase: 'Wait—trust me, I got a plan!',
     visualTraits:
-      'J (Boy): Young man with messy dark brown hair, light trimmed beard and stubble, expressive warm smile, wearing an orange long-sleeve crewneck sweatshirt with a small black palm tree emblem centered on the chest, blue knee-length shorts, and dark slide sandals with a subtle red stripe. Preserve exact original face, hairstyle, clothing colors, and proportions from the uploaded J model sheet.',
+      'John / J (adult male cartoon character): Messy dark brown hair, light trimmed beard and stubble, expressive warm smile, wearing an orange long-sleeve crewneck sweatshirt with a small black palm tree emblem centered on the chest, blue knee-length shorts, and dark slide sandals with a subtle red stripe. Consistent 2D cartoon design and outfit colors.',
     englishVoice: 'Fenrir',
     tamilVoice: 'Fenrir (Tamil Conversational)',
     referenceImageUrl: '/assets/aistudio/J__2__1e188ffb.png',
     enabled: true,
   },
   {
-    code: 'JK',
-    name: 'JK',
-    category: 'Main',
-    role: 'Main Protagonist · J’s Best Friend',
-    relationship: 'Main female character and J’s lifelong best friend (NOT a romantic couple). Frequently teases J and knows his secret crush.',
-    personality: 'Cute, energetic, sharp, witty, mischievous, loyal, frequently teases J.',
-    comedyStyle: 'Quick-witted roasting, teasing J (especially exposing his secret crush), playful arguments with Ram, clever reality checks.',
-    catchphrase: 'Seriously, J? Again?!',
-    visualTraits:
-      'JK (Girl): Young woman with long wavy dark brown hair, dark sunglasses resting on top of her head, expressive smile, wearing an open peach/coral zip-up hoodie over a black t-shirt, black biker shorts, and pastel mint-green Crocs clogs. Preserve exact original face, hairstyle, clothing colors, and proportions from the uploaded JK model sheet.',
-    englishVoice: 'Aoede',
-    tamilVoice: 'Aoede (Tamil Playful)',
-    referenceImageUrl: '/assets/aistudio/JK__2__49b9e01b.png',
-    enabled: true,
-  },
-  {
     code: 'RAM',
     name: 'Ram',
     category: 'Supporting',
-    role: 'Supporting · Trouble-Maker Friend',
-    relationship: 'J’s friend. Loyal to his friends, loves teasing J, and gets into funny arguments with JK.',
-    personality: 'Funny, energetic, playful, mischievous, overconfident, creates unexpected problems, loyal.',
-    comedyStyle: 'Trouble-maker energy, silly mistakes, overconfidence comedy, funny arguments with JK.',
+    role: 'Supporting · Overconfident Food-Loving Engineer',
+    relationship: 'One of the Three Engineers with John (J) & Siva. Loyal friend, loves teasing John, and gets into funny debates with Siva.',
+    personality: 'Overconfident, funny, food-loving engineer who frequently creates unnecessary problems in office and daily life.',
+    comedyStyle: 'Food & snack obsession, overconfidence backfires, unnecessary trouble-making, funny arguments with Siva & John.',
     catchphrase: 'Machan, Naan Irukken!',
     visualTraits:
-      'Ram (Boy): Young man with styled dark brown hair, full trimmed beard, dark rectangular glasses, wearing a dusty pink/mauve short-sleeve polo shirt, light-blue jeans, black wristwatch on left wrist, light-blue bracelet on right wrist, and taupe/grey sneakers with white soles. Preserve exact original face, glasses, hair, beard, pink polo shirt, jeans, and accessories from the uploaded Ram model sheet.',
+      'Ram (adult male cartoon character): Styled dark brown hair, full trimmed beard, dark rectangular glasses, wearing a dusty pink/mauve short-sleeve polo shirt, light-blue jeans, black wristwatch on left wrist, light-blue bracelet on right wrist, and taupe/grey sneakers with white soles. Consistent 2D cartoon design and accessories.',
     englishVoice: 'Puck',
     tamilVoice: 'Puck (Tamil Energetic)',
     referenceImageUrl: '/assets/aistudio/Ram_character_3c9fd0a3.png',
@@ -78,29 +63,45 @@ export const PERMANENT_CHARACTERS: ServerCharacterProfile[] = [
     code: 'SIVA',
     name: 'Siva',
     category: 'Supporting',
-    role: 'Supporting · Calm & Sarcastic Friend',
-    relationship: 'J’s friend. Balances Ram’s chaos with sensible advice and friendly arguments.',
-    personality: 'Calm, friendly, smart, helpful, sensible (though occasionally makes silly decisions), enjoys sarcastic humour.',
-    comedyStyle: 'Calm reactions to crazy situations, smart jokes, funny misunderstandings, friendly arguments with Ram.',
+    role: 'Supporting · Stylish Sarcastic Engineer & Meera’s Boyfriend',
+    relationship: 'One of the Three Engineers with John (J) & Ram, and Meera’s boyfriend. Balances Ram’s chaos with sharp engineering wit and warm couple banter with Meera.',
+    personality: 'Stylish, analytical, sarcastic, witty engineer who delivers unexpected punchlines.',
+    comedyStyle: 'Unexpected sarcastic punchlines, dry engineering wit, sweet & funny couple banter with Meera, friendly roasts with Ram & John.',
     catchphrase: 'Dei, konjam yosichu pannunga!',
     visualTraits:
-      'Siva (Boy): Young man with wavy dark brown hair and light trimmed beard, wearing a grey pullover hoodie with white drawstrings and small white geometric chest logo, light-grey relaxed trousers, and grey-and-white sneakers. Preserve exact original face, wavy hair, beard, grey hoodie, light-grey trousers, and sneakers from the uploaded Siva model sheet.',
+      'Siva (adult male cartoon character): Curly messy dark brown-black hair, light trimmed beard and moustache, thin silver neck chain, white wired earphones, red-and-black plaid flannel button-down shirt with sleeves rolled to forearms, dark black cargo pants with side pockets, black crossbody messenger bag worn diagonally across chest, black wristwatch, and white sneakers. Consistent 2D cartoon design.',
     englishVoice: 'Orus',
     tamilVoice: 'Orus (Tamil Warm & Calm)',
-    referenceImageUrl: '/assets/aistudio/Siva_Character_aa956643.png',
+    referenceImageUrl: '/assets/aistudio/Siva_Characters_8effd08a.png',
+    enabled: true,
+  },
+  {
+    code: 'MEERA',
+    name: 'Meera',
+    category: 'Supporting',
+    role: 'Supporting · Confident & Witty (Siva’s Girlfriend)',
+    relationship: 'Siva’s girlfriend; confident, intelligent, expressive, and witty friend in John & Ram’s group.',
+    personality: 'Confident, intelligent, expressive, and witty; affectionate toward Siva and sharp in banter.',
+    comedyStyle: 'Playful couple banter and teasing Siva, intelligent witty comebacks with John and Ram, expressive emotional reactions.',
+    catchphrase: 'Siva, seriously?!',
+    visualTraits:
+      'Meera (adult female cartoon character): Long voluminous wavy dark brown hair, small dark bindi on forehead, dangling silver jhumka earrings, wearing a black traditional saree with small geometric white motifs and patterned silver-white border over a sleeveless white blouse, silver bangles on right wrist, and dark flat sandals. Consistent 2D cartoon design.',
+    englishVoice: 'Aoede',
+    tamilVoice: 'Aoede (Tamil Playful)',
+    referenceImageUrl: '/assets/aistudio/Meera_Characters_8ab63776.png',
     enabled: true,
   },
   {
     code: 'PRIYANKA',
     name: 'Priyanka',
     category: 'Supporting',
-    role: 'Supporting · Clever Friend (Distinct from Senior Crush)',
-    relationship: 'J & JK’s friend. STRICTLY SEPARATE character from Senior Crush — never confuse or merge them.',
-    personality: 'Sweet, intelligent, confident, caring, elegant, friendly, slightly mischievous.',
-    comedyStyle: 'Clever comebacks, friendly teasing with J, funny conversations with JK, playful reactions to Ram and Siva.',
+    role: 'Supporting · Playful & Mischievous Friend (Distinct from Senior Friend)',
+    relationship: 'John, Siva & Meera’s adult friend. STRICTLY SEPARATE character from Senior Crush.',
+    personality: 'Playful, mischievous, intelligent, cheerful, and frequently exposes her friends’ secrets.',
+    comedyStyle: 'Exposing friends’ hilarious secrets at the worst moment, mischievous teasing with John, playful roasting of Ram and Siva.',
     catchphrase: 'Oh really, J? Are you sure?',
     visualTraits:
-      'Priyanka (Girl — separate character from Senior Crush): Young woman with long wavy dark brown hair partially tied back, wearing a pastel floral-print midi dress with puff sleeves and waist tie, white over-ear headphones resting around her neck, dark charcoal backpack, gold earrings/necklace/bangle, and white sneakers. Preserve exact original face, floral dress, headphones, backpack, jewellery, and white sneakers from the uploaded Priyanka model sheet.',
+      'Priyanka (adult female cartoon character): Long wavy dark brown hair partially tied back, wearing a pastel floral-print midi dress with puff sleeves and waist tie, white over-ear headphones resting around her neck, dark charcoal backpack, gold earrings/necklace/bangle, and white sneakers. Consistent 2D cartoon design.',
     englishVoice: 'Kore',
     tamilVoice: 'Kore (Tamil Cheerful)',
     referenceImageUrl: '/assets/aistudio/Priyanka_Character_8748583b.png',
@@ -110,13 +111,13 @@ export const PERMANENT_CHARACTERS: ServerCharacterProfile[] = [
     code: 'SENIOR_CRUSH',
     name: 'Senior Crush',
     category: 'Supporting',
-    role: 'Supporting · J’s Senior & Secret Crush (Distinct from Priyanka)',
-    relationship: 'J’s senior and secret crush. JK knows the secret; J tries to impress her. Do NOT force romance into every episode — give her independent, smart story roles.',
-    personality: 'Elegant, mature, intelligent, confident, kind, friendly, slightly playful.',
-    comedyStyle: 'J getting hilariously nervous around her, awkward attempts to impress her, JK exposing J’s secret crush, Ram & Siva teasing J, graceful playful reactions.',
+    role: 'Supporting · Confident & Witty Senior Friend (Distinct from Priyanka)',
+    relationship: 'John’s adult college senior and friend. Give her independent, smart story roles.',
+    personality: 'Confident, intelligent, expressive, witty, graceful, and kind.',
+    comedyStyle: 'John getting hilariously nervous around her, awkward attempts to impress her, Ram & Siva teasing John, graceful witty replies.',
     catchphrase: 'Why are you acting so nervous, J?',
     visualTraits:
-      'Senior Crush (Girl — separate character from Priyanka): Elegant young woman with long wavy black hair half-up, wearing a maroon/burgundy traditional long gown with gold embroidered cuffs and geometric gold border hem, gold necklace, gold jhumka earrings, and maroon flats with gold detail. Preserve exact original face, hairstyle, maroon traditional gown, gold embroidery, and jewellery from the uploaded Senior Crush model sheet.',
+      'Senior Friend (adult female cartoon character): Elegant young woman with long wavy black hair half-up, wearing a maroon/burgundy traditional long gown with gold embroidered cuffs and geometric gold border hem, gold necklace, gold jhumka earrings, and maroon flats with gold detail. Consistent 2D cartoon design.',
     englishVoice: 'Zephyr',
     tamilVoice: 'Zephyr (Tamil Elegant)',
     referenceImageUrl: '/assets/aistudio/Senior_Crush_Character_d42b7a5a.png',
@@ -127,12 +128,12 @@ export const PERMANENT_CHARACTERS: ServerCharacterProfile[] = [
     name: 'Aari',
     category: 'Supporting',
     role: 'Supporting · Cool & Sarcastic Close Friend',
-    relationship: 'J’s close friend. Brings deadpan reality checks and loyal support to the gang.',
+    relationship: 'J’s adult close friend. Brings deadpan reality checks and loyal support to the gang.',
     personality: 'Cool, confident, bold, straightforward, stylish, loyal, serious-looking yet secretly funny and sarcastic.',
-    comedyStyle: 'Deadpan sarcastic comments, honest savage reactions, funny contrast with Ram’s overconfidence, reacting to J’s nervousness around Senior Crush.',
+    comedyStyle: 'Deadpan sarcastic comments, honest reactions, funny contrast with Ram’s overconfidence.',
     catchphrase: 'Dei, Seriyaa Iruda!',
     visualTraits:
-      'Aari (Boy): Stylish young man with thick voluminous black hair with faded sides and full trimmed beard, wearing a color-block long-sleeve shirt (sky-blue upper chest, white horizontal stripe, black lower torso and sleeves), light-blue slim jeans, and white sneakers. Preserve exact original face, hairstyle, full beard, blue-white-black shirt, jeans, and white sneakers from the uploaded Aari model sheet.',
+      'Aari (adult male cartoon character): Thick voluminous black hair with faded sides and full trimmed beard, wearing a color-block long-sleeve shirt (sky-blue upper chest, white horizontal stripe, black lower torso and sleeves), light-blue slim jeans, and white sneakers. Consistent 2D cartoon design.',
     englishVoice: 'Charon',
     tamilVoice: 'Charon (Tamil Deadpan)',
     referenceImageUrl: '/assets/aistudio/Aari_Character_ffbff61f.png',
@@ -146,7 +147,7 @@ const BY_CODE = new Map<string, ServerCharacterProfile>(
 
 export function normalizeCharCode(raw: string): string {
   const cleaned = String(raw || '').trim().toUpperCase().replace(/\s+/g, '_');
-  if (cleaned === 'J_(BOY)') return 'J';
+  if (cleaned === 'J_(BOY)' || cleaned === 'JOHN' || cleaned === 'JOHN_(J)') return 'J';
   if (cleaned === 'JK_(GIRL)') return 'JK';
   if (cleaned === 'SENIOR' || cleaned === 'CRUSH' || cleaned === 'SENIORCRUSH') return 'SENIOR_CRUSH';
   return cleaned;
@@ -176,8 +177,8 @@ export function resolveCastProfiles(params: {
 }): ServerCharacterProfile[] {
   const rawCodes =
     Array.isArray(params.selectedCodes) && params.selectedCodes.length > 0
-      ? params.selectedCodes
-      : ['J', 'JK'];
+      ? params.selectedCodes.filter((c) => normalizeCharCode(c) !== 'JK')
+      : ['J', 'RAM', 'SIVA'];
 
   const overrideMap = new Map<string, Partial<ServerCharacterProfile>>();
   if (Array.isArray(params.characterProfiles)) {
@@ -191,7 +192,7 @@ export function resolveCastProfiles(params: {
 
   for (const raw of rawCodes) {
     const code = normalizeCharCode(raw);
-    if (!code || seen.has(code)) continue;
+    if (!code || code === 'JK' || seen.has(code)) continue;
     seen.add(code);
 
     const base = getCanonicalCharacter(code);
@@ -211,13 +212,13 @@ export function resolveCastProfiles(params: {
       englishVoice:
         code === 'J' && params.voiceJ && params.language !== 'Tamil'
           ? params.voiceJ
-          : code === 'JK' && params.voiceJK && params.language !== 'Tamil'
+          : code === 'MEERA' && params.voiceJK && params.language !== 'Tamil'
             ? params.voiceJK
             : (over?.englishVoice || base?.englishVoice || 'Fenrir').trim(),
       tamilVoice:
         code === 'J' && params.voiceJ && params.language === 'Tamil'
           ? params.voiceJ
-          : code === 'JK' && params.voiceJK && params.language === 'Tamil'
+          : code === 'MEERA' && params.voiceJK && params.language === 'Tamil'
             ? params.voiceJK
             : (over?.tamilVoice || base?.tamilVoice || 'Fenrir (Tamil Conversational)').trim(),
       referenceImageUrl: over?.referenceImageUrl || base?.referenceImageUrl,
@@ -228,7 +229,7 @@ export function resolveCastProfiles(params: {
   }
 
   if (resolved.length === 0) {
-    return PERMANENT_CHARACTERS.slice(0, 2);
+    return PERMANENT_CHARACTERS.filter((c) => c.code === 'J' || c.code === 'RAM' || c.code === 'SIVA');
   }
   return resolved;
 }
@@ -264,18 +265,25 @@ export function buildCharacterPromptBlock(
 
   const hasPriyanka = cast.some((c) => normalizeCharCode(c.code) === 'PRIYANKA');
   const hasSeniorCrush = cast.some((c) => normalizeCharCode(c.code) === 'SENIOR_CRUSH');
+  const hasSiva = cast.some((c) => normalizeCharCode(c.code) === 'SIVA');
+  const hasMeera = cast.some((c) => normalizeCharCode(c.code) === 'MEERA');
   const notes: string[] = [];
 
   notes.push(
     `STRICT CAST LOCK: ONLY these ${cast.length} character(s) may appear or speak: ${cast.map((c) => c.name).join(', ')}. Do NOT introduce any unselected character.`,
   );
+  if (hasSiva && hasMeera) {
+    notes.push(
+      'COUPLE RELATIONSHIP: Siva and Meera are boyfriend and girlfriend — keep their chemistry warm, witty, and playfully expressive.',
+    );
+  }
   if (hasPriyanka && hasSeniorCrush) {
     notes.push(
       'CRITICAL SEPARATION: Priyanka (floral dress + white headphones + backpack) and Senior Crush (maroon traditional gown + gold embroidery) are TWO completely separate characters. Never confuse, merge, or swap them.',
     );
   } else if (hasSeniorCrush) {
     notes.push(
-      'SENIOR CRUSH RULE: J has a secret crush on her and JK knows. Keep her independent, smart, and playful — do NOT force awkward romance into every beat.',
+      'SENIOR FRIEND RULE: Keep her independent, smart, and playful — do NOT force awkward romance into every beat.',
     );
   }
 
