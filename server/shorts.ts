@@ -65,7 +65,7 @@ function buildShortFallbackReason(requested: ShortModelId, errOrReason: unknown,
 
 export const MAX_SHORT_SECONDS = 60;
 export const MIN_SHORT_SECONDS = 20;
-export const MAX_SHORT_CLIP_SECONDS = 8;
+export const MAX_SHORT_CLIP_SECONDS = 10;
 
 const MANDATORY_PROMPT_HEADER = FLOW_SAFE_HEADER;
 
@@ -415,7 +415,8 @@ export async function generateShortScript(
   const targetSec = Math.min(MAX_SHORT_SECONDS, Math.max(MIN_SHORT_SECONDS, Math.round(input.targetDurationSec || 20)));
   const windows = planShortClipWindows(targetSec);
   const clipCount = windows.length;
-  const maxWords = Math.max(30, Math.round(targetSec * (input.language === 'Tamil' ? 1.85 : 2.3)));
+  const maxWords = Math.max(36, Math.round(targetSec * (input.language === 'Tamil' ? 1.85 : 2.4)));
+  const perClipWordTarget = input.language === 'Tamil' ? '16–19 Tamil words' : '22–25 English words';
   const channelHandle = (input.channelHandle || DEFAULT_TARGET_HANDLE).trim() || DEFAULT_TARGET_HANDLE;
   const topicText = (input.topic || '').trim();
   const vibeText = (input.vibe || 'Random Comedy (Surprise Me)').trim();
@@ -470,8 +471,9 @@ CRITICAL RULES:
 1. STANDALONE STORY: Create a completely standalone mini-gag featuring ONLY the selected cast (${castNamesLabel}) in an everyday, engineering, office, or friendship situation.
 2. TOPIC DIVERSITY (NO REPETITIVE WI-FI JOKES): Do NOT write a Wi-Fi, router, or 99% download joke unless the user explicitly picked a Phone/Wi-Fi vibe or wrote a Wi-Fi topic. Mix comedy styles purposefully (2–3 styles max per Short: Chennai conversational banter, engineering & office life humour, cinema-style exaggeration/parody without copying real films, situational comedy, sarcasm, misunderstanding, visual slapstick, or wordplay).
 3. PROPER & COMPLETE ENDING (CRITICAL): Every Short MUST feel 100% finished with a clear beginning (hook), escalating middle, twist/reversal, and a decisive final punchline/karma payoff in the last clip. NEVER end on a cliffhanger, "to be continued", an unresolved action, or a vague reaction like "What?!" / "Oh no!".
-4. STRICT DURATION LIMIT: Total runtime MUST match ${targetSec} seconds (within 20–60 seconds). Keep total spoken words around ${maxWords} words or fewer so voice acting finishes comfortably inside ${targetSec}s.
-5. EXACT GOOGLE FLOW CLIP SPLIT (<= ${MAX_SHORT_CLIP_SECONDS}s per clip): Produce EXACTLY ${clipCount} clip(s): ${windowDesc}. No single clip may request more than ${MAX_SHORT_CLIP_SECONDS} seconds (hard limit 2–${MAX_SHORT_CLIP_SECONDS}s per clip!).
+4. STRICT DURATION LIMIT & FULL 10s DIALOGUE PACKING (NO WASTED SILENCE!): Total runtime MUST match ${targetSec} seconds (within 20–60 seconds). Aim for ~${maxWords} total spoken words so voice acting fills EVERY clip naturally (~8.5–9.5 seconds of active speech + crisp reaction inside each 10s Google Flow clip — zero wasted 5s dead air!).
+5. EXACT GOOGLE FLOW CLIP SPLIT (<= ${MAX_SHORT_CLIP_SECONDS}s per clip, fewer fuller clips): Produce EXACTLY ${clipCount} clip(s): ${windowDesc}. No single clip may request more than ${MAX_SHORT_CLIP_SECONDS} seconds (hard limit 2–${MAX_SHORT_CLIP_SECONDS}s per clip).
+   - For each 9–10s clip, write 2–3 snappy, natural back-and-forth conversational lines (~${perClipWordTarget} per 10s clip) so the dialogue plays across ~8.5–9.5s of the clip with zero awkward silent tail.
 6. SINGLE LOCKED BACKGROUND ACROSS ALL ${clipCount} CLIPS (CRITICAL FOR GOOGLE FLOW!):
    - Google Flow generates each clip (Clip 1 through Clip ${clipCount}) as SEPARATE stateless video generations with ZERO memory of each other.
    - Therefore, the ENTIRE Short MUST take place in ONE single, static, concrete location (same exact room/spot, same wall colors, same wall decor/window/curtains, same floor, same furniture colors & positions, same time of day & lighting direction, same table props, same left/right positions).
@@ -483,8 +485,8 @@ CRITICAL RULES:
 8. STRICT CAST LOCK (ONLY THESE ${shortCast.length} CHARACTER(S): ${shortCastNames.join(', ')} — NEVER INTRODUCE UNSELECTED CHARACTERS!):
 ${shortCastBlock}
 9. CLEAR SPEAKER LABELS IN DIALOGUE:
-   - Format every clip's "dialogue" with explicit speaker prefixes on separate lines matching the selected cast names (e.g. "${shortCastNames[0]}: '...'" ).
-   - Set "speaker" to the character name(s) speaking in that clip.
+   - Format every clip's "dialogue" with explicit speaker prefixes on separate lines matching the selected cast names (e.g. "${shortCastNames[0]}: '...'" followed by the next character's quick reply line).
+   - Set "speaker" to the character name(s) speaking in that clip (only the active speaker moves lips during each spoken line).
 10. ${languageRule}
 11. Make the opening 2 seconds an instant visual + verbal scroll-stopper, build comedic escalation smoothly across all ${clipCount} clips, and end on a strong, complete comedy payoff that leaves viewers laughing.`;
 
@@ -505,6 +507,7 @@ ${shortCastBlock}
 - Language: ${input.language}
 - Target total duration: ${targetSec} seconds (MIN 20s, MAX 60s)
 - Clip structure: EXACTLY ${clipCount} clip(s) -> ${windowDesc}
+- Dialogue density per clip: Fill each clip naturally with 2–3 snappy back-and-forth lines (~${perClipWordTarget} per 10s clip ≈ 8.5–9.5s active speech, no wasted silent tail!).
 - Character Voices: ${shortVoicesSummary}
 - Background Lock Rule: ONE single static room/location across ALL ${clipCount} clip(s) with exact colors, furniture, window, lighting, props, and consistent character positions.
 
@@ -1077,23 +1080,60 @@ export async function enhanceShortRender(
     throw new Error('Could not read video dimensions from the Short video.');
   }
 
-  const targetW = quality === '4k' ? 2160 : 1080;
-  const targetH = quality === '4k' ? 3840 : 1920;
+  const isLandscape = probed.width > probed.height;
+  const targetW = isLandscape
+    ? (quality === '4k' ? 3840 : 1920)
+    : (quality === '4k' ? 2160 : 1080);
+  const targetH = isLandscape
+    ? (quality === '4k' ? 2160 : 1080)
+    : (quality === '4k' ? 3840 : 1920);
+  const fps = Math.max(15, Math.min(60, Math.round(probed.fps || 30)));
+  const gopSize = Math.max(12, Math.round(fps / 2));
   const preset = quality === '4k' ? 'veryfast' : 'fast';
-  const crf = quality === '4k' ? '19' : '18';
+  const crf = quality === '4k' ? '18' : '17';
+  const level = quality === '4k' ? '5.1' : '4.2';
+  const maxRate = quality === '4k' ? '45M' : '16M';
+  const bufSize = quality === '4k' ? '90M' : '32M';
+
+  // Avoid double-denoising / over-sharpening if the user clicks Enhance twice on the same file
+  const alreadyEnhanced =
+    probed.width === targetW &&
+    probed.height === targetH &&
+    new RegExp(`_${quality}_\\d+_`, 'i').test(renderFilename);
+  if (alreadyEnhanced) {
+    const stat = fs.statSync(srcPath);
+    return {
+      filename: renderFilename,
+      url: createSignedMediaUrl(uid, 'renders', renderFilename),
+      durationSec: probed.durationSec,
+      width: probed.width,
+      height: probed.height,
+      fps: probed.fps || 30,
+      sizeBytes: stat.size,
+      quality,
+    };
+  }
 
   const userRendersDir = safeResolve(RENDERS_DIR, uid);
   fs.mkdirSync(userRendersDir, { recursive: true });
   const outFilename = `short_${shortId}_${quality}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.mp4`;
   const dstPath = safeResolve(userRendersDir, outFilename);
 
-  const vf = [
+  const alreadyFiltered = /_(?:hd|4k)_\d+_/i.test(renderFilename);
+  const vfParts = [
     `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease:flags=lanczos`,
     `pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black`,
-    'hqdn3d=1.2:1.2:3:3',
-    'unsharp=5:5:0.75:3:3:0.35',
-    'eq=contrast=1.04:saturation=1.06',
-  ].join(',');
+    'setsar=1',
+    ...(alreadyFiltered
+      ? []
+      : [
+          'hqdn3d=1.2:1.2:3:3',
+          'unsharp=5:5:0.75:3:3:0.35',
+          'eq=contrast=1.04:saturation=1.06',
+        ]),
+    'format=yuv420p',
+  ];
+  const vf = vfParts.join(',');
 
   const args = [
     '-y',
@@ -1103,16 +1143,36 @@ export async function enhanceShortRender(
     vf,
     '-c:v',
     'libx264',
+    '-profile:v',
+    'high',
+    '-level:v',
+    level,
     '-preset',
     preset,
     '-crf',
     crf,
+    '-maxrate',
+    maxRate,
+    '-bufsize',
+    bufSize,
+    '-g',
+    String(gopSize),
+    '-bf',
+    '2',
     '-pix_fmt',
     'yuv420p',
+    '-colorspace',
+    'bt709',
+    '-color_primaries',
+    'bt709',
+    '-color_trc',
+    'bt709',
+    '-color_range',
+    'tv',
     '-movflags',
     '+faststart',
     ...(probed.hasAudio
-      ? ['-c:a', 'aac', '-b:a', '192k', '-ar', '48000']
+      ? ['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2']
       : ['-an']),
     dstPath,
   ];

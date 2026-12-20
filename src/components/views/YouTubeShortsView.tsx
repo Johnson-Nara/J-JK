@@ -33,10 +33,11 @@ import {
 import { StatusText } from '@/components/StatusText';
 import { CharacterCastSelector } from '@/components/studio/CharacterCastSelector';
 import {
+  apiCheckYouTubeVideoStatus,
+  apiEnhanceShortRender,
   apiGenerateShortScript,
   apiGetRenderJob,
   apiGetYouTubeUploadJob,
-  apiEnhanceShortRender,
   apiPromoteShortRender,
   apiStartRender,
   apiStartYouTubeUpload,
@@ -305,11 +306,21 @@ export function YouTubeShortsView({
 
   const [ytUploading, setYtUploading] = useState(false);
   const [ytUploadJob, setYtUploadJob] = useState<YouTubeUploadJobDTO | null>(null);
+  const [checkingYtQuality, setCheckingYtQuality] = useState(false);
+  const [ytQualityInfo, setYtQualityInfo] = useState<{
+    processingStatus: string;
+    definition?: string;
+    uploadStatus: string;
+  } | null>(null);
 
   const renderPollRef = useRef<number | null>(null);
   const ytPollRef = useRef<number | null>(null);
   const uploadLaunchingRef = useRef(false);
   const hasConsumedSeedRef = useRef(false);
+  const renderMetaRef = useRef(renderMeta);
+  useEffect(() => {
+    renderMetaRef.current = renderMeta;
+  }, [renderMeta]);
 
   const { voiceJ, voiceJK } = resolveCharacterVoices(language, profile, characters);
   const isPublished = status === 'published' && Boolean(youtubeVideoId);
@@ -402,6 +413,7 @@ export function YouTubeShortsView({
       setErrorMessage(doc.errorMessage || '');
       setVideoLoadError(false);
       setYtUploadJob(null);
+      setYtQualityInfo(null);
       setClipAudioUrls({});
       void hydrateShortMedia(doc);
     },
@@ -445,6 +457,7 @@ export function YouTubeShortsView({
     setErrorMessage('');
     setVideoLoadError(false);
     setYtUploadJob(null);
+    setYtQualityInfo(null);
     setClipAudioUrls({});
   }, [defaultLang]);
 
@@ -978,23 +991,26 @@ export function YouTubeShortsView({
   };
 
   const handleEnhanceVideo = async (quality: 'hd' | '4k') => {
-    if (isLockedPublished || !renderMeta?.filename || enhancingQuality) return;
+    const activeRender = renderMetaRef.current || renderMeta;
+    if (isLockedPublished || !activeRender?.filename || enhancingQuality) return;
     setEnhancingQuality(quality);
     try {
       const savedDoc = await persistCurrentShort();
       const enhanced = await apiEnhanceShortRender({
         shortId: savedDoc.id,
-        renderFilename: renderMeta.filename,
+        renderFilename: activeRender.filename,
         quality,
       });
-      setRenderMeta({
+      const nextMeta = {
         filename: enhanced.filename,
         durationSec: enhanced.durationSec,
         width: enhanced.width,
         height: enhanced.height,
         fps: enhanced.fps,
         sizeBytes: enhanced.sizeBytes,
-      });
+      };
+      renderMetaRef.current = nextMeta;
+      setRenderMeta(nextMeta);
       setSignedUrls((prev) => ({
         ...prev,
         [`renders/${enhanced.filename}`]: { url: enhanced.url, exists: true },
@@ -1018,7 +1034,7 @@ export function YouTubeShortsView({
         savedDoc.id,
       );
       toast.success(
-        `Enhanced to ${quality.toUpperCase()} (${enhanced.width}×${enhanced.height}, ${formatBytes(enhanced.sizeBytes)})!`,
+        `Enhanced to ${quality.toUpperCase()} (${enhanced.width}×${enhanced.height}, ${formatBytes(enhanced.sizeBytes)})! Re-approve to upload this enhanced file.`,
       );
     } catch (err) {
       toast.error(
@@ -1026,6 +1042,30 @@ export function YouTubeShortsView({
       );
     } finally {
       setEnhancingQuality(null);
+    }
+  };
+
+  const handleCheckYouTubeQuality = async () => {
+    if (!youtubeVideoId || checkingYtQuality) return;
+    setCheckingYtQuality(true);
+    try {
+      const st = await apiCheckYouTubeVideoStatus(youtubeVideoId);
+      setYtQualityInfo({
+        processingStatus: st.processingStatus,
+        definition: st.definition,
+        uploadStatus: st.uploadStatus,
+      });
+      if (st.definition === 'hd') {
+        toast.success('YouTube HD/4K processing is ready!');
+      } else if (st.processingStatus === 'processing') {
+        toast.info('YouTube is still processing HD/4K — 360p SD plays first until encoding completes.');
+      } else {
+        toast.info(`YouTube status: ${st.processingStatus} (${(st.definition || 'sd').toUpperCase()})`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to check YouTube quality status.');
+    } finally {
+      setCheckingYtQuality(false);
     }
   };
 
@@ -1147,12 +1187,13 @@ export function YouTubeShortsView({
         ]),
       ).slice(0, 25);
 
-      const idempotencyKey = `short_${shortDocId}_${renderMeta.filename.slice(-16)}_${Date.now()}`;
+      const uploadMeta = renderMetaRef.current || renderMeta;
+      const idempotencyKey = `short_${shortDocId}_${uploadMeta.filename.slice(-16)}_${Date.now()}`;
 
       const job = await apiStartYouTubeUpload({
         storyId: shortDocId,
         idempotencyKey,
-        videoFilename: renderMeta.filename,
+        videoFilename: uploadMeta.filename,
         title: finalTitle,
         description: finalDesc,
         tags,
@@ -1295,7 +1336,7 @@ export function YouTubeShortsView({
           <p className="mt-1 text-xs text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1">
             <span>Standalone mini-videos (20–60s · 9:16 vertical)</span>
             <span aria-hidden="true">·</span>
-            <span className="text-emerald-700 font-medium">Standalone 9:16 Short (2–8s clips)</span>
+            <span className="text-emerald-700 font-medium">Standalone 9:16 Short (≤{MAX_FLOW_CLIP_SECONDS}s clips)</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono">{channelHandle}</span>
           </p>
@@ -2026,50 +2067,70 @@ export function YouTubeShortsView({
                 </div>
               )}
 
-              {renderMeta && hasLiveRender && !isLockedPublished && (
-                <div className="rounded-lg border border-border bg-muted/40 p-2.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-foreground inline-flex items-center gap-1.5">
-                      <Sparkles className="h-3.5 w-3.5 text-primary" />
-                      Enhance Video Quality
-                    </span>
-                    <span className="text-[10px] text-muted-foreground">
-                      Before approval
-                    </span>
+              {renderMeta && hasLiveRender && !isLockedPublished && (() => {
+                const isAlreadyHd = /_hd_\d+_/i.test(renderMeta.filename);
+                const isAlready4k = /_4k_\d+_/i.test(renderMeta.filename);
+                const hasLowResSource = liveSourceClips.some(
+                  (c) => Math.min(c.width || 0, c.height || 0) > 0 && Math.min(c.width || 0, c.height || 0) < 720,
+                );
+                return (
+                  <div className="rounded-lg border border-border bg-muted/40 p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-foreground inline-flex items-center gap-1.5">
+                        <Sparkles className="h-3.5 w-3.5 text-primary" />
+                        Enhance Video Quality
+                      </span>
+                      <span className="text-[10px] text-muted-foreground">
+                        {isAlready4k ? '4K Enhanced' : isAlreadyHd ? 'HD Enhanced' : 'Before approval'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={Boolean(enhancingQuality) || isAlreadyHd || isAlready4k}
+                        onClick={() => void handleEnhanceVideo('hd')}
+                        className="h-8 text-xs"
+                      >
+                        {enhancingQuality === 'hd' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        {enhancingQuality === 'hd'
+                          ? 'Enhancing HD...'
+                          : isAlreadyHd
+                            ? 'HD Enhanced'
+                            : 'Enhance HD'}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={Boolean(enhancingQuality) || isAlready4k}
+                        onClick={() => void handleEnhanceVideo('4k')}
+                        className="h-8 text-xs"
+                      >
+                        {enhancingQuality === '4k' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        {enhancingQuality === '4k'
+                          ? 'Enhancing 4K...'
+                          : isAlready4k
+                            ? '4K Enhanced'
+                            : 'Enhance 4K'}
+                      </Button>
+                    </div>
+                    {hasLowResSource && (
+                      <p className="text-[10.5px] leading-snug text-amber-800">
+                        Source clip is under 720p — Enhance upscales cleanly for YouTube HD/4K, though native 720p/1080p exports give the sharpest lines.
+                      </p>
+                    )}
                   </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={Boolean(enhancingQuality)}
-                      onClick={() => void handleEnhanceVideo('hd')}
-                      className="h-8 text-xs"
-                    >
-                      {enhancingQuality === 'hd' ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Sparkles className="h-3.5 w-3.5" />
-                      )}
-                      {enhancingQuality === 'hd' ? 'Enhancing HD...' : 'Enhance HD'}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      disabled={Boolean(enhancingQuality)}
-                      onClick={() => void handleEnhanceVideo('4k')}
-                      className="h-8 text-xs"
-                    >
-                      {enhancingQuality === '4k' ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Sparkles className="h-3.5 w-3.5" />
-                      )}
-                      {enhancingQuality === '4k' ? 'Enhancing 4K...' : 'Enhance 4K'}
-                    </Button>
-                  </div>
-                </div>
-              )}
+                );
+              })()}
 
               {renderMeta && hasLiveRender && renderMeta.durationSec > MAX_SHORT_SEC + 0.5 && (
                 <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 flex items-start gap-2">
@@ -2306,38 +2367,82 @@ export function YouTubeShortsView({
               )}
 
               {isLockedPublished && youtubeVideoId ? (
-                <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 space-y-2 text-xs">
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 space-y-2.5 text-xs">
                   <p className="font-semibold text-emerald-900 flex items-center gap-1.5">
                     <CheckCircle2 className="h-4 w-4 text-emerald-700" />
                     {isScheduled ? 'Short Scheduled on YouTube' : 'Short Uploaded to YouTube'}
                   </p>
                   <p className="font-mono text-[11px] text-emerald-800">
                     Video ID: {youtubeVideoId}
+                    {renderMeta?.width && renderMeta?.height
+                      ? ` · Uploaded ${renderMeta.width}×${renderMeta.height}`
+                      : ''}
                   </p>
-                  <a
-                    href={youtubeUrl || `https://www.youtube.com/shorts/${youtubeVideoId}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 font-medium text-emerald-900 underline"
-                  >
-                    Open on YouTube Shorts
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
+                  {ytQualityInfo ? (
+                    <p className="text-[11px] text-emerald-900">
+                      YouTube stream:{' '}
+                      <span className="font-semibold uppercase">
+                        {ytQualityInfo.definition || 'sd'}
+                      </span>{' '}
+                      · Processing: {ytQualityInfo.processingStatus}
+                      {ytQualityInfo.definition !== 'hd'
+                        ? ' (YouTube shows 360p SD first while HD/4K finishes processing)'
+                        : ''}
+                    </p>
+                  ) : (
+                    <p className="text-[11px] text-emerald-800/90">
+                      Note: YouTube always plays 360p SD first after upload while 720p/1080p/4K finish processing on YouTube&apos;s servers.
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                    <a
+                      href={youtubeUrl || `https://www.youtube.com/shorts/${youtubeVideoId}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 font-medium text-emerald-900 underline"
+                    >
+                      Open on YouTube Shorts
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 px-2.5 text-[11px] bg-white"
+                      disabled={checkingYtQuality}
+                      onClick={() => void handleCheckYouTubeQuality()}
+                    >
+                      <RefreshCw className={`h-3 w-3 ${checkingYtQuality ? 'animate-spin' : ''}`} />
+                      {checkingYtQuality ? 'Checking...' : 'Check YouTube Quality'}
+                    </Button>
+                  </div>
                 </div>
               ) : (
-                <Button
-                  size="lg"
-                  className="w-full"
-                  disabled={!approved || !hasLiveRender || !isYtConnected || ytUploading || preparingVideo}
-                  onClick={() => void handleUploadToYouTube()}
-                >
-                  <Upload className="h-4 w-4" />
-                  {ytUploading
-                    ? `Uploading (${ytUploadJob?.progress ?? 0}%)...`
-                    : publishMode === 'schedule'
-                      ? 'SCHEDULE SHORT ON YOUTUBE'
-                      : 'UPLOAD SHORT TO YOUTUBE'}
-                </Button>
+                <div className="space-y-2">
+                  {renderMeta && hasLiveRender && (
+                    <p className="text-[11px] text-muted-foreground font-mono text-center">
+                      Upload file: {renderMeta.width}×{renderMeta.height} · {formatBytes(renderMeta.sizeBytes)}
+                      {/_4k_\d+_/i.test(renderMeta.filename)
+                        ? ' (4K enhanced)'
+                        : /_hd_\d+_/i.test(renderMeta.filename)
+                          ? ' (HD enhanced)'
+                          : ''}
+                    </p>
+                  )}
+                  <Button
+                    size="lg"
+                    className="w-full"
+                    disabled={!approved || !hasLiveRender || !isYtConnected || ytUploading || preparingVideo}
+                    onClick={() => void handleUploadToYouTube()}
+                  >
+                    <Upload className="h-4 w-4" />
+                    {ytUploading
+                      ? `Uploading (${ytUploadJob?.progress ?? 0}%)...`
+                      : publishMode === 'schedule'
+                        ? 'SCHEDULE SHORT ON YOUTUBE'
+                        : 'UPLOAD SHORT TO YOUTUBE'}
+                  </Button>
+                </div>
               )}
             </CardContent>
           </Card>

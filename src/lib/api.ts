@@ -1086,6 +1086,7 @@ export async function apiCheckYouTubeVideoStatus(videoId: string): Promise<{
   privacyStatus: string;
   publishAt?: string;
   processingStatus: string;
+  definition?: string;
   failureReason?: string;
 }> {
   return authedGet(`/api/youtube/video-status/${encodeURIComponent(videoId)}`);

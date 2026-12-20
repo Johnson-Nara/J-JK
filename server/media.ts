@@ -334,7 +334,7 @@ async function normalizeSingleClip(
   const vFilter =
     `[0:v]trim=start=${trimStart}:end=${trimEnd},setpts=PTS-STARTPTS,` +
     `fps=${targetFps},` +
-    `scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
+    `scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos,` +
     `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,` +
     `setsar=1,format=yuv420p,` +
     `tpad=stop_mode=clone:stop_duration=1.0,` +
@@ -768,12 +768,28 @@ async function runFfmpegMerge(req: RenderRequest, job: RenderJobState): Promise<
         finalDurStr,
         '-c:v',
         'libx264',
+        '-profile:v',
+        'high',
+        '-level:v',
+        '4.2',
         '-preset',
         'veryfast',
         '-crf',
-        '20',
+        '18',
+        '-g',
+        String(Math.max(12, Math.round(targetFps / 2))),
+        '-bf',
+        '2',
         '-pix_fmt',
         'yuv420p',
+        '-colorspace',
+        'bt709',
+        '-color_primaries',
+        'bt709',
+        '-color_trc',
+        'bt709',
+        '-color_range',
+        'tv',
         '-r',
         String(targetFps),
         '-c:a',

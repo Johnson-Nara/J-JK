@@ -813,6 +813,7 @@ export async function checkYouTubeVideoStatus(uid: string, videoId: string): Pro
   privacyStatus: string;
   publishAt?: string;
   processingStatus: string;
+  definition?: string;
   failureReason?: string;
 }> {
   if (!/^[a-zA-Z0-9_-]{6,32}$/.test(videoId)) {
@@ -820,7 +821,7 @@ export async function checkYouTubeVideoStatus(uid: string, videoId: string): Pro
   }
   const { accessToken } = await getValidAccessToken(uid);
   const res = await fetch(
-    `https://www.googleapis.com/youtube/v3/videos?part=status,processingDetails&id=${encodeURIComponent(videoId)}`,
+    `https://www.googleapis.com/youtube/v3/videos?part=status,processingDetails,contentDetails&id=${encodeURIComponent(videoId)}`,
     { headers: { Authorization: `Bearer ${accessToken}` } },
   );
   const data = (await res.json()) as {
@@ -832,6 +833,7 @@ export async function checkYouTubeVideoStatus(uid: string, videoId: string): Pro
         failureReason?: string;
       };
       processingDetails?: { processingStatus?: string };
+      contentDetails?: { definition?: string };
     }>;
     error?: { message?: string };
   };
@@ -848,6 +850,7 @@ export async function checkYouTubeVideoStatus(uid: string, videoId: string): Pro
     privacyStatus: item.status?.privacyStatus || 'private',
     publishAt: item.status?.publishAt,
     processingStatus: item.processingDetails?.processingStatus || 'unknown',
+    definition: item.contentDetails?.definition || undefined,
     failureReason: item.status?.failureReason,
   };
 }

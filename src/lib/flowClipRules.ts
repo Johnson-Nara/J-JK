@@ -2,7 +2,7 @@ import { MANDATORY_PROMPT_HEADER, MAX_FLOW_CLIP_SECONDS } from '@/types/studio';
 
 /**
  * Finds explicit clip/generation duration requests inside a prompt that exceed
- * Google Flow's hard 8-second maximum per generated clip.
+ * Google Flow's hard 10-second maximum per generated clip.
  */
 export function findOverLimitPromptDurations(promptText: string): string[] {
   const text = String(promptText || '');
@@ -54,11 +54,11 @@ export function findOverLimitPromptDurations(promptText: string): string[] {
 }
 
 /**
- * Rewrites any explicit >8s generation duration instruction inside a prompt
- * to match the scene clip's valid <=8s Google Flow duration.
+ * Rewrites any explicit >10s generation duration instruction inside a prompt
+ * to match the scene clip's valid <=10s Google Flow duration.
  */
 export function sanitizeClientFlowPrompt(rawPrompt: string, clipDurationSec: number): string {
-  const safeSec = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(2, Math.round(clipDurationSec || 6)));
+  const safeSec = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(2, Math.round(clipDurationSec || MAX_FLOW_CLIP_SECONDS)));
   let text = String(rawPrompt || '').trim();
   if (!text) {
     return `${MANDATORY_PROMPT_HEADER}\nClip duration: ${safeSec} seconds (Google Flow max ${MAX_FLOW_CLIP_SECONDS}s per generated clip).`;

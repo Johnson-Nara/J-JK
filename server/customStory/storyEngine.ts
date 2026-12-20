@@ -5,6 +5,7 @@ import {
   type ServerCharacterProfile,
 } from '../characters.ts';
 import {
+  MAX_FLOW_CLIP_SECONDS,
   developComedyStory,
   reviewAndImproveComedyStory,
   transformComedyScript,
@@ -197,14 +198,14 @@ export async function developCustomStory(input: DevelopCustomStoryInput): Promis
   const simpleIdea = isExactDialogue
     ? [
         input.concept.title,
-        '(MANDATORY EXACT DIALOGUE RULE: Use the EXACT spoken dialogue below WORD-FOR-WORD, keeping the exact language, wording, and order. ONLY replace speaker labels with the selected Triple Circuit character names. Do NOT paraphrase, add extra dialogue, rewrite punchlines, or omit lines. Build matching visual actions, expressions, camera framing, SFX, and <=8s animation scenes around these exact lines.',
+        `(MANDATORY EXACT DIALOGUE RULE: Use the EXACT spoken dialogue below WORD-FOR-WORD, keeping the exact language, wording, and order. ONLY replace speaker labels with the selected Triple Circuit character names. Do NOT paraphrase, add extra dialogue, rewrite punchlines, or omit lines. Build matching visual actions, expressions, camera framing, SFX, and full <=${MAX_FLOW_CLIP_SECONDS}s animation scenes around these exact lines.`,
         `EXACT REFERENCE DIALOGUE:\n${(input.referenceDialogue || '').trim().slice(0, 4500)}`,
         ')',
       ].join(' ')
     : useReferenceDialogue
       ? [
           input.concept.title,
-          '(DIALOGUE MODE: ADAPT & USE THE REFERENCE DIALOGUE BELOW directly in the Triple Circuit characters’ voices while keeping scene continuity and <=8s clip pacing.',
+          `(DIALOGUE MODE: ADAPT & USE THE REFERENCE DIALOGUE BELOW directly in the Triple Circuit characters’ voices while keeping scene continuity and full <=${MAX_FLOW_CLIP_SECONDS}s clip pacing (~8.5–9.5s active speech per 10s clip).`,
           mixedNote,
           `REFERENCE DIALOGUE:\n${(input.referenceDialogue || '').trim().slice(0, 3500)}`,
           ')',
@@ -233,10 +234,10 @@ export async function developCustomStory(input: DevelopCustomStoryInput): Promis
     provider: input.provider || 'gemini',
   });
 
-  // Ensure every clip duration respects the strict <= 8s rule
+  // Ensure every clip duration respects the strict <= MAX_FLOW_CLIP_SECONDS rule
   story.scenes = story.scenes.map((scene) => ({
     ...scene,
-    durationSec: Math.max(2, Math.min(8, Number(scene.durationSec) || 6)),
+    durationSec: Math.max(2, Math.min(MAX_FLOW_CLIP_SECONDS, Number(scene.durationSec) || MAX_FLOW_CLIP_SECONDS)),
   }));
 
   return story;

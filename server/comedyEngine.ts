@@ -28,7 +28,7 @@ import { FLOW_SAFE_HEADER, sanitizeCompleteFlowPrompt } from './flowPolicy.ts';
 
 export type { ContinuityReport };
 
-export const MAX_FLOW_CLIP_SECONDS = 8;
+export const MAX_FLOW_CLIP_SECONDS = 10;
 export const MIN_FLOW_CLIP_SECONDS = 2;
 export const AUTO_REWRITE_THRESHOLD = 85;
 
@@ -440,9 +440,8 @@ function getFormatSpec(
   const aspectRatio = resolveAspectRatioForFormat(format, requestedAspect);
   if (format === 'youtube_shorts' || format === 'instagram_reels') {
     const targetSec = clampNum(requestedSec, 20, 60, 45);
-    const needed = Math.max(4, Math.ceil(targetSec / 7));
-    const minClips = Math.max(4, Math.ceil(targetSec / MAX_FLOW_CLIP_SECONDS));
-    const maxClips = Math.max(minClips + 2, needed + 3, 9);
+    const minClips = Math.max(2, Math.ceil(targetSec / MAX_FLOW_CLIP_SECONDS));
+    const maxClips = Math.max(minClips + 1, Math.ceil(targetSec / 8));
     const name = format === 'instagram_reels' ? 'Instagram Reels' : 'YouTube Shorts';
     return {
       label: `${name} (${aspectRatio} Vertical)`,
@@ -454,13 +453,13 @@ function getFormatSpec(
   }
   if (format === 'short_episode') {
     const targetSec = clampNum(requestedSec, 60, 120, 90);
-    const minClips = Math.max(8, Math.ceil(targetSec / MAX_FLOW_CLIP_SECONDS));
+    const minClips = Math.max(6, Math.ceil(targetSec / MAX_FLOW_CLIP_SECONDS));
     return {
       label: 'YouTube Short Video (1–2 min, 16:9)',
       aspectRatio: '16:9',
       targetSec,
       minClips,
-      maxClips: Math.max(minClips + 4, 18),
+      maxClips: Math.max(minClips + 2, Math.ceil(targetSec / 8) + 1),
     };
   }
   if (format === 'travel_episode') {
@@ -476,13 +475,13 @@ function getFormatSpec(
   }
   if (format === 'custom_video') {
     const targetSec = clampNum(requestedSec, 15, 300, 60);
-    const minClips = Math.max(3, Math.ceil(targetSec / MAX_FLOW_CLIP_SECONDS));
+    const minClips = Math.max(2, Math.ceil(targetSec / MAX_FLOW_CLIP_SECONDS));
     return {
       label: `Custom Duration Video (${targetSec}s, ${aspectRatio})`,
       aspectRatio,
       targetSec,
       minClips: Math.min(minClips, 24),
-      maxClips: Math.min(30, Math.max(minClips + 3, 10)),
+      maxClips: Math.min(30, Math.max(minClips + 2, 6)),
     };
   }
   const targetSec = clampNum(requestedSec, 120, 240, 150);
@@ -722,7 +721,7 @@ function normalizeScenes(
   const source = arr.length > 0 ? arr.slice(0, 30) : [];
   const totalClips = source.length > 0
     ? source.length
-    : Math.min(8, Math.max(4, Math.ceil(targetDurationSec / 7)));
+    : Math.min(8, Math.max(2, Math.ceil(targetDurationSec / MAX_FLOW_CLIP_SECONDS)));
 
   const scenes: ComedyScene[] = [];
   let prevEnvId = environments[0].locationId;
@@ -736,7 +735,7 @@ function normalizeScenes(
       r.durationSec,
       MIN_FLOW_CLIP_SECONDS,
       MAX_FLOW_CLIP_SECONDS,
-      format === 'youtube_shorts' || format === 'instagram_reels' ? 6 : 7,
+      MAX_FLOW_CLIP_SECONDS,
     );
     const startSec = cursor;
     const endSec = cursor + dur;
@@ -807,8 +806,8 @@ function normalizeScenes(
       r.trimAndMergeNote,
       200,
       dur < MAX_FLOW_CLIP_SECONDS
-        ? `If Google Flow outputs an 8s clip, trim tail cleanly to ${dur}.0s before merging; keep dialogue audio synced.`
-        : `Exported at full 8s; join directly with next clip via ${transition.toLowerCase()}.`,
+        ? `If Google Flow outputs a ${MAX_FLOW_CLIP_SECONDS}s clip, trim tail cleanly to ${dur}.0s before merging; keep dialogue audio synced.`
+        : `Exported at full ${MAX_FLOW_CLIP_SECONDS}s; join directly with next clip via ${transition.toLowerCase()}.`,
     );
 
     const startingFrameImagePrompt = sanitizeCompleteFlowPrompt(
@@ -955,7 +954,7 @@ export function buildValidationReport(story: {
       passed: clipDurationOk,
       detail: clipDurationOk
         ? `All ${scenes.length} clips are ${Math.min(...scenes.map((s) => s.durationSec))}–${Math.max(...scenes.map((s) => s.durationSec))}s.`
-        : 'One or more clips exceed 8s.',
+        : `One or more clips exceed ${MAX_FLOW_CLIP_SECONDS}s.`,
     },
     {
       id: 'total_duration',
@@ -1029,7 +1028,7 @@ function rebuildPromptsForStory(
   cast: ServerCharacterProfile[],
 ): ComedyStory {
   const rebuiltScenes = story.scenes.map((sc, idx) => {
-    const dur = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(MIN_FLOW_CLIP_SECONDS, Math.round(sc.durationSec || 6)));
+    const dur = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(MIN_FLOW_CLIP_SECONDS, Math.round(sc.durationSec || MAX_FLOW_CLIP_SECONDS)));
     const env =
       story.environmentReferences.find((e) => e.locationId.toUpperCase() === (sc.locationId || '').toUpperCase()) ||
       story.environmentReferences[0];
@@ -1096,7 +1095,7 @@ function buildLanguageDirective(language: 'English' | 'Tamil'): string {
   return [
     'LANGUAGE RULE (ENGLISH):',
     '- Write ALL dialogue in crisp, natural, speakable everyday English with playful young-adult cartoon timing.',
-    `- Keep lines short and performable aloud cleanly inside the clip duration (${MIN_FLOW_CLIP_SECONDS}–${MAX_FLOW_CLIP_SECONDS}s max).`,
+    `- Fill each clip's spoken duration naturally (~8.5–9.5s of snappy 2–3 line dialogue for a ${MAX_FLOW_CLIP_SECONDS}s clip; max ${MAX_FLOW_CLIP_SECONDS}s).`,
   ].join('\n');
 }
 
@@ -1314,10 +1313,11 @@ export async function developComedyStory(input: DevelopComedyStoryInput): Promis
     `CONTENT CATEGORIES: ${effectiveCategories.join(', ')}`,
     `TARGET TOTAL DURATION: ~${formatSpec.targetSec} seconds`,
     `SCENE COUNT: Between ${formatSpec.minClips} and ${formatSpec.maxClips} animation clips`,
-    `STRICT GOOGLE FLOW CLIP DURATION RULE (CRITICAL):`,
-    `- EVERY SINGLE clip MUST be between 2 and ${MAX_FLOW_CLIP_SECONDS} seconds (NEVER > ${MAX_FLOW_CLIP_SECONDS}s)!`,
-    `- Guide: 2–3s quick reaction | 3–5s simple dialogue | 5–7s conversation | 8s max multi-character action.`,
-    `- Prefer 1 primary speaker per clip whenever practical for clean Google Flow lip-sync.`,
+    `STRICT GOOGLE FLOW FULL-${MAX_FLOW_CLIP_SECONDS}s CLIP RULE (NO WASTED SILENCE!):`,
+    `- Google Flow generates ${MAX_FLOW_CLIP_SECONDS}-second clips! Pack dialogue naturally into fewer, FULL ${MAX_FLOW_CLIP_SECONDS}s clips instead of many sparse 3–5s clips.`,
+    `- EVERY clip should target 9–${MAX_FLOW_CLIP_SECONDS}s (never > ${MAX_FLOW_CLIP_SECONDS}s; use shorter clips only if the final punchline beat needs it).`,
+    `- Dialogue density per 10s clip: write 2–3 snappy back-and-forth conversational lines (${input.language === 'Tamil' ? '~16–19 Tamil words' : '~22–25 English words'} per 10s clip) filling ~8.5–9.5s of active speech so no clip seconds are wasted.`,
+    `- Label each speaking line clearly with the speaker name (1–2 active characters trading crisp lines is ideal; only the speaking character moves lips on each line).`,
     `VOICE CAST SUMMARY: ${buildVoicesSummary(cast, input.language)}`,
     isTravel
       ? 'TRAVEL MODE: Include 2–3 accurate real-world facts woven naturally into jokes and set up a fun nextDestination.'
@@ -1374,7 +1374,7 @@ export async function developComedyStory(input: DevelopComedyStoryInput): Promis
         {
           sceneNumber: 1,
           title: 'Short beat title',
-          durationSec: 6,
+          durationSec: MAX_FLOW_CLIP_SECONDS,
           locationId: 'LOC_1',
           location: 'Matching LOCATION ID name',
           characters: cast.slice(0, 2).map((c) => c.name),
@@ -1386,7 +1386,7 @@ export async function developComedyStory(input: DevelopComedyStoryInput): Promis
           actions: 'Clear physical cartoon action matching dialogue',
           expressions: 'Exact facial expression changes',
           cameraFraming: 'Medium shot / Close-up / Wide establishing',
-          dialogue: 'Exact spoken line fitting cleanly inside <=8s clip',
+          dialogue: `2–3 crisp back-and-forth spoken lines filling ~8.5–9.5s inside this ${MAX_FLOW_CLIP_SECONDS}s clip`,
           soundEffects: 'Specific SFX cue',
           transition: 'Clean match cut / whip pan',
         },

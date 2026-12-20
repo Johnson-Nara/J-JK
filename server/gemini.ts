@@ -29,7 +29,7 @@ import {
 
 import { FLOW_SAFE_HEADER, sanitizeCompleteFlowPrompt } from './flowPolicy.ts';
 
-export const MAX_FLOW_CLIP_SECONDS = 8;
+export const MAX_FLOW_CLIP_SECONDS = 10;
 export const MAX_EPISODE_CLIPS = 60;
 
 const MANDATORY_PROMPT_HEADER = FLOW_SAFE_HEADER;
@@ -189,17 +189,18 @@ function normalizeScriptNewlines(raw: string): string {
     .trim();
 }
 
-const SCREENPLAY_FORMAT_RULE = `CRITICAL FORMATTING FOR "fullScript" (NO "|" PIPE DIVIDERS EVER — EVERY SCENE STRICTLY <= ${MAX_FLOW_CLIP_SECONDS} SECONDS!):
-Write MORE individual, self-contained scenes so EVERY single scene lasts between 4 and ${MAX_FLOW_CLIP_SECONDS} seconds (NEVER > ${MAX_FLOW_CLIP_SECONDS}s per scene). Separate EVERY scene with a blank line and put EVERY element on its OWN line using this exact readable screenplay template:
+const SCREENPLAY_FORMAT_RULE = `CRITICAL FORMATTING FOR "fullScript" (NO "|" PIPE DIVIDERS EVER — FULL ${MAX_FLOW_CLIP_SECONDS}s SCENES, NO WASTED SILENCE!):
+Write FEWER, fuller self-contained scenes lasting 8 to ${MAX_FLOW_CLIP_SECONDS} seconds each (NEVER > ${MAX_FLOW_CLIP_SECONDS}s per scene). Pack 2–3 snappy back-and-forth lines (~8.5–9.5s of spoken dialogue) into every 10s scene so Google Flow clips have zero dead air! Separate EVERY scene with a blank line and put EVERY element on its OWN line using this exact readable screenplay template:
 
-[00:00 - 00:08] SCENE 1 — Setting & Scene Title (Cold Open / Continuation)
-ACTION: Single clear camera angle, landmark visuals, and matching character movement for this 8s clip.
+[00:00 - 00:10] SCENE 1 — Setting & Scene Title (Cold Open / Continuation)
+ACTION: Single clear camera angle, landmark visuals, and matching character movement for this 10s clip.
 FACT: One short verified fact when applicable (omit if no fact in this beat).
-John (Smile): One short, snappy spoken line that fits cleanly inside this scene.
-Ram (Laughing): Quick witty reply (keep total spoken words for the whole scene short enough for <= ${MAX_FLOW_CLIP_SECONDS}s!).
+John (Smile): First punchy spoken line setting up the moment.
+Ram (Laughing): Quick witty reply bouncing right off John.
+Siva (Normal): Crisp third beat or reaction line filling ~8.5–9.5s total!
 SFX: Ambient sound or cartoon reaction cue.
 
-[00:08 - 00:16] SCENE 2 — Next Moment or Camera Beat (Exploration / Vlog Beat)
+[00:10 - 00:20] SCENE 2 — Next Moment or Camera Beat (Exploration / Vlog Beat)
 ACTION: ...
 Siva (Normal): ...
 John (Surprised): ...
@@ -208,9 +209,9 @@ SFX: ...
 Do NOT mash multiple scenes onto one line. Do NOT use "|" pipe symbols between scenes. NEVER write a scene window longer than ${MAX_FLOW_CLIP_SECONDS} seconds (e.g., never [00:00 - 00:25]). Every speaker line MUST start on a fresh line using active Triple Circuit cast names (e.g. "John (Expression):", "Ram (Expression):", "Siva (Expression):", "Meera (Expression):", or "Narrator:").`;
 
 export function calculateRecommendedSceneCount(targetDurationSec: number): number {
-  const targetSec = Math.min(360, Math.max(8, Math.round(targetDurationSec)));
+  const targetSec = Math.min(360, Math.max(10, Math.round(targetDurationSec)));
   const isLongForm = targetSec > 45;
-  const avgSec = isLongForm ? 7.5 : 6;
+  const avgSec = isLongForm ? 9.5 : 9;
   const minRequired = Math.ceil(targetSec / MAX_FLOW_CLIP_SECONDS);
   return Math.min(MAX_EPISODE_CLIPS - 5, Math.max(minRequired, Math.round(targetSec / avgSec)));
 }
@@ -239,10 +240,10 @@ export async function generateStoryScript(input: ScriptGenerationInput): Promise
       : `${targetSec} seconds`;
 
   // Spoken words target (excluding stage directions, timestamps, and SFX)
-  const wps = input.language === 'Tamil' ? (isLongForm ? 1.65 : 1.8) : (isLongForm ? 2.0 : 2.2);
+  const wps = input.language === 'Tamil' ? (isLongForm ? 1.75 : 1.85) : (isLongForm ? 2.2 : 2.4);
   const targetWords = Math.round(targetSec * wps);
-  const maxWordsPerScene = input.language === 'Tamil' ? 16 : 20;
-  const minSceneSec = isLongForm ? 6 : 4;
+  const maxWordsPerScene = input.language === 'Tamil' ? 20 : 26;
+  const minSceneSec = isLongForm ? 8 : 7;
   const recommendedScenes = calculateRecommendedSceneCount(targetSec);
 
   const storySeed = input.episodeNumber && input.episodeNumber >= 1 ? Math.round(input.episodeNumber) : 1;
@@ -293,8 +294,8 @@ End the story with (a) a big, satisfying comedy twist and punchline that resolve
 Apply high-retention YouTube storytelling discipline:
 - Immediate visual + spoken hook in the first 3–5 seconds using a named hook formula (e.g., Instant Chaos, Bold Claim, Pattern Interrupt, Relatable Disaster).
 - Structure into ~${recommendedScenes} separate, contiguous, self-contained timed scenes totaling ~${targetSec} seconds (${targetMinsLabel}).
-- STRICT GOOGLE FLOW ${MAX_FLOW_CLIP_SECONDS}-SECOND SCENE RULE: Each individual SCENE in "fullScript" MUST be ${minSceneSec} to ${MAX_FLOW_CLIP_SECONDS} seconds long (NEVER exceed ${MAX_FLOW_CLIP_SECONDS} seconds in a single scene timestamp window!). Add MORE numbered scenes instead of making any scene longer than ${MAX_FLOW_CLIP_SECONDS}s so every scene matches 1-to-1 with one Google Flow video clip (perfect audio/lip-sync & character continuity without post-splitting).
-- Per-scene dialogue budget: keep each scene to 1–2 crisp spoken lines (max ~${maxWordsPerScene} spoken words per scene) so voice audio matches the exact character action in that <=${MAX_FLOW_CLIP_SECONDS}s clip.
+- STRICT GOOGLE FLOW FULL-${MAX_FLOW_CLIP_SECONDS}s SCENE RULE (NO WASTED SILENCE!): Each individual SCENE in "fullScript" should target 9–${MAX_FLOW_CLIP_SECONDS} seconds (allowed ${minSceneSec}–${MAX_FLOW_CLIP_SECONDS}s; NEVER exceed ${MAX_FLOW_CLIP_SECONDS}s!). Use fewer, fuller scenes so every 10s Google Flow clip is packed with natural dialogue instead of wasted silence.
+- Per-scene dialogue budget: write 2–3 snappy back-and-forth spoken lines (~${input.language === 'Tamil' ? '16–19' : '22–25'} words, max ~${maxWordsPerScene} spoken words per 10s scene) so voice audio fills ~8.5–9.5s of each ${MAX_FLOW_CLIP_SECONDS}s clip.
 - Aim for approximately ${targetWords} TOTAL SPOKEN WORDS across the entire story so voice pacing lands right around ${targetMinsLabel}.
 - Never redesign any character (${castNames.join(', ')}). Use their locked cartoon expressions (Smile, Laughing, Angry, Sad, Cry, Surprised/Shocked, Thinking, Normal, Walking, Talking, Working).
 - Keep ACTION/SFX cues concise (1 crisp line per scene) so all ~${recommendedScenes} scenes are complete and lively.
@@ -532,7 +533,7 @@ export async function polishScriptDialogue(
   const systemInstruction = `You are a master animation comedy dialogue doctor polishing a script for YouTube channel "Triple Circuit" (@Triple_Circuit).
 Your job:
 1. Sharpen dialogue for ONLY the active cast (${polishCastNames.join(', ')}) so every character sounds distinct, funny, witty, rhythmic, and alive for voice acting (${polishVoices}).
-2. Preserve EVERY real educational/travel fact, every scene timestamp window, and the target runtime (~${targetSec}s). Keep EVERY single scene strictly <= ${MAX_FLOW_CLIP_SECONDS} seconds (never merge scenes into > ${MAX_FLOW_CLIP_SECONDS}s blocks, and keep each scene's dialogue concise enough to speak naturally inside its <= ${MAX_FLOW_CLIP_SECONDS}s clip!). If any draft scene is longer than ${MAX_FLOW_CLIP_SECONDS}s, rewrite it as consecutive standalone <= ${MAX_FLOW_CLIP_SECONDS}s scenes with matched action & dialogue.
+2. Preserve EVERY real educational/travel fact, every scene timestamp window, and the target runtime (~${targetSec}s). Keep EVERY single scene strictly <= ${MAX_FLOW_CLIP_SECONDS} seconds (never merge scenes into > ${MAX_FLOW_CLIP_SECONDS}s blocks). Keep each 10s scene packed with 2–3 natural spoken lines (~8.5–9.5s active speech) so there is zero wasted silence in Google Flow clips! If any draft scene is longer than ${MAX_FLOW_CLIP_SECONDS}s, rewrite it as consecutive standalone <= ${MAX_FLOW_CLIP_SECONDS}s scenes with matched action & dialogue.
 3. Keep the standalone story arc tight, cohesive, and ending with a satisfying final punchline.
 4. Keep the Three Engineers friendship & engineering humour between John (J), Ram, and Siva crisp (and Siva & Meera as a couple if Meera appears). Keep Priyanka and Senior Crush strictly separate if both appear. Do NOT add unselected characters.
 5. ${
@@ -729,7 +730,7 @@ export interface GeneratedSceneItem {
 }
 
 export function sanitizePromptClipDuration(rawPrompt: string, clipDurationSec: number): string {
-  const safeSec = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(clipDurationSec || 8)));
+  const safeSec = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(clipDurationSec || MAX_FLOW_CLIP_SECONDS)));
   let text = String(rawPrompt || '').trim();
   if (!text) return '';
 
@@ -797,11 +798,11 @@ export function enforceMandatoryPromptHeader(
   _voiceJK: string,
   durationSec?: number,
 ): string {
-  const safeSec = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(durationSec || 8)));
+  const safeSec = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(durationSec || MAX_FLOW_CLIP_SECONDS)));
   const normalized = sanitizePromptClipDuration(rawPrompt, safeSec);
   const hasHeader = normalized.toLowerCase().includes('clean 2d cartoon comedy');
   const durationLine = `Clip duration: ${safeSec} seconds (Google Flow max ${MAX_FLOW_CLIP_SECONDS}s per clip).`;
-  const hasDurationRuleLine = /google flow max 8s per (?:generated )?clip/i.test(normalized);
+  const hasDurationRuleLine = /google flow max \d+s per (?:generated )?clip/i.test(normalized);
 
   if (hasHeader) {
     if (hasDurationRuleLine || durationSec === undefined) {
@@ -822,7 +823,7 @@ export async function generateScenePrompts(input: ScenePromptInput): Promise<Gen
   const ai = getAiClient();
   const totalSec = Math.min(360, Math.max(10, Math.round(input.targetDurationSec)));
   const isLongForm = totalSec > 45;
-  const minClipSec = isLongForm ? 6 : 4;
+  const minClipSec = isLongForm ? 8 : 7;
   const maxClipSec = MAX_FLOW_CLIP_SECONDS;
   const recommendedScenes = calculateRecommendedSceneCount(totalSec);
 
@@ -842,18 +843,18 @@ export async function generateScenePrompts(input: ScenePromptInput): Promise<Gen
 
   const systemInstruction = `You are a senior 2D cartoon animation director creating precise Google Flow video generation prompts for "Triple Circuit" (@Triple_Circuit).
 CRITICAL GOOGLE FLOW PRODUCTION RULES:
-1. HARD ${MAX_FLOW_CLIP_SECONDS}-SECOND LIMIT PER SCENE CLIP: Google Flow generates a MAXIMUM of ${MAX_FLOW_CLIP_SECONDS} seconds per clip. Every single item in your JSON array MUST be ONE complete, self-contained Google Flow scene with durationSec strictly between ${minClipSec} and ${maxClipSec} seconds (NEVER > ${MAX_FLOW_CLIP_SECONDS}).
-2. NEVER write a single "videoPrompt" requesting more than ${MAX_FLOW_CLIP_SECONDS} seconds (no "10s", "12s", "15 seconds", "20-second clip", "30s scene", etc.).
-3. 1-TO-1 MATCH WITH SCRIPT SCENES (AUDIO + CHARACTER SYNC): Convert each scene from the approved script into its own complete <=${MAX_FLOW_CLIP_SECONDS}s prompt where the character pose, expression, lip-sync, and short spoken dialogue belong together naturally. If a legacy script happens to have a scene longer than ${MAX_FLOW_CLIP_SECONDS}s, author fresh, separate, standalone <=${MAX_FLOW_CLIP_SECONDS}s scenes (each with its own clear action and matching short dialogue — never mid-sentence cuts!) so you reach ~${recommendedScenes} total scenes covering ~${totalSec}s.
+1. HARD ${MAX_FLOW_CLIP_SECONDS}-SECOND FULL-CLIP LIMIT: Google Flow generates a MAXIMUM of ${MAX_FLOW_CLIP_SECONDS} seconds per clip. Every single item in your JSON array MUST be ONE complete, self-contained Google Flow scene with durationSec strictly between ${minClipSec} and ${maxClipSec} seconds (prefer full 9–${maxClipSec}s clips so fewer clips are needed; NEVER > ${MAX_FLOW_CLIP_SECONDS}).
+2. NEVER write a single "videoPrompt" requesting more than ${MAX_FLOW_CLIP_SECONDS} seconds (no "12s", "15 seconds", "20-second clip", "30s scene", etc.).
+3. 1-TO-1 MATCH WITH SCRIPT SCENES (AUDIO + CHARACTER SYNC): Convert each scene from the approved script into its own complete <=${MAX_FLOW_CLIP_SECONDS}s prompt where the character pose, expression, lip-sync, and 2–3 snappy spoken dialogue lines (~8.5–9.5s active speech) belong together naturally so there is zero wasted silence. If a legacy script happens to have a scene longer than ${MAX_FLOW_CLIP_SECONDS}s, author fresh, separate, standalone <=${MAX_FLOW_CLIP_SECONDS}s scenes (each with its own clear action and full matching dialogue — never mid-sentence cuts!) so you reach ~${recommendedScenes} total scenes covering ~${totalSec}s.
 4. REFERENCE-IMAGE CHARACTER CONSISTENCY: Feature ONLY the selected cast (${sceneCastNames.join(', ')}). Rely on attached character reference sheets (and for Scene 2+, instruct attaching Scene N-1's last frame as a reference image) instead of repeating long outfit/prop descriptions in text.
 5. Every scene's "videoPrompt" MUST begin with:
 ${MANDATORY_PROMPT_HEADER}
-6. Immediately after that header line, write: "Clip duration: <durationSec> seconds (Google Flow max ${MAX_FLOW_CLIP_SECONDS}s per clip)." followed by concise, production-ready details: 16:9 clean 2D animation, 1 short continuity line (for Scene 2+, reference attaching the previous clip's last frame), camera framing, action/expressions, speaker + exact spoken dialogue for ONLY this <=${MAX_FLOW_CLIP_SECONDS}s scene with lip-sync, and SFX. NEVER name TTS voice presets (e.g. Fenrir, Aoede, Orus) inside "videoPrompt" — keep voice preset names strictly in the "voicePreset" JSON metadata field for editor audio routing. Trim repeated constraints and keep each "videoPrompt" crisp (~350–650 chars).
-7. Keep each scene's spoken dialogue short enough to speak naturally inside its <=${MAX_FLOW_CLIP_SECONDS}s durationSec (${input.language === 'Tamil' ? 'natural Tamil script dialogue' : 'natural English dialogue'}).
+6. Immediately after that header line, write: "Clip duration: <durationSec> seconds (Google Flow max ${MAX_FLOW_CLIP_SECONDS}s per clip)." followed by concise, production-ready details: 16:9 clean 2D animation, 1 short continuity line (for Scene 2+, reference attaching the previous clip's last frame), camera framing, action/expressions, speaker(s) + exact spoken dialogue (2–3 natural lines filling ~8.5–9.5s of this ${MAX_FLOW_CLIP_SECONDS}s scene with lip-sync only on the active speaker), and SFX. NEVER name TTS voice presets (e.g. Fenrir, Aoede, Orus) inside "videoPrompt" — keep voice preset names strictly in the "voicePreset" JSON metadata field for editor audio routing. Trim repeated constraints and keep each "videoPrompt" crisp (~380–700 chars).
+7. Keep each scene's spoken dialogue paced cleanly to fill ~8.5–9.5s of its <=${MAX_FLOW_CLIP_SECONDS}s durationSec (${input.language === 'Tamil' ? '~16–19 natural Tamil words' : '~22–25 natural English words'} per 10s clip).
 8. STRICT SCENE CONTINUITY: Track every character's indoor/outdoor position, held props, clothing condition (wet stays wet until changed), door/window status, and weather across clips. Never teleport characters or write indoor dialogue assuming they are outdoors.
 ${loadSceneContinuitySkill().slice(0, 1800)}`;
 
-  const prompt = `Approved Script to convert into ~${recommendedScenes} standalone Google Flow scene prompts (total ~${totalSec}s; STRICT MAXIMUM ${MAX_FLOW_CLIP_SECONDS} SECONDS PER SCENE — add more standalone scenes instead of any scene > ${MAX_FLOW_CLIP_SECONDS}s):
+  const prompt = `Approved Script to convert into ~${recommendedScenes} standalone Google Flow scene prompts (total ~${totalSec}s; FULL ${MAX_FLOW_CLIP_SECONDS}s CLIPS with ~8.5–9.5s dialogue each, STRICT MAX ${MAX_FLOW_CLIP_SECONDS}s PER SCENE):
 Title: ${input.approvedScript.title}
 Category: ${input.category}
 Language: ${input.language}

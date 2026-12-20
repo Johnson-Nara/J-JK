@@ -820,7 +820,7 @@ export async function replaceStoryScenes(
     const created: SceneDoc[] = [];
     nextScenes.slice(0, MAX_EPISODE_CLIPS).forEach((sc, idx) => {
       const id = makeId('scene');
-      const dur = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(Number(sc.durationSec) || 8)));
+      const dur = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(1, Math.round(Number(sc.durationSec) || MAX_FLOW_CLIP_SECONDS)));
       const startSec = cursor;
       const endSec = cursor + dur;
       cursor = endSec;

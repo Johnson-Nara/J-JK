@@ -269,7 +269,7 @@ function syncScenesWithEditedScript(
 
   const grouped = groupLinesIntoClips(parsed, targetClipCount);
   const isShort = current.format === 'youtube_shorts' || current.format === 'instagram_reels';
-  const baseDuration = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(4, Math.round(current.targetDurationSec / grouped.length) || 6));
+  const baseDuration = Math.min(MAX_FLOW_CLIP_SECONDS, Math.max(4, Math.round(current.targetDurationSec / grouped.length) || MAX_FLOW_CLIP_SECONDS));
   let cursor = 0;
 
   const nextScenes = grouped.map((group, idx) => {
@@ -834,7 +834,7 @@ export function CustomStoryGeneratorView({
       '## FULL SCRIPT',
       story.fullScript,
       '',
-      '## ANIMATION SCENES (<=8s per clip)',
+      `## ANIMATION SCENES (<=${MAX_FLOW_CLIP_SECONDS}s per clip)`,
       ...story.scenes.map(
         (s) =>
           [

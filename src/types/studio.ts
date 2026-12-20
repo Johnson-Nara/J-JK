@@ -32,15 +32,15 @@ export const ASSET_SENIOR_CRUSH_SHEET = '/assets/aistudio/Senior_Crush_Character
 export const ASSET_AARI_SHEET = '/assets/aistudio/Aari_Character_ffbff61f.png';
 export const ASSET_MEME_REFERENCE = '/assets/aistudio/image_39d11d3b.png';
 
-export const MAX_FLOW_CLIP_SECONDS = 8;
+export const MAX_FLOW_CLIP_SECONDS = 10;
 export const MAX_EPISODE_CLIPS = 60;
 
 export const MANDATORY_PROMPT_HEADER =
   'Clean 2D cartoon comedy animation with adult characters matching the attached reference images, no watermark.';
 
 export const CLIP_CONTINUITY_MASTER_PROMPT = `Continue seamlessly from the attached previous clip's last frame and character reference sheets.
-Clean 2D cartoon comedy with adult characters, natural movement, and accurate lip-sync for the assigned speaker only (route voice tracks in your editor).
-Format: 2 to 8 seconds max per clip, clean 1080p HD, no unwanted overlays.`;
+Clean 2D cartoon comedy with adult characters, natural movement, and accurate lip-sync for the assigned speaker(s) only (route voice tracks in your editor).
+Format: up to 10 seconds per clip (fill ~8.5–9.5s with natural dialogue so no clip seconds are wasted), clean 1080p HD, no unwanted overlays.`;
 
 export type NavSection =
   | 'studio'
