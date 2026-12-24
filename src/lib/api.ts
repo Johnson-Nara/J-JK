@@ -1171,13 +1171,19 @@ export async function apiEnhanceShortRender(payload: {
   return authedJsonPost('/api/shorts/enhance-render', payload);
 }
 
-// ---------- J & JK Dynamic 2–8 Panel Funny Meme Comic (Free Gemini Resources) ----------
+// ---------- Triple Circuit Dynamic 2–8 Panel Funny Meme Comic (Free Gemini Resources) ----------
 
 export interface GeneratedMemeComicDTO {
   title: string;
   category: string;
   topic: string;
   punchlineSummary: string;
+  layout?: Exclude<import('@/types/studio').MemeLayoutType, 'auto'>;
+  aspectRatio?: '1:1' | '4:5';
+  resolution?: string;
+  language?: import('@/types/studio').MemeDialogueLanguage;
+  totalWordCount?: number;
+  dialogueOptimized?: boolean;
   panels: import('@/types/studio').MemePanelSpec[];
   communityCaption: string;
   hashtags: string[];
@@ -1190,8 +1196,11 @@ export interface GeneratedMemeComicDTO {
 export async function apiGenerateMemeComic(payload: {
   category: string;
   topic?: string;
-  leadCharacter?: 'J' | 'JK' | 'auto';
+  leadCharacter?: import('@/types/studio').MemeCharacterCode | 'auto';
+  characters?: import('@/types/studio').MemeCharacterCode[];
   storyLength?: import('@/types/studio').MemeStoryLength;
+  layout?: import('@/types/studio').MemeLayoutType;
+  language?: import('@/types/studio').MemeDialogueLanguage;
   channelHandle?: string;
   provider?: ShortAIModel;
   recentTitles?: string[];

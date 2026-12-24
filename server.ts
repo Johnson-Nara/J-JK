@@ -1473,13 +1473,21 @@ app.post('/api/shorts/enhance-render', requireAuth, async (req: AuthenticatedReq
   }
 });
 
-// ---------- J & JK Funny Meme Comic Routes (Dynamic 2–8 Panels, Free Resources) ----------
+// ---------- Triple Circuit Funny Meme Comic Routes (Dynamic 2–8 Panels, Free Resources) ----------
+
+const memeCharEnum = z.enum(['J', 'RAM', 'SIVA', 'PRIYANKA', 'SENIOR_CRUSH', 'AARI']);
 
 const memeComicSchema = z.object({
   category: z.string().min(1).max(80).default('Random Comedy (Surprise Me)'),
   topic: z.string().max(260).optional(),
-  leadCharacter: z.enum(['J', 'JK', 'auto']).optional().default('auto'),
+  leadCharacter: z.union([memeCharEnum, z.literal('auto')]).optional().default('auto'),
+  characters: z.array(memeCharEnum).min(1).max(6).optional(),
   storyLength: z.enum(['auto', 'short', 'medium', 'long']).optional().default('auto'),
+  layout: z
+    .enum(['auto', 'grid_2x2_square', 'vertical_3_4x5', 'vertical_4_4x5', 'grid_6_square'])
+    .optional()
+    .default('auto'),
+  language: z.enum(['English', 'Tamil']).optional().default('English'),
   channelHandle: z.string().max(80).optional(),
   provider: z.enum(['gemini', 'gemini-lite', 'openai', 'anthropic']).optional().default('gemini'),
   recentTitles: z.array(z.string().max(100)).max(20).optional(),

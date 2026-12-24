@@ -904,14 +904,102 @@ export interface YouTubeShortDoc {
   updatedAt?: unknown;
 }
 
-// ---------- J & JK 6-Panel Funny Meme Generator ----------
+// ---------- Triple Circuit Multi-Panel Funny Meme Generator ----------
+
+export type MemeCharacterCode =
+  | 'J'
+  | 'RAM'
+  | 'SIVA'
+  | 'PRIYANKA'
+  | 'SENIOR_CRUSH'
+  | 'AARI';
+
+export interface MemeCastOption {
+  code: MemeCharacterCode;
+  name: string;
+  shortName: string;
+  bubbleColorName: string;
+  bubbleHex: string;
+  sheetUrl: string;
+  visualSpec: string;
+}
+
+export const MEME_CAST_OPTIONS: MemeCastOption[] = [
+  {
+    code: 'J',
+    name: 'John (J)',
+    shortName: 'John',
+    bubbleColorName: 'navy',
+    bubbleHex: '#1E3A5F',
+    sheetUrl: ASSET_J_SHEET,
+    visualSpec:
+      'John / J (adult male cartoon engineer): Messy dark brown hair, light trimmed beard/stubble, orange long-sleeve crewneck sweatshirt with a small black palm tree emblem on chest, blue knee-length shorts, and dark slide sandals with a red stripe.',
+  },
+  {
+    code: 'RAM',
+    name: 'Ram',
+    shortName: 'Ram',
+    bubbleColorName: 'plum',
+    bubbleHex: '#6D2C6E',
+    sheetUrl: ASSET_RAM_SHEET,
+    visualSpec:
+      'Ram (adult male cartoon engineer): Styled dark brown hair, full trimmed beard, dark rectangular glasses, dusty pink/mauve short-sleeve polo shirt, light-blue jeans, black wristwatch, light-blue bracelet, and taupe sneakers with white soles.',
+  },
+  {
+    code: 'SIVA',
+    name: 'Siva',
+    shortName: 'Siva',
+    bubbleColorName: 'crimson',
+    bubbleHex: '#8B1E24',
+    sheetUrl: ASSET_SIVA_SHEET,
+    visualSpec:
+      'Siva (adult male cartoon engineer): Curly messy dark brown-black hair, light trimmed beard and moustache, thin silver chain, white wired earphones, red-and-black plaid flannel shirt with rolled sleeves, black cargo pants, black crossbody messenger bag, black wristwatch, and white sneakers.',
+  },
+  {
+    code: 'PRIYANKA',
+    name: 'Priyanka',
+    shortName: 'Priyanka',
+    bubbleColorName: 'rose',
+    bubbleHex: '#9B2C68',
+    sheetUrl: ASSET_PRIYANKA_SHEET,
+    visualSpec:
+      'Priyanka (adult female cartoon character): Long wavy dark brown hair partially tied back, pastel floral-print midi dress with puff sleeves and waist tie, white over-ear headphones around her neck, dark charcoal backpack, gold jewellery, and white sneakers.',
+  },
+  {
+    code: 'SENIOR_CRUSH',
+    name: 'Senior Crush (Akka)',
+    shortName: 'Senior Crush (Akka)',
+    bubbleColorName: 'burgundy',
+    bubbleHex: '#6B1D2C',
+    sheetUrl: ASSET_SENIOR_CRUSH_SHEET,
+    visualSpec:
+      'Senior Crush / Akka (adult female cartoon senior): Long wavy black hair half-up, maroon/burgundy traditional long gown with gold embroidered cuffs and geometric gold border hem, gold necklace, gold jhumka earrings, and maroon flats with gold detail.',
+  },
+  {
+    code: 'AARI',
+    name: 'Aari',
+    shortName: 'Aari',
+    bubbleColorName: 'teal',
+    bubbleHex: '#1E4E5F',
+    sheetUrl: ASSET_AARI_SHEET,
+    visualSpec:
+      'Aari (adult male cartoon character): Thick voluminous black hair with faded sides and full trimmed beard, color-block long-sleeve shirt (sky-blue upper chest, white horizontal stripe, black lower torso and sleeves), light-blue slim jeans, and white sneakers.',
+  },
+];
 
 export type MemePose = 'front' | 'left' | 'right' | 'walking' | 'talking' | 'running';
 export type MemeExpression = 'normal' | 'smile' | 'laughing' | 'angry' | 'cry' | 'sad' | 'abnormal';
 export type MemePastelBg = 'white' | 'mint' | 'cream' | 'sky' | 'blush' | 'lavender' | 'sunbeam';
 export type MemeStoryLength = 'auto' | 'short' | 'medium' | 'long';
+export type MemeDialogueLanguage = 'English' | 'Tamil';
+export type MemeLayoutType =
+  | 'auto'
+  | 'grid_2x2_square'
+  | 'vertical_3_4x5'
+  | 'vertical_4_4x5'
+  | 'grid_6_square';
 export type MemeBubbleStyle = 'speech' | 'shout' | 'whisper';
-export type MemeSpeaker = 'J' | 'JK' | 'BOTH' | 'NONE';
+export type MemeSpeaker = MemeCharacterCode | 'GROUP' | 'BOTH' | 'NONE';
 export type MemePropType =
   | 'none'
   | 'phone'
@@ -931,21 +1019,44 @@ export type MemePropType =
   | 'headphones'
   | (string & {});
 
+export interface MemeCharacterSlot {
+  code: MemeCharacterCode;
+  pose: MemePose;
+  expression: MemeExpression;
+  position?: string;
+  bodyLanguage?: string;
+}
+
+export interface MemeBubble {
+  speaker: MemeSpeaker;
+  text: string;
+  bubbleStyle?: MemeBubbleStyle;
+  position?: string;
+}
+
 export interface MemePanelSpec {
   panelNumber: number;
   storyBeat: string;
+  storyPurpose?: string;
   visualAction?: string;
+  cameraFraming?: string;
+  background?: string;
   pastelBg: MemePastelBg;
-  jPresent: boolean;
-  jPose: MemePose;
-  jExpression: MemeExpression;
-  jkPresent: boolean;
-  jkPose: MemePose;
-  jkExpression: MemeExpression;
+  characters?: MemeCharacterSlot[];
+  // Legacy fields retained as optional so older saved comics still deserialize gracefully (JK stripped on load)
+  jPresent?: boolean;
+  jPose?: MemePose;
+  jExpression?: MemeExpression;
+  jkPresent?: boolean;
+  jkPose?: MemePose;
+  jkExpression?: MemeExpression;
   speaker: MemeSpeaker;
   dialogue: string;
   bubbleStyle: MemeBubbleStyle;
+  bubblePosition?: string;
+  bubbles?: MemeBubble[];
   sfxMarks: string[];
+  comicEffects?: string[];
   propType: MemePropType;
   actionCaption: string;
 }
@@ -968,19 +1079,76 @@ export interface MemeComicDoc {
   updatedAt?: unknown;
 }
 
+export const MEME_LAYOUT_OPTIONS: Array<{
+  id: MemeLayoutType;
+  label: string;
+  shortLabel: string;
+  aspectRatio: '1:1' | '4:5';
+  resolution: string;
+  panelCount: number;
+  description: string;
+}> = [
+  {
+    id: 'auto',
+    label: 'Auto (Default 4-Panel 2×2)',
+    shortLabel: 'Auto',
+    aspectRatio: '1:1',
+    resolution: '1080×1080',
+    panelCount: 4,
+    description: 'Picks 4-panel 2×2 grid by default; uses 3-panel 4:5 or 6-panel 1:1 only when the story needs it.',
+  },
+  {
+    id: 'grid_2x2_square',
+    label: '4-Panel Grid (1:1 · 1080×1080)',
+    shortLabel: '4-Panel 1:1',
+    aspectRatio: '1:1',
+    resolution: '1080×1080',
+    panelCount: 4,
+    description: 'Four equal panels in a clean 2×2 grid on pure white.',
+  },
+  {
+    id: 'vertical_3_4x5',
+    label: '3-Panel Vertical (4:5 · 1080×1350)',
+    shortLabel: '3-Panel 4:5',
+    aspectRatio: '4:5',
+    resolution: '1080×1350',
+    panelCount: 3,
+    description: 'Three stacked panels ideal for quick visual gags.',
+  },
+  {
+    id: 'vertical_4_4x5',
+    label: '4-Panel Vertical (4:5 · 1080×1350)',
+    shortLabel: '4-Panel 4:5',
+    aspectRatio: '4:5',
+    resolution: '1080×1350',
+    panelCount: 4,
+    description: 'Four tall vertical panels for mobile feed clarity.',
+  },
+  {
+    id: 'grid_6_square',
+    label: '6-Panel Grid (1:1 · 1080×1080)',
+    shortLabel: '6-Panel 1:1',
+    aspectRatio: '1:1',
+    resolution: '1080×1080',
+    panelCount: 6,
+    description: 'Six equal panels (2×3) only for multi-beat stories.',
+  },
+];
+
 export const MEME_CATEGORIES = [
   'Random Comedy (Surprise Me)',
-  'Everyday Relatable',
-  'Cooking & Kitchen Disasters',
-  'Food, Snacks & Delivery',
-  'Fitness, Gym & Diet Logic',
-  'Travel, Airport & Road Trips',
-  'Shopping & Budget Logic',
-  'Sleep & Morning Struggles',
-  'Work, Study & Meetings',
-  'Friend & Sibling Logic',
-  'Expectation vs Reality',
-  'Pets, Weather & Bad Luck',
-  'Tech & Wi-Fi Fails',
+  'Friendship comedy',
+  'Engineering and IT life',
+  'Office comedy',
+  'School and college memories',
+  'Relationship comedy',
+  'Family comedy',
+  'Food and shopping',
+  'Technology and mobile phones',
+  'Gaming',
+  'Everyday misunderstandings',
+  'Tamil Nadu lifestyle',
+  'Unexpected situations',
+  'Trending relatable comedy',
 ] as const;
 
